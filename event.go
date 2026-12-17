@@ -109,8 +109,10 @@ type esInfo struct {
 
 	// Vorgebaute Append-Statements (compileES) — Hot Path ohne Sprintf.
 	sqlTopAndSeq string // Log-Spitze + Geo-Sequenz in EINEM Statement
-	sqlGeoSeq    string // Geo-Sequenz allein (erstes Event eines Aggregats)
-	sqlInsert    string // Event-Insert (Spaltenreihenfolge fix)
+	// wie sqlTopAndSeq, auf die Heimatregion des Tenants beschnitten
+	sqlTopAndSeqHome string
+	sqlGeoSeq        string // Geo-Sequenz allein (erstes Event eines Aggregats)
+	sqlInsert        string // Event-Insert (Spaltenreihenfolge fix)
 }
 
 func (es *esInfo) fullType(name string, v int) string {

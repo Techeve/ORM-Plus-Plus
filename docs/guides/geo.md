@@ -35,10 +35,41 @@ orm.Topology(db,
 Sobald eine Topologie deklariert ist, partitioniert ORM++ auf PG/YB
 **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` — CRUD-Tabellen,
 ES-Read-Models, Event-Logs, Archive und Snapshots. Die API ändert sich dadurch
-nicht: Reads filtern nie auf Geo, `Get`/`Update`/`Delete` per ID finden den
-Datensatz in jeder Region. Bestehende Installationen mit unpartitionierten
+nicht. Bestehende Installationen mit unpartitionierten
 Tabellen überführt `Migrate` selbsttätig (wiederaufnehmbar; den ersten
 `Migrate` nach dem Upgrade in eine ruhige Phase legen).
+
+### Zugriffe bleiben in der Heimatregion
+
+In einem Kontext mit `orm.WithTenant` **und** `orm.WithGeo` fasst jeder Zugriff
+auf ein tenant-gebundenes Model nur die Zeilen dieser Heimatregion an: `Get`,
+`GetForUpdate`, `Update`, `Upsert`, `Delete`, Query-Builder (`All`, `First`,
+`Count`, `Exists`, `Iter`, `UpdateSet`, `Delete`), Referenz-, restrict- und
+Unique-Prüfungen sowie bei Event-Sourcing `Load`, `Refresh`, `AtVersion`,
+`History`, `Stream`/`Watch` und `Append`. Die Abfrage trägt `geo = '<Heimat>'`;
+Postgres/YugabyteDB lesen dann nur diese Partition. Fällt eine fremde Region
+aus, antworten die Abfragen des Tenants unverändert schnell — ohne die
+Beschneidung liefe jede Abfrage ohne Regionsfilter in den Timeout.
+
+Folge: **die Zeilen eines Tenants gehören in die Heimatregion des Kontexts.**
+Liegt ein Datensatz woanders (per `SetGeo` oder weil er unter einem anderen
+`WithGeo` geschrieben wurde), sieht ihn ein Kontext mit anderer Heimat nicht
+mehr. `MoveTenant` bleibt der Weg, einen Mandanten samt aller Zeilen
+umzuziehen; danach muss der Kontext die neue Heimat tragen.
+
+Nicht beschnitten wird:
+
+- Kontexte ohne `WithGeo` und Topologien ohne Regionen,
+- `orm.SingleTenant` und `TenantFree`-Modelle (deren Zeilen können in jeder
+  Region liegen),
+- `GeoFlexible`-Modelle (die Heimat steht je Datensatz fest, der Kontext kennt
+  sie nicht; Replikate sind noch reine Metadaten),
+- `GeoGlobal`-Modelle (nicht partitioniert),
+- Export, Import, `MoveTenant`, `SetGeo`, Worker und Projektionen: sie lesen
+  bewusst über alle Partitionen.
+
+Die Regel hängt an der Topologie, nicht am Backend: SQLite beschneidet
+genauso (Verhaltensgleichheit).
 
 Zwei Dinge übernimmt dabei die Engine, weil sie auf partitionierten Tabellen
 kein natives Pendant haben — auf allen Backends gleich, SQLite eingeschlossen:

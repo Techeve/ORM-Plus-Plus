@@ -34,11 +34,41 @@ orm.Topology(db,
 
 As soon as a topology is declared, ORM++ partitions **every** table of a
 non-GeoGlobal model by `geo` on PG/YB — CRUD tables, ES read models, event
-logs, archives and snapshots. The API does not change: reads never filter on
-geo, and `Get`/`Update`/`Delete` by ID find the record in any region. Existing
+logs, archives and snapshots. The API does not change. Existing
 installations with unpartitioned tables are converted by `Migrate` itself
 (resumable; schedule the first `Migrate` after the upgrade into a quiet
 period).
+
+### Access stays in the home region
+
+In a context with `orm.WithTenant` **and** `orm.WithGeo`, every access to a
+tenant-bound model touches only the rows of that home region: `Get`,
+`GetForUpdate`, `Update`, `Upsert`, `Delete`, the query builder (`All`, `First`,
+`Count`, `Exists`, `Iter`, `UpdateSet`, `Delete`), reference, restrict and
+unique checks, and for event sourcing `Load`, `Refresh`, `AtVersion`,
+`History`, `Stream`/`Watch` and `Append`. The query carries
+`geo = '<home>'`, so Postgres/YugabyteDB read that partition only. If an
+unrelated region goes down, the tenant's queries stay as fast as before —
+without pruning, every query without a region filter runs into the timeout.
+
+Consequence: **a tenant's rows belong in the home region of the context.** A
+record that lives elsewhere (via `SetGeo`, or written under another `WithGeo`)
+is no longer visible to a context with a different home. `MoveTenant` remains
+the way to relocate a tenant with all its rows; afterwards the context must
+carry the new home.
+
+Not pruned:
+
+- contexts without `WithGeo`, and topologies without regions,
+- `orm.SingleTenant` and `TenantFree` models (their rows can live in any region),
+- `GeoFlexible` models (the home is set per record and the context does not
+  know it; replicas are still metadata only),
+- `GeoGlobal` models (not partitioned),
+- export, import, `MoveTenant`, `SetGeo`, workers and projections, which read
+  across all partitions on purpose.
+
+The rule hangs on the topology, not the backend: SQLite prunes identically
+(behavioural parity).
 
 Two things move into the engine because they have no native counterpart on
 partitioned tables — identically on all backends, SQLite included:

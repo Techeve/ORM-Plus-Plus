@@ -255,6 +255,45 @@ func (d *DB) dataGeo(ctx context.Context) (string, error) {
 	return d.defaultGeo()
 }
 
+// homeGeo liefert das Geo, auf das Zugriffe auf ein Model beschnitten
+// werden: die Heimatregion des Tenants aus WithGeo. So fasst eine Abfrage
+// nur diese Partition an und hängt nicht an Regionen, die nichts mit dem
+// Tenant zu tun haben (fällt eine aus, bleibt der Tenant unberührt).
+//
+// Ausgenommen sind Fälle ohne bekannte Heimat: SingleTenant und
+// TenantFree-Zeilen tragen das Geo des schreibenden Knotens, GeoFlexible
+// legt die Heimat je Datensatz fest, GeoGlobal ist nicht partitioniert, und
+// ohne WithGeo gibt es nichts zu beschneiden. Die Regel hängt an der
+// Topologie, nicht am Backend (Verhaltensgleichheit).
+func (d *DB) homeGeo(ctx context.Context, m *model) (string, bool) {
+	if !m.tenanted() || !d.geoEngine(m) || m.opts.geoMode == geoFlexible {
+		return "", false
+	}
+	if t, ok := tenantFrom(ctx); !ok || t == SingleTenant {
+		return "", false
+	}
+	g, ok := geoFrom(ctx)
+	if !ok || !d.validGeo(g.home) {
+		return "", false
+	}
+	return g.home, true
+}
+
+// homeGeoOr liefert die Heimatregion oder "" (keine Beschneidung).
+func (d *DB) homeGeoOr(ctx context.Context, m *model) string {
+	geo, _ := d.homeGeo(ctx, m)
+	return geo
+}
+
+// scopeToHome hängt die Heimat-Bedingung an eine fertige WHERE-Klausel.
+func (d *DB) scopeToHome(ctx context.Context, m *model, query string, args []any) (string, []any) {
+	geo, ok := d.homeGeo(ctx, m)
+	if !ok {
+		return query, args
+	}
+	return query + ` AND "geo" = ?`, append(args[:len(args):len(args)], geo)
+}
+
 // defaultGeo liefert das Daten-Geo, wenn keins im Context steht.
 func (d *DB) defaultGeo() (string, error) {
 	if len(d.regions) == 0 {

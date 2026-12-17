@@ -293,10 +293,14 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 	// der Normalfall (bestehendes Aggregat) braucht dann nur EINE Abfrage
 	// vor dem Insert statt zwei.
 	ev := m.table + "_events" // esEventsTable ist hier noch nicht nutzbar (Zyklus vermeiden)
-	es.sqlTopAndSeq = fmt.Sprintf(`SELECT a.cur, a.geo,
+	topAndSeq := func(scope string) string {
+		return fmt.Sprintf(`SELECT a.cur, a.geo,
 		COALESCE((SELECT MAX(e.seq) FROM %q e WHERE e.geo = a.geo), 0)
-		FROM (SELECT aggregate_seq AS cur, geo FROM %q WHERE aggregate_id = ?
-		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, ev)
+		FROM (SELECT aggregate_seq AS cur, geo FROM %q WHERE aggregate_id = ?%s
+		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, ev, scope)
+	}
+	es.sqlTopAndSeq = topAndSeq("")
+	es.sqlTopAndSeqHome = topAndSeq(" AND geo = ?")
 	es.sqlGeoSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE geo = ?`, ev)
 	insCols := []string{"aggregate_id", "aggregate_seq", "geo", "seq", "event_id", "occurred_at", "type_id", "data"}
 	if m.tenanted() {
@@ -467,7 +471,7 @@ func (r *registry) resolve() error {
 			if target.tenanted() {
 				f.refSQL += ` AND tenant_id = ?`
 			}
-			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q = ? LIMIT 1", m.table, f.column)
+			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q = ?", m.table, f.column)
 		}
 	}
 	if len(errs) > 0 {

@@ -229,7 +229,7 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, q, m, agg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, q, m, agg, tenant, "", 0, nil); err != nil {
 		return err
 	}
 	if agg.version == 0 {
@@ -549,7 +549,7 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, "", 0, nil); err != nil {
 		return err
 	}
 	if agg.version == 0 {

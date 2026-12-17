@@ -60,9 +60,14 @@ func (d *DB) publish(m *model, ce CloudEvent) {
 // replayEvents liefert Events chunkweise ab den Positionen in delivered
 // (je Geo) und hält delivered aktuell. emit=false bricht ab.
 func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, delivered map[string]int64, emit func(CloudEvent) bool) error {
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
+	// Unter einer Heimatregion liest der Strom nur diese — ohne die
+	// Frage an alle Partitionen, welche Regionen Events führen.
+	geos := []string{d.homeGeoOr(ctx, m)}
+	if geos[0] == "" {
+		var err error
+		if geos, err = d.eventGeos(ctx, m); err != nil {
+			return err
+		}
 	}
 	for _, geo := range geos {
 		for {
@@ -146,6 +151,7 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 	for _, o := range opts {
 		o(&so)
 	}
+	home := d.homeGeoOr(ctx, m)
 	w := d.subscribe(m)
 	go func() {
 		defer close(out)
@@ -171,6 +177,9 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 				return
 			case ce := <-w.ch:
 				if m.tenanted() && ce.Tenant != tenant {
+					continue
+				}
+				if home != "" && ce.Geo != home {
 					continue
 				}
 				if ce.Sequence <= delivered[ce.Geo] {

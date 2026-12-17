@@ -132,6 +132,10 @@ func (q *queryBuilder[T]) build() (where string, args []any, tail string, err er
 		parts = append(parts, `tenant_id = ?`)
 		args = append(args, tenant.String())
 	}
+	if geo, ok := q.r.h.db().homeGeo(q.ctx, q.r.m); ok {
+		parts = append(parts, `"geo" = ?`)
+		args = append(args, geo)
+	}
 	for _, c := range q.conds {
 		sqlPart, condArgs, err := q.condSQL(c)
 		if err != nil {

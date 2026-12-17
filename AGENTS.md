@@ -107,8 +107,8 @@ Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Ph
 - **Tabellennamen:** `snake_case` des Struct-Namens (`ProviderAccount` → `provider_account`).
 - **Spaltennamen:** `snake_case` mit Akronym-Behandlung (`APIKey` → `api_key`).
 - **Implizite Spalten:** Jede Tabelle außer `TenantFree` hat `tenant_id TEXT NOT NULL`
-  und `geo TEXT NOT NULL DEFAULT 'local'`. Reads filtern **immer** auf `tenant_id`,
-  **nie** auf `geo` (Geo ist Platzierung, kein Security-Scope).
+  und `geo TEXT NOT NULL DEFAULT 'local'`. Reads filtern **immer** auf `tenant_id`.
+  Auf `geo` filtern sie nur im Heimat-Kontext (`WithTenant` ≠ SingleTenant + `WithGeo`, tenant-gebundenes, nicht-Flexible/Global-Model; `DB.homeGeo`) — zur Partitionsbeschneidung, nicht als Security-Scope.
 - **Typen-Speicherung:** IDs → TEXT (UUID-String), Zeit → TEXT (RFC3339Nano),
   bool → INTEGER, json-Tag → TEXT, `[]byte` → BLOB.
 - **Unique-Constraints:** Beziehen `tenant_id` automatisch ein.
