@@ -4,14 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"iter"
 	"reflect"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Aggregate wird in ES-Modelle eingebettet und bringt Identität, Version
@@ -376,8 +373,8 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	} else {
 		for attempt := 0; ; attempt++ {
 			applied = false
-			err = d.Tx(ctx, func(tx Tx) error { return write(tx.q()) })
-			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isSerializationFailure(err)) {
+			err = d.txOnce(ctx, func(tx Tx) error { return write(tx.q()) })
+			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isRetryable(err)) {
 				time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
 				continue
 			}
@@ -589,15 +586,6 @@ func classifyAppendErr(err error, eventsTable string) error {
 func isSeqCollision(err error, eventsTable string) bool {
 	msg := err.Error()
 	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo")
-}
-
-// isSerializationFailure erkennt den Abbruch einer Transaktion durch einen
-// Wettlauf (SQLSTATE 40001). YugabyteDB meldet so unter Snapshot-Isolation,
-// was PostgreSQL als Unique-Verletzung meldet — dieselbe Ursache, anderer
-// Text. Wiederholbar, solange ORM++ die Transaktion selbst führt.
-func isSerializationFailure(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "40001"
 }
 
 // fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.

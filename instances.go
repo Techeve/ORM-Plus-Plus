@@ -84,6 +84,7 @@ func (d *DB) acquireLease(ctx context.Context, name string, ttl time.Duration) (
 	me := d.instanceID.String()
 	acquired := false
 	err := d.Tx(ctx, func(tx Tx) error {
+		acquired = false // Tx kann den Rückruf wiederholen
 		var holder, expires string
 		var token int64
 		err := tx.q().QueryRowContext(ctx,

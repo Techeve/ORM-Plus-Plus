@@ -61,7 +61,7 @@ type DB struct {
 }
 
 func (d *DB) db() *DB    { return d }
-func (d *DB) q() queryer { return dialq{q: d.sql, dial: d.dial} }
+func (d *DB) q() queryer { return dialq{q: autocommit{d.sql}, dial: d.dial} }
 func (d *DB) inTx() bool { return false }
 
 // qr liefert den Lese-Queryer: der getrennte Lese-Pool, wo vorhanden
@@ -336,7 +336,20 @@ func (d *DB) Keys() KeyProvider { return d.opts.keys }
 func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 
 // Tx führt fn in einer Transaktion aus; Fehler oder Panic ⇒ Rollback.
+//
+// Bricht die Datenbank die Transaktion wegen eines Schreibkonflikts oder
+// Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
+// fünfmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
+// außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
+// gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {
+	return retryConflicts(ctx, func() error { return d.txOnce(ctx, fn) })
+}
+
+// txOnce ist Tx ohne Wiederholung — für Aufrufer, die Konflikte selbst
+// behandeln (Append wendet Events im Speicher an und darf nicht doppelt
+// laufen).
+func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 	stx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err

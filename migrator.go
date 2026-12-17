@@ -419,12 +419,12 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 					return err
 				}
 			}
-			done += int64(len(batch))
-			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done, "running")
+			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
 		})
 		if err != nil {
 			return fmt.Errorf("orm: Backfill %s: %w", cr.name, err)
 		}
+		done += int64(len(batch))
 		last = batch[len(batch)-1].pk
 		throttleBatch(plan.Throttle, len(batch), started)
 	}

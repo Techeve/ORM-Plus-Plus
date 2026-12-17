@@ -508,6 +508,16 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 
 Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` nutzen Savepoints. Event-Appends (Abschnitt 7) dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
 
+**Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
+eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
+Commit), führt `Tx` den Rückruf bis zu fünfmal mit wachsender Wartezeit und
+Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
+deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
+gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb
+einer Transaktion (`Insert`, `Update`, `Delete`, `UpdateSet`) wiederholt
+ORM++ bei denselben Fehlern ebenso; scheitern alle Versuche, erhält der
+Aufrufer den Datenbankfehler.
+
 ---
 
 ## 7. Event-Sourcing-Modelle
