@@ -43,7 +43,7 @@ type DB struct {
 	migrations    map[int][]MigrationStep // Version → Schritte (MigrationTo)
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
-	lastBeat      time.Time                   // nur vom Worker-Goroutine benutzt
+	pausedUntil   map[string]time.Time        // pausierte Worker-Aufgaben (nur Worker-Goroutine)
 	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
 	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
 
@@ -55,6 +55,12 @@ type DB struct {
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
 	wake      chan struct{} // weckt den Worker nach Append
+
+	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
+	faultHook     func(ctx context.Context, geo string) error
+	regionTimeout time.Duration // Frist je Region und Aufgabe
+	regionPause   time.Duration // Pause einer scheiternden Region
+	beatEvery     time.Duration // Abstand der Herzschläge
 
 	workerCancel context.CancelFunc
 	workerWG     sync.WaitGroup
@@ -133,7 +139,11 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		hostname:      host,
 		migrations:    map[int][]MigrationStep{},
 		leaseUntil:    map[string]time.Time{},
+		pausedUntil:   map[string]time.Time{},
 		reconciled:    map[*model]bool{},
+		regionTimeout: workerTaskTimeout,
+		regionPause:   workerTaskPause,
+		beatEvery:     heartbeatEvery,
 	}
 	d.tenants = newTenantRegistry(d)
 	return d, nil
@@ -317,8 +327,9 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
-	d.workerWG.Add(1)
+	d.workerWG.Add(2)
 	go d.workerLoop(wctx)
+	go d.heartbeatLoop(wctx)
 	return nil
 }
 

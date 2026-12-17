@@ -3,7 +3,9 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"reflect"
 	"strings"
@@ -28,9 +30,20 @@ func setCheckpoint(ctx context.Context, q queryer, consumer, geo string, seq int
 	return err
 }
 
-// eventGeos liefert alle Geos, die im Event-Log eines Models vorkommen
-// (inkl. Archiv — für Rebuilds vollständig archivierter Geos).
+// eventGeos liefert die Regionen, in denen ein Model Events führen kann.
+// Auf partitionierten Backends sind das die deklarierten Regionen: die Frage
+// an den Log selbst ginge über ALLE Partitionen und hinge an der
+// schwächsten Region. Sonst (eine Region, SQLite) die im Log vorkommenden
+// Geos, inkl. Archiv.
 func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
+	if d.geoPartitioned() {
+		regs := d.regionPlacements()
+		out := make([]string, len(regs))
+		for i, r := range regs {
+			out[i] = r.name
+		}
+		return out, nil
+	}
 	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT geo FROM %s`, esEventsFrom(m, true)))
 	if err != nil {
 		return nil, err
@@ -45,6 +58,55 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// eachRegion führt work für jede Region des Models aus, jede mit eigener
+// Frist: eine Region, die scheitert oder hängt, hält die übrigen nicht
+// auf. Die Fehler kommen gesammelt zurück. Zwischen den Regionen wird die
+// Lease erneuert; hat sie eine andere Instanz übernommen, endet der Lauf.
+func (d *DB) eachRegion(ctx context.Context, m *model, lease, task string, work func(ctx context.Context, geo string) error) error {
+	geos, err := d.eventGeos(ctx, m)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, geo := range geos {
+		if !d.tryLease(ctx, lease) {
+			break
+		}
+		err := d.bounded(ctx, task+"|"+geo, func(ctx context.Context) error {
+			if d.faultHook != nil {
+				if err := d.faultHook(ctx, geo); err != nil {
+					return err
+				}
+			}
+			return work(ctx, geo)
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("orm: %s, Region %s: %w", task, geo, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// paused meldet, ob eine Worker-Aufgabe nach einem Fehler pausiert.
+func (d *DB) paused(key string) bool { return time.Now().Before(d.pausedUntil[key]) }
+
+// bounded führt eine Worker-Aufgabe mit eigener Frist aus. Scheitert sie,
+// setzt sie für regionPause aus: der nächste Durchlauf zahlt die Frist einer
+// toten Region nicht noch einmal. (Nur vom Worker-Goroutine berührt.)
+func (d *DB) bounded(ctx context.Context, key string, work func(ctx context.Context) error) error {
+	if d.paused(key) {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, d.regionTimeout)
+	defer cancel()
+	err := work(wctx)
+	if err != nil && ctx.Err() == nil {
+		d.pausedUntil[key] = time.Now().Add(d.regionPause)
+		slog.Warn("orm: Worker-Aufgabe gescheitert, pausiert", "aufgabe", key, "pause", d.regionPause, "fehler", err)
+	}
+	return err
 }
 
 // --- Worker ---
@@ -80,8 +142,34 @@ func (d *DB) workerLoop(ctx context.Context) {
 	}
 }
 
+// heartbeatLoop hält das Lebenszeichen der Instanz — eigene Schleife, damit
+// eine hängende Aufgabe den Herzschlag nicht anhält (sonst gälte die Instanz
+// nach instanceTTL als beendet und FinalizeMigration sähe sie nicht mehr).
+func (d *DB) heartbeatLoop(ctx context.Context) {
+	defer d.workerWG.Done()
+	tick := time.NewTicker(d.beatEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = d.heartbeat(bctx)
+			cancel()
+		}
+	}
+}
+
 // workerLeaseTTL: Aufgaben-Leases der Worker; Failover nach Ablauf.
 const workerLeaseTTL = 15 * time.Second
+
+// Frist einer Worker-Aufgabe je Region (Projektion, Reaktor, Snapshot,
+// Archiv) und Pause nach einem Fehler.
+const (
+	workerTaskTimeout = 30 * time.Second
+	workerTaskPause   = 10 * time.Second
+)
 
 // tryLease nimmt/erneuert eine Worker-Lease. Der Halter merkt sich die
 // Gültigkeit im Speicher und erneuert erst nach TTL/2 — eine Lease-
@@ -103,19 +191,13 @@ func (d *DB) tryLease(ctx context.Context, name string) bool {
 	return true
 }
 
-// processOnce fährt einen Verarbeitungsdurchlauf: Heartbeat, Projektionen,
-// Snapshots, Archivierung, Reaktoren, Dual-Write-Nachlauf. Jede Aufgabe ist
+// processOnce fährt einen Verarbeitungsdurchlauf: Projektionen, Snapshots, Archivierung, Reaktoren, Dual-Write-Nachlauf. Jede Aufgabe ist
 // lease-koordiniert — clusterweit arbeitet genau eine Instanz daran. Fehler
 // werden geschluckt und im nächsten Durchlauf erneut versucht (Checkpoints
 // bleiben stehen — at-least-once).
 func (d *DB) processOnce(ctx context.Context) {
 	if !d.migrated {
 		return
-	}
-	if time.Since(d.lastBeat) >= heartbeatEvery {
-		if d.heartbeat(ctx) == nil {
-			d.lastBeat = time.Now()
-		}
 	}
 	for _, m := range d.reg.ordered {
 		if m.kind != kindEventSourced {
@@ -127,13 +209,14 @@ func (d *DB) processOnce(ctx context.Context) {
 		if !d.reconciled[m] {
 			// Erst wenn die Nachprojektion durch ist, gilt sie als erledigt —
 			// ein Fehler (Netz, Sperre) wird im nächsten Durchlauf erneut versucht.
-			if d.reconcileProjection(ctx, m) == nil {
-				d.reconciled[m] = true
-			}
+			err := d.bounded(ctx, "reconcile:"+m.table, func(ctx context.Context) error {
+				return d.reconcileProjection(ctx, m)
+			})
+			d.reconciled[m] = err == nil && !d.paused("reconcile:"+m.table)
 		}
 		_ = d.processProjection(ctx, m)
-		_ = d.maybeSnapshot(ctx, m)
-		_ = d.maybeArchive(ctx, m)
+		_ = d.bounded(ctx, "snapshot:"+m.table, func(ctx context.Context) error { return d.maybeSnapshot(ctx, m) })
+		_ = d.bounded(ctx, "archive:"+m.table, func(ctx context.Context) error { return d.maybeArchive(ctx, m) })
 	}
 	d.reactorMu.Lock()
 	reactors := append([]*reactor(nil), d.reactors...)
@@ -153,72 +236,67 @@ func (d *DB) processOnce(ctx context.Context) {
 
 func (d *DB) processProjection(ctx context.Context, m *model) error {
 	consumer := "projection:" + m.table
-	geos, err := d.eventGeos(ctx, m)
+	return d.eachRegion(ctx, m, "worker:es:"+m.table, consumer, func(ctx context.Context, geo string) error {
+		return d.projectRegion(ctx, m, consumer, geo)
+	})
+}
+
+// projectRegion bringt das Read-Model einer Region auf den Stand des Logs.
+func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
+	cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
 	if err != nil {
 		return err
 	}
-	for _, geo := range geos {
-		cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
-		if err != nil {
-			return err
-		}
-		type touched struct {
-			id     string
-			tenant ID
-		}
-		var order []touched
-		seen := map[string]bool{}
-		var last int64
-		{
-			sel := `"aggregate_id", "seq"`
-			if m.tenanted() {
-				sel = `"aggregate_id", "tenant_id", "seq"`
-			}
-			query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq`, sel, esEventsTable(m))
-			rows, err := d.qr().QueryContext(ctx, query, geo, cp)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var t touched
-				var seq int64
-				var err error
-				if m.tenanted() {
-					err = rows.Scan(&t.id, &t.tenant, &seq)
-				} else {
-					err = rows.Scan(&t.id, &seq)
-				}
-				if err != nil {
-					rows.Close()
-					return err
-				}
-				if !seen[t.id] {
-					seen[t.id] = true
-					order = append(order, t)
-				}
-				last = seq
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-		}
-		if len(order) == 0 {
-			continue
-		}
-		err = d.Tx(ctx, func(tx Tx) error {
-			for _, t := range order {
-				if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
-					return err
-				}
-			}
-			return setCheckpoint(ctx, tx.q(), consumer, geo, last)
-		})
-		if err != nil {
-			return err
-		}
+	type touched struct {
+		id     string
+		tenant ID
 	}
-	return nil
+	var order []touched
+	seen := map[string]bool{}
+	var last int64
+	sel := `"aggregate_id", "seq"`
+	if m.tenanted() {
+		sel = `"aggregate_id", "tenant_id", "seq"`
+	}
+	query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq`, sel, esEventsTable(m))
+	rows, err := d.qr().QueryContext(ctx, query, geo, cp)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var t touched
+		var seq int64
+		var err error
+		if m.tenanted() {
+			err = rows.Scan(&t.id, &t.tenant, &seq)
+		} else {
+			err = rows.Scan(&t.id, &seq)
+		}
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if !seen[t.id] {
+			seen[t.id] = true
+			order = append(order, t)
+		}
+		last = seq
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(order) == 0 {
+		return nil
+	}
+	return d.Tx(ctx, func(tx Tx) error {
+		for _, t := range order {
+			if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
+				return err
+			}
+		}
+		return setCheckpoint(ctx, tx.q(), consumer, geo, last)
+	})
 }
 
 // projectAggregate faltet ein Aggregat und schreibt es ins Read-Model.
@@ -382,49 +460,46 @@ func (d *DB) processReactor(ctx context.Context, r *reactor) error {
 		return nil
 	}
 	consumer := "view:" + r.name
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
-	}
-	for _, geo := range geos {
-		for {
-			cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
-			if err != nil {
-				return err
+	return d.eachRegion(ctx, m, "worker:view:"+r.name, consumer, func(ctx context.Context, geo string) error {
+		return d.reactRegion(ctx, m, r, consumer, geo)
+	})
+}
+
+// reactRegion stellt dem Reaktor die neuen Events einer Region zu.
+func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, geo string) error {
+	for {
+		cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
+		if err != nil {
+			return err
+		}
+		// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
+		// archivierte Events erneut ein.
+		query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ? ORDER BY seq LIMIT 500`,
+			esEventSelect(m), esEventsFrom(m, true))
+		batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp})
+		if err != nil || len(batch) == 0 {
+			return err
+		}
+		for _, row := range batch {
+			ce := d.cloudEvent(m, row)
+			name, _, ok := m.es.parseType(ce.Type)
+			matched := false
+			if ok {
+				matched, _ = path.Match(r.pattern, name)
 			}
-			// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
-			// archivierte Events erneut ein.
-			query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ? ORDER BY seq LIMIT 500`,
-				esEventSelect(m), esEventsFrom(m, true))
-			batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp})
-			if err != nil {
-				return err
-			}
-			if len(batch) == 0 {
-				break
-			}
-			for _, row := range batch {
-				ce := d.cloudEvent(m, row)
-				name, _, ok := m.es.parseType(ce.Type)
-				matched := false
-				if ok {
-					matched, _ = path.Match(r.pattern, name)
-				}
-				err := d.Tx(ctx, func(tx Tx) error {
-					if matched {
-						if err := r.fn(ctx, ce, tx); err != nil {
-							return err
-						}
+			err := d.Tx(ctx, func(tx Tx) error {
+				if matched {
+					if err := r.fn(ctx, ce, tx); err != nil {
+						return err
 					}
-					return setCheckpoint(ctx, tx.q(), consumer, geo, row.seq)
-				})
-				if err != nil {
-					return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
 				}
+				return setCheckpoint(ctx, tx.q(), consumer, geo, row.seq)
+			})
+			if err != nil {
+				return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
 			}
 		}
 	}
-	return nil
 }
 
 // --- Snapshots ---

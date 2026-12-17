@@ -10,7 +10,7 @@ import (
 // instanceTTL: Instanzen ohne Heartbeat länger als dies gelten als beendet.
 const instanceTTL = 60 * time.Second
 
-// heartbeatEvery: Mindestabstand zwischen zwei Heartbeats des Workers.
+// heartbeatEvery: Abstand zwischen zwei Heartbeats der Instanz.
 const heartbeatEvery = 5 * time.Second
 
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
