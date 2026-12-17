@@ -167,3 +167,26 @@ func TestHerzschlagLaeuftBeiHaengenderRegionWeiter(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// Ein Rückstand wird in Stapeln projiziert und trotzdem bis zum Ende
+// abgearbeitet.
+func TestProjektionArbeitetRueckstandInStapelnAb(t *testing.T) {
+	t.Parallel()
+	db, ctx := workerRegionDB(t, nil)
+	notes := make([]any, projectBatch+100)
+	for i := range notes {
+		notes[i] = NoteAdded{Note: "n"}
+	}
+	tk := New[Ticket](db)
+	if _, err := tk.Append(WithGeo(ctx, "aa"), TicketOpened{Title: "viel"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tk.Append(WithGeo(ctx, "aa"), notes...); err != nil {
+		t.Fatal(err)
+	}
+	db.processOnce(context.Background())
+	want := int64(len(notes) + 1)
+	if cp := checkpointVon(t, db, "projection:ticket", "aa"); cp != want {
+		t.Fatalf("Checkpoint = %d, erwartet %d", cp, want)
+	}
+}

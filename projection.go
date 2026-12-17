@@ -246,11 +246,26 @@ func (d *DB) processProjection(ctx context.Context, m *model) error {
 	})
 }
 
-// projectRegion bringt das Read-Model einer Region auf den Stand des Logs.
+// projectBatch begrenzt, wie viele Events ein Projektionsschritt einliest:
+// ein Rückstand (neue Instanz, lange Pause) landet nicht auf einmal im
+// Speicher und in einer einzigen Transaktion.
+const projectBatch = 1000
+
+// projectRegion bringt das Read-Model einer Region auf den Stand des Logs,
+// in Stapeln von projectBatch Events.
 func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
+	for {
+		done, err := d.projectRegionBatch(ctx, m, consumer, geo)
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
 	cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
 	if err != nil {
-		return err
+		return false, err
 	}
 	type touched struct {
 		id     string
@@ -263,11 +278,13 @@ func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) 
 	if m.tenanted() {
 		sel = `"aggregate_id", "tenant_id", "seq"`
 	}
-	query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq`, sel, esEventsTable(m))
+	query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq LIMIT %d`,
+		sel, esEventsTable(m), projectBatch)
 	rows, err := d.qr().QueryContext(ctx, query, geo, cp)
 	if err != nil {
-		return err
+		return false, err
 	}
+	var events int
 	for rows.Next() {
 		var t touched
 		var seq int64
@@ -279,22 +296,23 @@ func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) 
 		}
 		if err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		if !seen[t.id] {
 			seen[t.id] = true
 			order = append(order, t)
 		}
 		last = seq
+		events++
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
-	if len(order) == 0 {
-		return nil
+	if events == 0 {
+		return true, nil
 	}
-	return d.Tx(ctx, func(tx Tx) error {
+	err = d.Tx(ctx, func(tx Tx) error {
 		for _, t := range order {
 			if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
 				return err
@@ -302,6 +320,7 @@ func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) 
 		}
 		return setCheckpoint(ctx, tx.q(), consumer, geo, last)
 	})
+	return events < projectBatch, err
 }
 
 // projectAggregate faltet ein Aggregat und schreibt es ins Read-Model.
