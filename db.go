@@ -57,10 +57,12 @@ type DB struct {
 	wake      chan struct{} // weckt den Worker nach Append
 
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
-	faultHook     func(ctx context.Context, geo string) error
-	regionTimeout time.Duration // Frist je Region und Aufgabe
-	regionPause   time.Duration // Pause einer scheiternden Region
-	beatEvery     time.Duration // Abstand der Herzschläge
+	faultHook      func(ctx context.Context, geo string) error
+	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
+	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
+	regionTimeout  time.Duration // Frist je Region und Aufgabe
+	regionPause    time.Duration // Pause einer scheiternden Region
+	beatEvery      time.Duration // Abstand der Herzschläge
 
 	workerCancel context.CancelFunc
 	workerWG     sync.WaitGroup

@@ -250,10 +250,58 @@ func (d *DB) copyMissingRows(ctx context.Context, from, to string, key []string)
 	for i, k := range key {
 		match[i] = fmt.Sprintf("p.%q = a.%q", k, k)
 	}
-	_, err = d.q().ExecContext(ctx, fmt.Sprintf(
-		`INSERT INTO %q (%s) SELECT %s FROM %q a WHERE NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`,
-		to, quoteAll(cols...), prefixedCols("a", cols), from, to, strings.Join(match, " AND ")))
-	return err
+	return d.copyInBatches(ctx, from, key[0], func(lo, hi string, hasHi bool) (string, []any) {
+		where := fmt.Sprintf(`a.%q > ?`, key[0])
+		args := []any{lo}
+		if hasHi {
+			where += fmt.Sprintf(` AND a.%q <= ?`, key[0])
+			args = append(args, hi)
+		}
+		return fmt.Sprintf(
+			`INSERT INTO %q (%s) SELECT %s FROM %q a WHERE %s AND NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`,
+			to, quoteAll(cols...), prefixedCols("a", cols), from, where, to, strings.Join(match, " AND ")), args
+	})
+}
+
+const copyBatchDefault = 5000
+
+// copyInBatches zerlegt das Kopieren nach dem Wertebereich der ersten
+// Schlüsselspalte in Schritte von höchstens copyBatch Zeilen (bei mehrspaltigen
+// Schlüsseln können es mehr sein: ein Wert wird nie geteilt). Jeder Schritt
+// ist ein eigener, kurzer Befehl: kein statement_timeout reißt eine
+// Millionenzeilen-Kopie ab, keine Transaktion hält Sperren und Speicher. Ein
+// Abbruch lässt die Alt-Tabelle unberührt; der nächste Lauf überspringt, was
+// schon drüben ist (NOT EXISTS), und macht weiter.
+func (d *DB) copyInBatches(ctx context.Context, from, keyCol string,
+	stmt func(lo, hi string, hasHi bool) (string, []any)) error {
+	size := d.copyBatch
+	if size <= 0 {
+		size = copyBatchDefault
+	}
+	lo := ""
+	for {
+		var hi string
+		hasHi := true
+		err := d.q().QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT %q FROM (SELECT %q FROM %q WHERE %q > ? ORDER BY %q LIMIT %d) k ORDER BY %q DESC LIMIT 1`,
+			keyCol, keyCol, from, keyCol, keyCol, size, keyCol), lo).Scan(&hi)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // nichts mehr jenseits von lo
+		}
+		if err != nil {
+			return err
+		}
+		query, args := stmt(lo, hi, hasHi)
+		if _, err := d.q().ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+		if d.afterCopyBatch != nil {
+			if err := d.afterCopyBatch(); err != nil {
+				return err
+			}
+		}
+		lo = hi
+	}
 }
 
 // reconcileGlobal führt ein Model, das auf GeoGlobal wechselte, in die

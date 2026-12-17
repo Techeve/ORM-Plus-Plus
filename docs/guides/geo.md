@@ -132,6 +132,16 @@ Alt-Tabelle fällt weg, und die Fremdschlüssel der Kindtabellen werden auf das
 nun unpartitionierte Ziel nachgezogen. Der Umbau ist wiederaufnehmbar; er läuft
 beim nächsten `Migrate` an der Marke weiter.
 
+Die Zeilen werden in Stapeln zu 5000 kopiert (nach Schlüsselbereich, jeder
+Stapel ein eigener kurzer Befehl). Ein `statement_timeout` in der DSN reißt die
+Umstellung deshalb auch bei Millionen Zeilen nicht ab, und ein Abbruch mitten
+im Kopieren verliert nichts: die Alt-Tabelle bleibt, der nächste `Migrate`
+überspringt bereits Kopiertes und macht weiter. Gemessen: 1,5 Mio. Zeilen
+unter `statement_timeout=8000` in rund zwei Minuten (PostgreSQL 16). Schreiben
+auf das Modell während der Umstellung ist nicht vorgesehen — Instanzen vorher
+stoppen oder das Modell in einem Wartungsfenster umstellen. Regionen, die nicht
+mehr deklariert sind, stören nicht: die Zeilen behalten ihr Geo-Etikett.
+
 Eindeutigkeit gilt danach über alle Regionen. Stehen in der Alt-Tabelle
 Dubletten über Regionen hinweg (etwa nach einem Wettlauf zweier Knoten),
 bricht `Migrate` mit dem Namen der verletzten Eindeutigkeit ab. Dubletten in

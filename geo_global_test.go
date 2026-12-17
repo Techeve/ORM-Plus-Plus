@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -170,5 +171,87 @@ func TestGeoGlobalAufPartitioniertemEventSourcedModellBricht(t *testing.T) {
 	err = db2.Migrate(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "ticket") || !strings.Contains(err.Error(), "GeoGlobal") {
 		t.Fatalf("Migrate auf partitioniertem ES-Modell mit GeoGlobal: %v", err)
+	}
+}
+
+func firmenEinfuegen(t *testing.T, db *DB, n int) {
+	t.Helper()
+	bg := context.Background()
+	geos := []string{"eu-central", "na"}
+	err := db.Tx(bg, func(tx Tx) error {
+		for i := range n {
+			if _, err := tx.q().ExecContext(bg, `INSERT INTO geo_firma (id, name, tenant_id, geo) VALUES (?, ?, ?, ?)`,
+				NewID().String(), fmt.Sprintf("Firma %05d", i), SingleTenant.String(), geos[i%2]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Große Tabellen: das Kopieren läuft in Stapeln (jeder ein eigener, kurzer
+// Befehl — statement_timeout und Sperrdauer bleiben klein), ein Abbruch
+// mittendrin verliert nichts, und der nächste Migrate setzt fort.
+func TestGeoGlobalUmbauKopiertInStapelnUndSetztNachAbbruchFort(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	const rows = 450
+	db1, _ := globalTestDB(t, store, false, 1)
+	if !partitioniert(db1) {
+		t.Skip("ohne Partitionen gibt es nichts umzubauen")
+	}
+	firmenEinfuegen(t, db1, rows)
+	db1.Close()
+
+	open := func() *DB {
+		db, err := Open(store())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		Register[GeoFirma](db, CRUD(), GeoGlobal())
+		Register[GeoVertrag](db, CRUD())
+		Topology(db, Region("eu-central"), Region("na"))
+		SchemaVersion(db, 2)
+		db.copyBatch = 100
+		return db
+	}
+	db2 := open()
+	batches := 0
+	db2.afterCopyBatch = func() error {
+		batches++
+		if batches == 2 {
+			return errors.New("Abbruch mitten im Kopieren")
+		}
+		return nil
+	}
+	if err := db2.Migrate(bg); err == nil || !strings.Contains(err.Error(), "Abbruch mitten") {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_vorglobal"); kind == 0 {
+		t.Fatal("Alt-Tabelle fehlt nach dem Abbruch — Datenverlust")
+	}
+	var n int
+	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n >= rows || n == 0 {
+		t.Fatalf("Teilstand = %d (%v), erwartet zwischen 0 und %d", n, err, rows)
+	}
+
+	db3 := open()
+	db3.afterCopyBatch = func() error { batches++; return nil }
+	if err := db3.Migrate(bg); err != nil {
+		t.Fatalf("Fortsetzung: %v", err)
+	}
+	if err := db3.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n != rows {
+		t.Fatalf("Zeilen nach Fortsetzung = %d (%v), erwartet %d", n, err, rows)
+	}
+	if kind, _ := db3.dial.tableKind(db3.q(), "geo_firma_vorglobal"); kind != 0 {
+		t.Fatal("Umbau-Rest geo_firma_vorglobal existiert noch")
+	}
+	if batches < 5 {
+		t.Fatalf("nur %d Stapel für %d Zeilen bei Stapelgröße 100", batches, rows)
 	}
 }
