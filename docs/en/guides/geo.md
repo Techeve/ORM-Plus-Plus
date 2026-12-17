@@ -120,6 +120,25 @@ it: if an existing partition is not in the declared tablespace, `Migrate`
 reports `ErrPlacementMismatch` instead of faking a rebind.
 :::
 
+## Switching a partitioned model to GeoGlobal
+
+If a geo-partitioned CRUD model switches to `orm.GeoGlobal()`, `Migrate`
+rebuilds the table: indexes and table are renamed aside
+(`<table>_vorglobal`), the table is recreated unpartitioned in the default
+placement, rows are copied (keeping their geo label), the old table is dropped,
+and the foreign keys of child tables are re-added on the now unpartitioned
+target. The rebuild is resumable; the next `Migrate` continues at the marker.
+
+Uniqueness then holds across all regions. If the old table contains duplicates
+across regions (for example after a race between two nodes), `Migrate` aborts
+naming the violated uniqueness. Clean up the duplicates in
+`<table>_vorglobal` (keep one row per value) and run `Migrate` again.
+
+**Event-sourced models** are not rebuilt by ORM++: `Migrate` reports with the
+table name and procedure that read model, archive and snapshots must be
+recreated by hand as plain tables (`CREATE TABLE`, `INSERT … SELECT`,
+`DROP TABLE`, `RENAME`), or that the model should stay without `GeoGlobal`.
+
 ## Moving to another region
 
 ```go

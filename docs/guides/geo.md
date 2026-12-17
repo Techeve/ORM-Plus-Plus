@@ -122,6 +122,27 @@ deklarierten Tablespace, meldet `Migrate` `ErrPlacementMismatch`, statt eine
 Umbindung vorzutäuschen.
 :::
 
+## Umstellung eines partitionierten Modells auf GeoGlobal
+
+Wechselt ein bisher geo-partitioniertes CRUD-Modell auf `orm.GeoGlobal()`,
+baut `Migrate` die Tabelle um: Indizes und Tabelle werden beiseite benannt
+(`<tabelle>_vorglobal`), die Tabelle entsteht unpartitioniert in der
+Standardplatzierung, die Zeilen werden kopiert (mit ihrem Geo-Etikett), die
+Alt-Tabelle fällt weg, und die Fremdschlüssel der Kindtabellen werden auf das
+nun unpartitionierte Ziel nachgezogen. Der Umbau ist wiederaufnehmbar; er läuft
+beim nächsten `Migrate` an der Marke weiter.
+
+Eindeutigkeit gilt danach über alle Regionen. Stehen in der Alt-Tabelle
+Dubletten über Regionen hinweg (etwa nach einem Wettlauf zweier Knoten),
+bricht `Migrate` mit dem Namen der verletzten Eindeutigkeit ab. Dubletten in
+`<tabelle>_vorglobal` bereinigen (je Wert eine Zeile behalten), `Migrate`
+erneut starten.
+
+**Event-sourced Modelle** baut ORM++ nicht um: `Migrate` meldet mit Tabellennamen
+und Vorgehen, dass Read-Model, Archiv und Snapshots von Hand als normale
+Tabellen neu angelegt werden müssen (`CREATE TABLE`, `INSERT … SELECT`,
+`DROP TABLE`, `RENAME`), oder dass das Modell ohne `GeoGlobal` bleiben soll.
+
 ## Umzug in eine andere Region
 
 ```go

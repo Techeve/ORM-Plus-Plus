@@ -3,10 +3,13 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Physische Geo-Residenz: Partitionen gegen die deklarierte Topologie
@@ -116,6 +119,12 @@ func (d *DB) reconcileGeoPartitions(ctx context.Context) error {
 	defer d.releaseLease(ctx, "geo-partitions")
 
 	for _, m := range d.reg.ordered {
+		if m.opts.geoMode == geoGlobal {
+			if err := d.reconcileGlobal(ctx, m); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, spec := range d.geoTables(m) {
 			kind, err := d.dial.tableKind(d.q(), spec.table)
 			if err != nil {
@@ -207,38 +216,183 @@ func (d *DB) rebuildPartitioned(ctx context.Context, spec geoTableSpec) error {
 		return err
 	}
 
-	// Kopie über die Schnittmenge der Spalten (die Alt-Tabelle kann
-	// zusätzliche deprecated-Spalten tragen), idempotent per Schlüssel.
-	oldCols, err := d.dial.tableColumns(d.q(), old)
-	if err != nil {
-		return err
-	}
-	newCols, err := d.dial.tableColumns(d.q(), spec.table)
-	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for _, c := range newCols {
-		have[c] = true
-	}
-	var cols []string
-	for _, c := range oldCols {
-		if have[c] {
-			cols = append(cols, c)
-		}
-	}
-	match := make([]string, len(spec.key))
-	for i, k := range spec.key {
-		match[i] = fmt.Sprintf("p.%q = a.%q", k, k)
-	}
-	if _, err := d.q().ExecContext(ctx, fmt.Sprintf(
-		`INSERT INTO %q (%s) SELECT %s FROM %q a WHERE NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`,
-		spec.table, quoteAll(cols...), prefixedCols("a", cols), old, spec.table,
-		strings.Join(match, " AND "))); err != nil {
+	if err := d.copyMissingRows(ctx, old, spec.table, spec.key); err != nil {
 		return err
 	}
 	_, err = d.q().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %q`, old))
 	return err
+}
+
+// copyMissingRows kopiert die Zeilen von from nach to über die Schnittmenge
+// der Spalten (die Alt-Tabelle kann zusätzliche deprecated-Spalten tragen),
+// idempotent per Schlüssel: vorhandene Zeilen bleiben unberührt.
+func (d *DB) copyMissingRows(ctx context.Context, from, to string, key []string) error {
+	fromCols, err := d.dial.tableColumns(d.q(), from)
+	if err != nil {
+		return err
+	}
+	toCols, err := d.dial.tableColumns(d.q(), to)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, c := range toCols {
+		have[c] = true
+	}
+	var cols []string
+	for _, c := range fromCols {
+		if have[c] {
+			cols = append(cols, c)
+		}
+	}
+	match := make([]string, len(key))
+	for i, k := range key {
+		match[i] = fmt.Sprintf("p.%q = a.%q", k, k)
+	}
+	_, err = d.q().ExecContext(ctx, fmt.Sprintf(
+		`INSERT INTO %q (%s) SELECT %s FROM %q a WHERE NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`,
+		to, quoteAll(cols...), prefixedCols("a", cols), from, to, strings.Join(match, " AND ")))
+	return err
+}
+
+// reconcileGlobal führt ein Model, das auf GeoGlobal wechselte, in die
+// unpartitionierte Form: eine Tabelle in der Standardplatzierung statt einer
+// Partition je Region. Läuft bei jedem Migrate; ein abgebrochener Umbau
+// (Marke `<tabelle>_vorglobal`) wird fortgesetzt.
+func (d *DB) reconcileGlobal(ctx context.Context, m *model) error {
+	if m.kind == kindEventSourced {
+		return d.refuseGlobalPartitioned(m)
+	}
+	kind, err := d.dial.tableKind(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	old, err := d.dial.tableKind(d.q(), m.table+"_vorglobal")
+	if err != nil {
+		return err
+	}
+	if kind != 'p' && old == 0 {
+		return nil
+	}
+	if err := d.rebuildUnpartitioned(ctx, m, kind); err != nil {
+		return fmt.Errorf("orm: %s auf GeoGlobal umstellen: %w", m.table, err)
+	}
+	return nil
+}
+
+// refuseGlobalPartitioned lehnt GeoGlobal auf einem event-sourced Model ab,
+// dessen Tabellen schon partitioniert sind: Read-Model, Archiv und Snapshots
+// hängen am Event-Log und ihr Umbau bleibt eine Betriebsentscheidung.
+func (d *DB) refuseGlobalPartitioned(m *model) error {
+	for _, t := range []string{m.table, esArchiveTable(m), esSnapsTable(m)} {
+		kind, err := d.dial.tableKind(d.q(), t)
+		if err != nil {
+			return err
+		}
+		if kind == 'p' {
+			return fmt.Errorf("orm: %s ist GeoGlobal deklariert, %s aber geo-partitioniert — "+
+				"ORM++ baut event-sourced Tabellen nicht um. Entweder %s wieder ohne GeoGlobal deklarieren "+
+				"oder Read-Model, Archiv und Snapshots von Hand als normale Tabellen neu anlegen "+
+				"(CREATE TABLE neu, INSERT … SELECT, DROP TABLE, RENAME) und Migrate danach erneut starten",
+				m.name, t, m.name)
+		}
+	}
+	return nil
+}
+
+// rebuildUnpartitioned ist die Umkehrung von rebuildPartitioned: Indizes
+// beiseite benennen, Tabelle wegbenennen (`_vorglobal`), unpartitioniert neu
+// anlegen, Zeilen kopieren, Alt-Tabelle fallen lassen, Fremdschlüssel der
+// Kindtabellen nachziehen. Jeder Schritt ist wiederholbar; ein Abbruch setzt
+// beim nächsten Migrate an der Marke fort.
+//
+// Schlägt die Kopie an der jetzt globalen Eindeutigkeit fehl, steht die Alt-
+// Tabelle noch da: Dubletten dort bereinigen, Migrate erneut starten.
+func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) error {
+	table, old := m.table, m.table+"_vorglobal"
+	oldKind, err := d.dial.tableKind(d.q(), old)
+	if err != nil {
+		return err
+	}
+	if curKind == 'p' {
+		if oldKind != 0 {
+			return fmt.Errorf("%s (partitioniert) und %s existieren beide — manuell auflösen", table, old)
+		}
+		if err := d.setAsidePartitioned(ctx, table, old); err != nil {
+			return err
+		}
+	}
+	// Anlegen ist idempotent (execDDL kennt "existiert bereits"): auch eine
+	// halb angelegte Tabelle eines abgebrochenen Laufs wird vervollständigt.
+	for _, stmt := range createTableSQL(d, m) {
+		if err := d.execDDL(ctx, stmt); err != nil {
+			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
+		}
+	}
+	if err := d.copyMissingRows(ctx, old, table, []string{m.pk.column}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return fmt.Errorf("Zeilen aus %s verletzen die globale Eindeutigkeit (%s) — "+
+				"Dubletten in %s bereinigen (je Wert eine Zeile behalten) und Migrate erneut starten, "+
+				"es setzt fort: %w", old, pgErr.ConstraintName, old, err)
+		}
+		return err
+	}
+	if _, err := d.q().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %q`, old)); err != nil {
+		return err
+	}
+	return d.restoreIncomingFKs(ctx, m)
+}
+
+// setAsidePartitioned benennt Tabelle und Indizes einer partitionierten
+// Tabelle beiseite (Indexnamen sind schemaweit).
+func (d *DB) setAsidePartitioned(ctx context.Context, table, old string) error {
+	idxs, err := d.dial.tableIndexes(d.q(), table)
+	if err != nil {
+		return err
+	}
+	for _, ix := range idxs {
+		if strings.HasSuffix(ix, "_vorglobal") {
+			continue
+		}
+		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX %q RENAME TO %q`, ix, ix+"_vorglobal")); err != nil {
+			return err
+		}
+	}
+	return d.execDDL(ctx, fmt.Sprintf(`ALTER TABLE %q RENAME TO %q`, table, old))
+}
+
+// restoreIncomingFKs legt die Fremdschlüssel der Kindtabellen auf das jetzt
+// unpartitionierte Ziel an. Auf dem partitionierten Ziel waren sie nicht
+// darstellbar; ondelete=cascade/setnull läge sonst bei niemandem, weil die
+// Engine GeoGlobal-Ziele nicht emuliert.
+func (d *DB) restoreIncomingFKs(ctx context.Context, m *model) error {
+	existing, err := d.dial.incomingFKs(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, fk := range existing {
+		have[fk[1]] = true
+	}
+	for _, child := range m.referencedBy {
+		if child.kind == kindEventSourced {
+			continue // Read-Models tragen nie FKs
+		}
+		for _, f := range child.fields {
+			name := fmt.Sprintf("fk_%s_%s", child.table, f.column)
+			if f.ref != m || have[name] {
+				continue
+			}
+			if err := d.execDDL(ctx, fmt.Sprintf(
+				`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
+				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())); err != nil {
+				return fmt.Errorf("Fremdschlüssel %s.%s: %w", child.table, f.column, err)
+			}
+			have[name] = true // referencedBy kann ein Kind mehrfach führen
+		}
+	}
+	return nil
 }
 
 func prefixedCols(alias string, cols []string) string {

@@ -1,0 +1,174 @@
+package orm
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// Plattformmodelle wechseln von GeoScoped (partitioniert) auf GeoGlobal
+// (eine Tabelle, Standardplatzierung): Migrate baut die Bestands-Tabelle um
+// (Umkehrung von rebuildPartitioned) oder bricht verständlich ab.
+
+func globalTestDB(t *testing.T, store func() Driver, global bool, version int) (*DB, context.Context) {
+	t.Helper()
+	db, err := Open(store())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	var opts []ModelOption
+	if global {
+		opts = append(opts, GeoGlobal())
+	}
+	Register[GeoFirma](db, CRUD(), opts...)
+	Register[GeoVertrag](db, CRUD())
+	Topology(db, Region("eu-central"), Region("na"))
+	SchemaVersion(db, version)
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate (global=%t): %v", global, err)
+	}
+	return db, WithTenant(context.Background(), SingleTenant)
+}
+
+func TestGeoGlobalUmbauBestehenderTabelle(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+
+	db1, ctx1 := globalTestDB(t, store, false, 1)
+	a, b := &GeoFirma{Name: "A"}, &GeoFirma{Name: "B"}
+	if err := Repo[GeoFirma](db1).Insert(WithGeo(ctx1, "eu-central"), a); err != nil {
+		t.Fatal(err)
+	}
+	if err := Repo[GeoFirma](db1).Insert(WithGeo(ctx1, "na"), b); err != nil {
+		t.Fatal(err)
+	}
+	v := &GeoVertrag{FirmaID: a.ID, Nummer: "V-1"}
+	if err := Repo[GeoVertrag](db1).Insert(WithGeo(ctx1, "eu-central"), v); err != nil {
+		t.Fatal(err)
+	}
+	if partitioniert(db1) {
+		if kind, _ := db1.dial.tableKind(db1.q(), "geo_firma"); kind != 'p' {
+			t.Fatalf("Ausgangslage: relkind %q, erwartet 'p'", kind)
+		}
+	}
+	db1.Close()
+
+	db2, ctx2 := globalTestDB(t, store, true, 2)
+	if partitioniert(db2) {
+		if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma"); kind != 'r' {
+			t.Fatalf("nach dem Umbau: relkind %q, erwartet 'r' (unpartitioniert)", kind)
+		}
+		if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_vorglobal"); kind != 0 {
+			t.Fatal("Umbau-Rest geo_firma_vorglobal existiert noch")
+		}
+	}
+	var n int
+	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("Zeilen nach Umbau = %d (%v)", n, err)
+	}
+	// Die Zeilen behalten ihr Geo-Etikett.
+	var geo string
+	if err := db2.q().QueryRowContext(bg, `SELECT geo FROM geo_firma WHERE id = ?`, b.ID.String()).Scan(&geo); err != nil || geo != "na" {
+		t.Fatalf("Geo von B = %q (%v)", geo, err)
+	}
+	// Lesen und Schreiben ohne Rücksicht auf die Region der Zeile.
+	if got, err := Repo[GeoFirma](db2).Get(WithGeo(ctx2, "eu-central"), b.ID); err != nil || got.Name != "B" {
+		t.Fatalf("Get von B unter eu-central: %v (%v)", got, err)
+	}
+	if err := Repo[GeoFirma](db2).Upsert(WithGeo(ctx2, "eu-central"), &GeoFirma{ID: b.ID, Name: "B2"}); err != nil {
+		t.Fatalf("Upsert nach Umbau: %v", err)
+	}
+	if err := Repo[GeoFirma](db2).Insert(WithGeo(ctx2, "na"), &GeoFirma{Name: "A"}); err == nil {
+		t.Fatal("Unique über Regionen: doppelter Name wurde angenommen")
+	}
+	// Die Kaskade läuft über den nachgezogenen Fremdschlüssel.
+	if err := Repo[GeoFirma](db2).Delete(ctx2, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Repo[GeoVertrag](db2).Get(ctx2, v.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Kaskade nach Umbau: %v", err)
+	}
+}
+
+// Verletzen Bestandszeilen die jetzt globale Eindeutigkeit (zwei Regionen,
+// derselbe Name), bricht Migrate verständlich ab und setzt nach der
+// Bereinigung fort.
+func TestGeoGlobalUmbauBrichtBeiDublettenAbUndSetztFort(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	db1, ctx1 := globalTestDB(t, store, false, 1)
+	if !partitioniert(db1) {
+		t.Skip("Dubletten über Regionen gibt es nur auf partitionierten Backends")
+	}
+	if err := Repo[GeoFirma](db1).Insert(WithGeo(ctx1, "eu-central"), &GeoFirma{Name: "Doppelt"}); err != nil {
+		t.Fatal(err)
+	}
+	// Am Engine-Check vorbei, wie bei einem Wettlauf zweier Knoten.
+	if _, err := db1.q().ExecContext(bg, `INSERT INTO geo_firma (id, name, tenant_id, geo) VALUES (?, 'Doppelt', ?, 'na')`,
+		NewID().String(), SingleTenant.String()); err != nil {
+		t.Fatal(err)
+	}
+	db1.Close()
+
+	db2, err := Open(store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	Register[GeoFirma](db2, CRUD(), GeoGlobal())
+	Register[GeoVertrag](db2, CRUD())
+	Topology(db2, Region("eu-central"), Region("na"))
+	SchemaVersion(db2, 2)
+	err = db2.Migrate(bg)
+	if err == nil {
+		t.Fatal("Migrate lief trotz Dubletten durch")
+	}
+	for _, want := range []string{"geo_firma", "geo_firma_vorglobal", "Eindeutigkeit"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Fehlermeldung nennt %q nicht: %v", want, err)
+		}
+	}
+	// Bereinigen und fortsetzen.
+	if _, err := db2.q().ExecContext(bg, `DELETE FROM geo_firma_vorglobal WHERE geo = 'na'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Migrate(bg); err != nil {
+		t.Fatalf("Migrate nach Bereinigung: %v", err)
+	}
+	var n int
+	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("Zeilen nach Fortsetzung = %d (%v)", n, err)
+	}
+	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_vorglobal"); kind != 0 {
+		t.Fatal("Umbau-Rest geo_firma_vorglobal existiert noch")
+	}
+}
+
+// Event-sourced Tabellen baut ORM++ nicht um: klare Meldung statt stiller
+// Fehlfunktion auf halb partitionierten Tabellen.
+func TestGeoGlobalAufPartitioniertemEventSourcedModellBricht(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	db1, _ := geoTestDB(t, store, Region("eu-central"), Region("na"))
+	if !partitioniert(db1) {
+		t.Skip("nur auf partitionierten Backends")
+	}
+	db1.Close()
+	db2, err := Open(store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	Register[Ticket](db2, EventSourced(), ticketEvents(), GeoGlobal())
+	Register[Note](db2, CRUD())
+	Topology(db2, Region("eu-central"), Region("na"))
+	SchemaVersion(db2, 2)
+	err = db2.Migrate(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "ticket") || !strings.Contains(err.Error(), "GeoGlobal") {
+		t.Fatalf("Migrate auf partitioniertem ES-Modell mit GeoGlobal: %v", err)
+	}
+}
