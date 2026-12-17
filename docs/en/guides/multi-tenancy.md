@@ -37,6 +37,11 @@ err     = tenants.Archive(ctx, id)   // blocks new writes, existing data stays r
 
 1. **Insert verification:** every `Insert`/`Append` checks the context tenant ID
    against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`.
+   Several instances share the registry: a tenant created on another instance
+   is looked up on first use (throttled, so invented IDs cannot flood the
+   database), and one archived or deleted there is blocked here after at most
+   15 s. If the database is unreachable by then, the check fails instead of
+   guessing.
 2. **Write-once:** `tenant_id` is set at insert and immutable afterwards. There
    is no API to reassign a record.
 3. **Scope in every operation** — including by primary key.

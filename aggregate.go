@@ -257,7 +257,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		return Position{}, err
 	}
 	if m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return Position{}, err
 		}
 	}

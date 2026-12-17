@@ -475,9 +475,7 @@ func (t *TenantRegistry) beginImport(ctx context.Context, id ID) error {
 		id.String(), nowUTC().Format(time.RFC3339Nano), t.d.instanceID.String()); err != nil {
 		return err
 	}
-	t.mu.Lock()
-	t.cache[id] = "importing"
-	t.mu.Unlock()
+	t.set(id, "importing")
 	return nil
 }
 
@@ -490,9 +488,7 @@ func (t *TenantRegistry) finishImport(ctx context.Context, id ID) error {
 		`UPDATE ormpp_tenants SET status = 'active' WHERE tenant_id = ?`, id.String()); err != nil {
 		return err
 	}
-	t.mu.Lock()
-	t.cache[id] = "active"
-	t.mu.Unlock()
+	t.set(id, "active")
 	return nil
 }
 

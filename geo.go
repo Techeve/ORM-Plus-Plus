@@ -436,7 +436,7 @@ func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if !d.validGeo(toRegion) {
 		return fmt.Errorf("%w: %q", ErrRegionNotActive, toRegion)
 	}
-	if err := d.tenants.verify(tenant); err != nil {
+	if err := d.tenants.verify(ctx, tenant); err != nil {
 		return err
 	}
 	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}

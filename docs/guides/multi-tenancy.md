@@ -37,6 +37,11 @@ err     = tenants.Archive(ctx, id)   // blockiert neue Schreibvorgänge, Bestand
 
 1. **Insert-Verifikation:** Jeder `Insert`/`Append` prüft die Context-Tenant-ID
    gegen das Register — unbekannt oder archiviert ⇒ `orm.ErrUnknownTenant`.
+   Mehrere Instanzen teilen sich das Register: ein auf einer anderen Instanz
+   angelegter Tenant wird beim ersten Zugriff nachgeschlagen (gedrosselt, damit
+   erfundene IDs die Datenbank nicht fluten), ein dort archivierter oder
+   gelöschter Tenant ist nach spätestens 15 s auch hier gesperrt. Ist die
+   Datenbank dann nicht erreichbar, schlägt die Prüfung fehl statt zu raten.
 2. **Write-once:** `tenant_id` wird beim Insert gesetzt und ist danach
    unveränderlich. Es gibt keine API, einen Datensatz umzuhängen.
 3. **Scope in jeder Operation** — auch per Primärschlüssel.

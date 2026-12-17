@@ -112,7 +112,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 		vals = append(vals, v)
 	}
 	if r.m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return nil, err
 		}
 		vals = append(vals, tenant.String())

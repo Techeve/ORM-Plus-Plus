@@ -8,7 +8,18 @@ import (
 	"io"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+// Frische des Verifikations-Caches. Mehrere Instanzen teilen sich eine
+// Datenbank: ein Tenant, den eine andere Instanz anlegt oder archiviert,
+// muss hier binnen Sekunden ankommen.
+const (
+	tenantRefreshAfter = 10 * time.Second // älter: im Hintergrund neu laden
+	tenantMaxAge       = 15 * time.Second // noch älter: vor der Antwort neu laden
+	tenantLookupBurst  = 10               // Nachschlagen unbekannter IDs: Schub …
+	tenantLookupRate   = 5                // … und Dauerrate je Sekunde (Flutschutz)
 )
 
 // TenantInfo beschreibt einen Tenant im eingebauten Register.
@@ -21,15 +32,49 @@ type TenantInfo struct {
 
 // TenantRegistry ist das eingebaute Tenant-Register (ormpp_tenants).
 // Jeder Insert wird gegen dieses Register verifiziert (ErrUnknownTenant).
+//
+// Der Cache wird bei jeder Änderung dieser Instanz nachgezogen, kennt
+// unbekannte IDs per Einzelabfrage (einmal nachschlagen, gedrosselt) und
+// altert: Statusänderungen anderer Instanzen — etwa ein archivierter Tenant —
+// greifen nach spätestens tenantMaxAge.
 type TenantRegistry struct {
 	d *DB
 
-	mu    sync.RWMutex
-	cache map[ID]string // tenant_id → status
+	mu       sync.RWMutex
+	cache    map[ID]string // tenant_id → status
+	loadedAt time.Time     // Stand der letzten vollständigen Ladung
+	gen      uint64        // zählt lokale Änderungen (verwirft überholte Ladungen)
+
+	refreshing atomic.Bool
+	lookupSem  chan struct{} // ein Nachschlagen zugleich, Nachzügler lesen den Cache
+
+	tokenMu sync.Mutex
+	tokens  float64
+	tokenAt time.Time
+
+	refreshAfter, maxAge time.Duration // Vorgaben, in Tests verkürzt
+	lookups              atomic.Int64  // Einzelabfragen (Tests, Betriebssicht)
 }
 
 func newTenantRegistry(d *DB) *TenantRegistry {
-	return &TenantRegistry{d: d, cache: map[ID]string{}}
+	return &TenantRegistry{
+		d: d, cache: map[ID]string{},
+		lookupSem: make(chan struct{}, 1),
+		tokens:    tenantLookupBurst, tokenAt: time.Now(),
+		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge,
+	}
+}
+
+// set trägt eine lokale Statusänderung im Cache nach (status "" = entfernen).
+func (t *TenantRegistry) set(id ID, status string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gen++
+	if status == "" {
+		delete(t.cache, id)
+		return
+	}
+	t.cache[id] = status
 }
 
 // bootstrap legt den SingleTenant an und lädt den Verifikations-Cache.
@@ -51,6 +96,9 @@ const tenantSelect = `SELECT t.tenant_id, t.name,
 	FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`
 
 func (t *TenantRegistry) reload(ctx context.Context) error {
+	t.mu.RLock()
+	gen := t.gen
+	t.mu.RUnlock()
 	rows, err := t.d.q().QueryContext(ctx, `SELECT t.tenant_id,
 			CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`)
@@ -71,26 +119,116 @@ func (t *TenantRegistry) reload(ctx context.Context) error {
 		return err
 	}
 	t.mu.Lock()
-	t.cache = fresh
-	t.mu.Unlock()
+	defer t.mu.Unlock()
+	if t.gen != gen {
+		// Eine lokale Änderung ist dazwischengekommen; die Ladung kann sie
+		// überholt haben. Der Cache bleibt, der nächste Zugriff lädt neu.
+		return nil
+	}
+	t.cache, t.loadedAt = fresh, time.Now()
 	return nil
 }
 
-// verify prüft eine Tenant-ID gegen den Cache (Insert-Verifikation).
-func (t *TenantRegistry) verify(tenant ID) error {
+// refreshAsync lädt das Register im Hintergrund neu, höchstens eine Ladung
+// zugleich. Scheitert sie, setzt tenantMaxAge die Grenze.
+func (t *TenantRegistry) refreshAsync() {
+	if !t.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer t.refreshing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = t.reload(ctx)
+	}()
+}
+
+func (t *TenantRegistry) cached(tenant ID) (status string, age time.Duration) {
 	t.mu.RLock()
-	status, ok := t.cache[tenant]
-	t.mu.RUnlock()
+	defer t.mu.RUnlock()
+	return t.cache[tenant], time.Since(t.loadedAt)
+}
+
+// verify prüft eine Tenant-ID gegen den Cache (Insert-Verifikation).
+// Fail-closed: was weder der Cache noch ein Nachschlagen als aktiv
+// ausweist, ist unbekannt.
+func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
+	status, age := t.cached(tenant)
 	switch {
-	case ok && status == "active":
+	case age > t.maxAge:
+		// Veraltet (Hintergrundladung blieb aus): nicht auf Altem entscheiden.
+		if err := t.reload(ctx); err != nil {
+			return fmt.Errorf("orm: Tenant-Register veraltet und nicht ladbar: %w", err)
+		}
+		status, _ = t.cached(tenant)
+	case age > t.refreshAfter:
+		t.refreshAsync()
+	}
+	if status != "active" {
+		var err error
+		if status, err = t.lookup(ctx, tenant, status); err != nil {
+			return err
+		}
+	}
+	switch status {
+	case "active":
 		return nil
-	case ok && status == "importing":
+	case "importing":
 		// Ein abgebrochener Import lässt den Status stehen: der Tenant ist
 		// erkennbar unvollständig statt still halb gefüllt.
 		return fmt.Errorf("%w: %s", ErrImportIncomplete, tenant)
 	default:
 		return fmt.Errorf("%w: %s", ErrUnknownTenant, tenant)
 	}
+}
+
+// lookup fragt den Status eines nicht aktiven (oder unbekannten) Tenants
+// einmal in der Datenbank nach: ein auf einer anderen Instanz angelegter
+// oder fertig importierter Tenant ist sofort nutzbar. Die Drosselung hält
+// Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt der Cache.
+func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (string, error) {
+	if !t.takeLookupToken() {
+		return cached, nil
+	}
+	select {
+	case t.lookupSem <- struct{}{}:
+		defer func() { <-t.lookupSem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	// Ein Vorgänger hat den Tenant womöglich gerade geladen.
+	if status, _ := t.cached(tenant); status == "active" {
+		return status, nil
+	}
+	t.lookups.Add(1)
+	var status string
+	err := t.d.q().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
+		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id
+		WHERE t.tenant_id = ?`, tenant.String()).Scan(&status)
+	switch err {
+	case nil:
+		t.mu.Lock()
+		t.cache[tenant] = status
+		t.mu.Unlock()
+		return status, nil
+	case sql.ErrNoRows:
+		return "", nil
+	default:
+		return "", fmt.Errorf("orm: Tenant %s nachschlagen: %w", tenant, err)
+	}
+}
+
+func (t *TenantRegistry) takeLookupToken() bool {
+	t.tokenMu.Lock()
+	defer t.tokenMu.Unlock()
+	now := time.Now()
+	t.tokens = min(tenantLookupBurst, t.tokens+now.Sub(t.tokenAt).Seconds()*tenantLookupRate)
+	t.tokenAt = now
+	if t.tokens < 1 {
+		return false
+	}
+	t.tokens--
+	return true
 }
 
 // Create legt einen neuen Tenant an.
@@ -106,9 +244,7 @@ func (t *TenantRegistry) Create(ctx context.Context, info TenantInfo) (TenantInf
 	if err != nil {
 		return TenantInfo{}, fmt.Errorf("orm: Tenant anlegen: %w", err)
 	}
-	t.mu.Lock()
-	t.cache[info.ID] = "active"
-	t.mu.Unlock()
+	t.set(info.ID, "active")
 	return info, nil
 }
 
@@ -147,9 +283,7 @@ func (t *TenantRegistry) Archive(ctx context.Context, id ID) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	t.mu.Lock()
-	t.cache[id] = "archived"
-	t.mu.Unlock()
+	t.set(id, "archived")
 	return nil
 }
 
@@ -351,9 +485,7 @@ func (t *TenantRegistry) Purge(ctx context.Context, id ID) error {
 	if err != nil {
 		return err
 	}
-	t.mu.Lock()
-	delete(t.cache, id)
-	t.mu.Unlock()
+	t.set(id, "")
 	return nil
 }
 
