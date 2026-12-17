@@ -65,14 +65,14 @@ func TestDSNConnectTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			defer c.Close() // annehmen und schweigen
+			defer func() { _ = c.Close() }() // annehmen und schweigen
 		}
 	}()
 	dsn := "postgres://u:p@" + ln.Addr().String() + "/x?sslmode=disable&connect_timeout=1"

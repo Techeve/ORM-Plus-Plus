@@ -405,7 +405,7 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) e
 	if err := d.copyMissingRows(ctx, old, table, []string{m.pk.column}); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return fmt.Errorf("Zeilen aus %s verletzen die globale Eindeutigkeit (%s) — "+
+			return fmt.Errorf("orm: Zeilen aus %s verletzen die globale Eindeutigkeit (%s) — "+
 				"Dubletten in %s bereinigen (je Wert eine Zeile behalten) und Migrate erneut starten, "+
 				"es setzt fort: %w", old, pgErr.ConstraintName, old, err)
 		}
@@ -505,7 +505,7 @@ func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("Indizes auf %s werden nicht gültig: %s", m.table, strings.Join(slices.Sorted(maps.Keys(stmts)), ", "))
+	return fmt.Errorf("orm: Indizes auf %s werden nicht gültig: %s", m.table, strings.Join(slices.Sorted(maps.Keys(stmts)), ", "))
 }
 
 // unusableIndexes nennt die deklarierten Indizes, die fehlen oder (PostgreSQL-
@@ -576,7 +576,7 @@ func (d *DB) restoreIncomingFKs(ctx context.Context, m *model) error {
 			if err := d.execDDL(ctx, fmt.Sprintf(
 				`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
 				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())); err != nil {
-				return fmt.Errorf("Fremdschlüssel %s.%s: %w", child.table, f.column, err)
+				return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
 			}
 			have[name] = true // referencedBy kann ein Kind mehrfach führen
 		}
