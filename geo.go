@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -323,10 +325,26 @@ func (d *DB) reconcileGlobal(ctx context.Context, m *model) error {
 	if kind != 'p' && old == 0 {
 		return nil
 	}
-	if err := d.rebuildUnpartitioned(ctx, m, kind); err != nil {
-		return fmt.Errorf("orm: %s auf GeoGlobal umstellen: %w", m.table, err)
+	// Der Umbau ist wiederaufnehmbar: ein Konfliktabbruch (YugabyteDB meldet
+	// unter gleichzeitiger DDL "catalog snapshot invalidated", SQLSTATE 40001,
+	// auch bei Abfragen) lässt ihn ab dem Marker erneut laufen.
+	for attempt := 1; ; attempt++ {
+		err := d.rebuildUnpartitioned(ctx, m, kind)
+		if err == nil {
+			return nil
+		}
+		if !isRetryable(err) || attempt >= 10 {
+			return fmt.Errorf("orm: %s auf GeoGlobal umstellen: %w", m.table, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+		if kind, err = d.dial.tableKind(d.q(), m.table); err != nil {
+			return err
+		}
 	}
-	return nil
 }
 
 // refuseGlobalPartitioned lehnt GeoGlobal auf einem event-sourced Model ab,
@@ -381,7 +399,7 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) e
 			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
 		}
 	}
-	if err := d.verifyDeclaredIndexes(m); err != nil {
+	if err := d.ensureDeclaredIndexes(ctx, m); err != nil {
 		return err
 	}
 	if err := d.copyMissingRows(ctx, old, table, []string{m.pk.column}); err != nil {
@@ -443,24 +461,82 @@ func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
 	return nil
 }
 
-// verifyDeclaredIndexes stellt vor dem Kopieren sicher, dass die neue Tabelle
-// ihre Indizes wirklich trägt — allen voran die Eindeutigkeit, die beim Kopieren
-// Dubletten aufdecken soll.
-func (d *DB) verifyDeclaredIndexes(m *model) error {
-	have, err := d.dial.tableIndexes(d.q(), m.table)
-	if err != nil {
-		return err
-	}
-	set := map[string]bool{}
-	for _, ix := range have {
-		set[ix] = true
-	}
-	for _, ix := range declaredIndexNames(m) {
-		if !set[ix] {
-			return fmt.Errorf("Index %s fehlt auf der neuen Tabelle %s", ix, m.table)
+// ensureDeclaredIndexes stellt vor dem Kopieren sicher, dass die neue Tabelle
+// ihre Indizes wirklich trägt und sie einsatzbereit sind — allen voran die
+// Eindeutigkeit, die beim Kopieren Dubletten aufdecken soll. YugabyteDB baut
+// einen Index im Hintergrund auf; solange er nicht gültig ist, erzwingt er
+// nichts, und unter gleichzeitiger DDL dauert das spürbar. Fehlende Indizes
+// werden angelegt, ungültige abgewartet (höchstens eine Minute).
+func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
+	stmts := map[string]string{}
+	for _, stmt := range indexStmts(m, false) {
+		if g := indexNameRE.FindStringSubmatch(stmt); g != nil {
+			stmts[g[1]] = stmt
 		}
 	}
-	return nil
+	for range 120 {
+		bad, err := d.unusableIndexes(m, stmts)
+		if err != nil {
+			return err
+		}
+		if len(bad) == 0 {
+			return nil
+		}
+		for _, ix := range bad {
+			if err := d.execDDL(ctx, stmts[ix]); err != nil { // "existiert bereits" zählt als erledigt
+				return fmt.Errorf("%w (%s)", err, stmts[ix])
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("Indizes auf %s werden nicht gültig: %s", m.table, strings.Join(slices.Sorted(maps.Keys(stmts)), ", "))
+}
+
+// unusableIndexes nennt die deklarierten Indizes, die fehlen oder (PostgreSQL-
+// Katalog) nicht gültig und bereit sind.
+func (d *DB) unusableIndexes(m *model, declared map[string]string) ([]string, error) {
+	have, err := d.dial.tableIndexes(d.q(), m.table)
+	if err != nil {
+		return nil, err
+	}
+	bad := map[string]bool{}
+	present := map[string]bool{}
+	for _, ix := range have {
+		present[ix] = true
+	}
+	for ix := range declared {
+		if !present[ix] {
+			bad[ix] = true
+		}
+	}
+	if _, ok := d.dial.(pgDialect); ok {
+		rows, err := d.q().QueryContext(bgCtx(), `
+			SELECT c.relname FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
+			WHERE t.relname = ? AND t.relnamespace = current_schema()::regnamespace
+			  AND (NOT i.indisvalid OR NOT i.indisready)`, m.table)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			if _, ok := declared[name]; ok {
+				bad[name] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return slices.Sorted(maps.Keys(bad)), nil
 }
 
 // restoreIncomingFKs legt die Fremdschlüssel der Kindtabellen auf das jetzt
