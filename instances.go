@@ -13,6 +13,43 @@ const instanceTTL = 60 * time.Second
 // heartbeatEvery: Abstand zwischen zwei Heartbeats der Instanz.
 const heartbeatEvery = 5 * time.Second
 
+// Aufräumen des Instanzregisters: jeder Prozessstart legt eine Zeile an,
+// beendete Instanzen (kill, Absturz) melden sich nie ab. Zeilen ohne
+// Herzschlag seit instanceRetention fliegen in begrenzten Stapeln raus —
+// weit jenseits instanceTTL, damit keine lebende oder nur kurz verstummte
+// Instanz betroffen ist. Leases hängen nicht an den Zeilen.
+const (
+	instanceRetention  = time.Hour
+	instancePruneBatch = 500
+	instancePruneEvery = 10 * time.Minute
+)
+
+// pruneInstances entfernt abgelaufene Instanzzeilen; höchstens 20 Stapel je
+// Aufruf, den Rest holt der nächste.
+func (d *DB) pruneInstances(ctx context.Context) error {
+	for range 20 {
+		n, err := d.pruneInstancesBatch(ctx)
+		if err != nil || n < instancePruneBatch {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
+	cutoff := nowUTC().Add(-instanceRetention).Format(time.RFC3339Nano)
+	res, err := d.q().ExecContext(ctx, fmt.Sprintf(`
+		DELETE FROM ormpp_instances WHERE instance_id IN (
+			SELECT instance_id FROM ormpp_instances
+			WHERE last_heartbeat < ? AND instance_id <> ? LIMIT %d)`, instancePruneBatch),
+		cutoff, d.instanceID.String())
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
 // aktualisiert ihre Schema-Version und den Heartbeat.
 func (d *DB) registerInstance(ctx context.Context) error {
@@ -29,6 +66,8 @@ func (d *DB) registerInstance(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("orm: Instanz registrieren: %w", err)
 	}
+	// Aufräumen ist Pflege, kein Startbedingung: ein Fehler hält den Start nicht auf.
+	_ = d.pruneInstances(ctx)
 	return nil
 }
 

@@ -149,6 +149,7 @@ func (d *DB) heartbeatLoop(ctx context.Context) {
 	defer d.workerWG.Done()
 	tick := time.NewTicker(d.beatEvery)
 	defer tick.Stop()
+	lastPrune := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -156,6 +157,10 @@ func (d *DB) heartbeatLoop(ctx context.Context) {
 		case <-tick.C:
 			bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = d.heartbeat(bctx)
+			if time.Since(lastPrune) >= instancePruneEvery {
+				_ = d.pruneInstances(bctx)
+				lastPrune = time.Now()
+			}
 			cancel()
 		}
 	}
