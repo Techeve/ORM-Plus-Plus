@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -321,6 +322,9 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) e
 		if err := d.setAsidePartitioned(ctx, table, old); err != nil {
 			return err
 		}
+		if err := d.renameDeclaredIndexesAside(ctx, m); err != nil {
+			return err
+		}
 	}
 	// Anlegen ist idempotent (execDDL kennt "existiert bereits"): auch eine
 	// halb angelegte Tabelle eines abgebrochenen Laufs wird vervollständigt.
@@ -328,6 +332,9 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) e
 		if err := d.execDDL(ctx, stmt); err != nil {
 			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
 		}
+	}
+	if err := d.verifyDeclaredIndexes(m); err != nil {
+		return err
 	}
 	if err := d.copyMissingRows(ctx, old, table, []string{m.pk.column}); err != nil {
 		var pgErr *pgconn.PgError
@@ -338,7 +345,7 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) e
 		}
 		return err
 	}
-	if _, err := d.q().ExecContext(ctx, fmt.Sprintf(`DROP TABLE %q`, old)); err != nil {
+	if err := d.execDDL(ctx, fmt.Sprintf(`DROP TABLE %q`, old)); err != nil {
 		return err
 	}
 	return d.restoreIncomingFKs(ctx, m)
@@ -360,6 +367,52 @@ func (d *DB) setAsidePartitioned(ctx context.Context, table, old string) error {
 		}
 	}
 	return d.execDDL(ctx, fmt.Sprintf(`ALTER TABLE %q RENAME TO %q`, table, old))
+}
+
+var indexNameRE = regexp.MustCompile(`CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?"([^"]+)"`)
+
+// declaredIndexNames nennt die Indizes, die ein Model auf seiner Tabelle trägt.
+func declaredIndexNames(m *model) []string {
+	var names []string
+	for _, stmt := range indexStmts(m, false) {
+		if g := indexNameRE.FindStringSubmatch(stmt); g != nil {
+			names = append(names, g[1])
+		}
+	}
+	return names
+}
+
+// renameDeclaredIndexesAside benennt die deklarierten Indizes beiseite, auch
+// wenn tableIndexes sie nicht liefert (YugabyteDB listet die Indizes einer
+// partitionierten Tabelle nicht auf). Sonst hielte "existiert bereits" die
+// Neuanlage für erledigt, und mit der Alt-Tabelle verschwände der Index.
+func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
+	for _, ix := range declaredIndexNames(m) {
+		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix, ix+"_vorglobal")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyDeclaredIndexes stellt vor dem Kopieren sicher, dass die neue Tabelle
+// ihre Indizes wirklich trägt — allen voran die Eindeutigkeit, die beim Kopieren
+// Dubletten aufdecken soll.
+func (d *DB) verifyDeclaredIndexes(m *model) error {
+	have, err := d.dial.tableIndexes(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	set := map[string]bool{}
+	for _, ix := range have {
+		set[ix] = true
+	}
+	for _, ix := range declaredIndexNames(m) {
+		if !set[ix] {
+			return fmt.Errorf("Index %s fehlt auf der neuen Tabelle %s", ix, m.table)
+		}
+	}
+	return nil
 }
 
 // restoreIncomingFKs legt die Fremdschlüssel der Kindtabellen auf das jetzt
