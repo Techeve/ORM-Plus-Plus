@@ -466,7 +466,8 @@ func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
 // Eindeutigkeit, die beim Kopieren Dubletten aufdecken soll. YugabyteDB baut
 // einen Index im Hintergrund auf; solange er nicht gültig ist, erzwingt er
 // nichts, und unter gleichzeitiger DDL dauert das spürbar. Fehlende Indizes
-// werden angelegt, ungültige abgewartet (höchstens eine Minute).
+// werden angelegt, ungültige abgewartet und nach 30 Sekunden einmal neu
+// angelegt (höchstens zwei Minuten).
 func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 	stmts := map[string]string{}
 	for _, stmt := range indexStmts(m, false) {
@@ -474,7 +475,8 @@ func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 			stmts[g[1]] = stmt
 		}
 	}
-	for range 120 {
+	waited := map[string]int{}
+	for range 240 {
 		bad, err := d.unusableIndexes(m, stmts)
 		if err != nil {
 			return err
@@ -483,6 +485,16 @@ func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 			return nil
 		}
 		for _, ix := range bad {
+			waited[ix]++
+			// Ein abgebrochener Aufbau wird nie gültig: nach 30 Sekunden
+			// Warten wird der Index einmal verworfen und neu angelegt. Nur
+			// einmal, damit ein langsamer, aber laufender Aufbau unter Last
+			// nicht immer wieder abgerissen wird.
+			if waited[ix] == 60 {
+				if err := d.execDDL(ctx, fmt.Sprintf(`DROP INDEX IF EXISTS %q`, ix)); err != nil {
+					return err
+				}
+			}
 			if err := d.execDDL(ctx, stmts[ix]); err != nil { // "existiert bereits" zählt als erledigt
 				return fmt.Errorf("%w (%s)", err, stmts[ix])
 			}

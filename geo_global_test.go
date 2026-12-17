@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -253,5 +255,52 @@ func TestGeoGlobalUmbauKopiertInStapelnUndSetztNachAbbruchFort(t *testing.T) {
 	}
 	if batches < 5 {
 		t.Fatalf("nur %d Stapel für %d Zeilen bei Stapelgröße 100", batches, rows)
+	}
+}
+
+// Ein abgebrochener Indexaufbau bleibt ungültig, bis jemand den Index
+// verwirft (PostgreSQL nach gescheitertem CREATE INDEX CONCURRENTLY,
+// YugabyteDB nach gescheitertem Backfill). ensureDeclaredIndexes darf darauf
+// nicht bis zur Frist warten, sondern legt ihn neu an.
+func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
+	t.Parallel()
+	if b := os.Getenv("ORMPP_TEST_BACKEND"); b != "postgres" {
+		t.Skip("braucht PostgreSQL (CREATE INDEX CONCURRENTLY)")
+	}
+	db, _ := globalTestDB(t, newTestStore(t), true, 1)
+	m := db.reg.models[reflect.TypeFor[GeoFirma]()]
+	stmts := map[string]string{}
+	for _, stmt := range indexStmts(m, false) {
+		if g := indexNameRE.FindStringSubmatch(stmt); g != nil && strings.Contains(stmt, "UNIQUE") {
+			stmts[g[1]] = stmt
+		}
+	}
+	if len(stmts) != 1 {
+		t.Fatalf("erwartet genau einen Unique-Index, gefunden %v", stmts)
+	}
+	bg := context.Background()
+	for ix, stmt := range stmts {
+		mustExec(t, db, fmt.Sprintf(`DROP INDEX %q`, ix))
+		for range 2 {
+			mustExec(t, db, `INSERT INTO "geo_firma" ("id", "tenant_id", "geo", "name") VALUES (?, ?, 'na', 'Doppelt')`, NewID().String(), SingleTenant.String())
+		}
+		concurrent := strings.Replace(stmt, "INDEX", "INDEX CONCURRENTLY", 1)
+		if _, err := db.q().ExecContext(bg, concurrent); err == nil {
+			t.Fatal("Indexaufbau trotz Dublette erfolgreich")
+		}
+		if bad, err := db.unusableIndexes(m, stmts); err != nil || len(bad) != 1 {
+			t.Fatalf("Vorbedingung: ungültiger Index erwartet, %v (%v)", bad, err)
+		}
+		mustExec(t, db, `DELETE FROM "geo_firma" WHERE "id" = (SELECT min("id") FROM "geo_firma")`)
+	}
+	if err := db.ensureDeclaredIndexes(bg, m); err != nil {
+		t.Fatalf("ensureDeclaredIndexes: %v", err)
+	}
+}
+
+func mustExec(t *testing.T, db *DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.q().ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
 	}
 }
