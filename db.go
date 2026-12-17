@@ -43,7 +43,7 @@ type DB struct {
 	migrations    map[int][]MigrationStep // Version → Schritte (MigrationTo)
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
-	lastBeat      time.Time                   // nur vom Worker-Goroutine benutzt
+	pausedUntil   map[string]time.Time        // pausierte Worker-Aufgaben (nur Worker-Goroutine)
 	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
 	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
 
@@ -56,12 +56,20 @@ type DB struct {
 	watchers  map[*watcher]struct{}
 	wake      chan struct{} // weckt den Worker nach Append
 
+	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
+	faultHook      func(ctx context.Context, geo string) error
+	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
+	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
+	regionTimeout  time.Duration // Frist je Region und Aufgabe
+	regionPause    time.Duration // Pause einer scheiternden Region
+	beatEvery      time.Duration // Abstand der Herzschläge
+
 	workerCancel context.CancelFunc
 	workerWG     sync.WaitGroup
 }
 
 func (d *DB) db() *DB    { return d }
-func (d *DB) q() queryer { return dialq{q: d.sql, dial: d.dial} }
+func (d *DB) q() queryer { return dialq{q: autocommit{d.sql}, dial: d.dial} }
 func (d *DB) inTx() bool { return false }
 
 // qr liefert den Lese-Queryer: der getrennte Lese-Pool, wo vorhanden
@@ -133,7 +141,11 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		hostname:      host,
 		migrations:    map[int][]MigrationStep{},
 		leaseUntil:    map[string]time.Time{},
+		pausedUntil:   map[string]time.Time{},
 		reconciled:    map[*model]bool{},
+		regionTimeout: workerTaskTimeout,
+		regionPause:   workerTaskPause,
+		beatEvery:     heartbeatEvery,
 	}
 	d.tenants = newTenantRegistry(d)
 	return d, nil
@@ -255,6 +267,45 @@ func (d *DB) dataGeo(ctx context.Context) (string, error) {
 	return d.defaultGeo()
 }
 
+// homeGeo liefert das Geo, auf das Zugriffe auf ein Model beschnitten
+// werden: die Heimatregion des Tenants aus WithGeo. So fasst eine Abfrage
+// nur diese Partition an und hängt nicht an Regionen, die nichts mit dem
+// Tenant zu tun haben (fällt eine aus, bleibt der Tenant unberührt).
+//
+// Ausgenommen sind Fälle ohne bekannte Heimat: SingleTenant und
+// TenantFree-Zeilen tragen das Geo des schreibenden Knotens, GeoFlexible
+// legt die Heimat je Datensatz fest, GeoGlobal ist nicht partitioniert, und
+// ohne WithGeo gibt es nichts zu beschneiden. Die Regel hängt an der
+// Topologie, nicht am Backend (Verhaltensgleichheit).
+func (d *DB) homeGeo(ctx context.Context, m *model) (string, bool) {
+	if !m.tenanted() || !d.geoEngine(m) || m.opts.geoMode == geoFlexible {
+		return "", false
+	}
+	if t, ok := tenantFrom(ctx); !ok || t == SingleTenant {
+		return "", false
+	}
+	g, ok := geoFrom(ctx)
+	if !ok || !d.validGeo(g.home) {
+		return "", false
+	}
+	return g.home, true
+}
+
+// homeGeoOr liefert die Heimatregion oder "" (keine Beschneidung).
+func (d *DB) homeGeoOr(ctx context.Context, m *model) string {
+	geo, _ := d.homeGeo(ctx, m)
+	return geo
+}
+
+// scopeToHome hängt die Heimat-Bedingung an eine fertige WHERE-Klausel.
+func (d *DB) scopeToHome(ctx context.Context, m *model, query string, args []any) (string, []any) {
+	geo, ok := d.homeGeo(ctx, m)
+	if !ok {
+		return query, args
+	}
+	return query + ` AND "geo" = ?`, append(args[:len(args):len(args)], geo)
+}
+
 // defaultGeo liefert das Daten-Geo, wenn keins im Context steht.
 func (d *DB) defaultGeo() (string, error) {
 	if len(d.regions) == 0 {
@@ -278,8 +329,9 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
-	d.workerWG.Add(1)
+	d.workerWG.Add(2)
 	go d.workerLoop(wctx)
+	go d.heartbeatLoop(wctx)
 	return nil
 }
 
@@ -297,7 +349,20 @@ func (d *DB) Keys() KeyProvider { return d.opts.keys }
 func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 
 // Tx führt fn in einer Transaktion aus; Fehler oder Panic ⇒ Rollback.
+//
+// Bricht die Datenbank die Transaktion wegen eines Schreibkonflikts oder
+// Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
+// fünfmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
+// außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
+// gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {
+	return retryConflicts(ctx, func() error { return d.txOnce(ctx, fn) })
+}
+
+// txOnce ist Tx ohne Wiederholung — für Aufrufer, die Konflikte selbst
+// behandeln (Append wendet Events im Speicher an und darf nicht doppelt
+// laufen).
+func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 	stx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err

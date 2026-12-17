@@ -219,12 +219,12 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 					return err
 				}
 			}
-			done += int64(n)
-			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done, "running")
+			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done+int64(n), "running")
 		})
 		if err != nil {
 			return fmt.Errorf("orm: EncryptFields %s: %w", ce.name, err)
 		}
+		done += int64(n)
 		last = batchLast
 		throttleBatch(plan.Throttle, n, started)
 	}

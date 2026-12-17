@@ -35,10 +35,41 @@ orm.Topology(db,
 Sobald eine Topologie deklariert ist, partitioniert ORM++ auf PG/YB
 **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` — CRUD-Tabellen,
 ES-Read-Models, Event-Logs, Archive und Snapshots. Die API ändert sich dadurch
-nicht: Reads filtern nie auf Geo, `Get`/`Update`/`Delete` per ID finden den
-Datensatz in jeder Region. Bestehende Installationen mit unpartitionierten
+nicht. Bestehende Installationen mit unpartitionierten
 Tabellen überführt `Migrate` selbsttätig (wiederaufnehmbar; den ersten
 `Migrate` nach dem Upgrade in eine ruhige Phase legen).
+
+### Zugriffe bleiben in der Heimatregion
+
+In einem Kontext mit `orm.WithTenant` **und** `orm.WithGeo` fasst jeder Zugriff
+auf ein tenant-gebundenes Model nur die Zeilen dieser Heimatregion an: `Get`,
+`GetForUpdate`, `Update`, `Upsert`, `Delete`, Query-Builder (`All`, `First`,
+`Count`, `Exists`, `Iter`, `UpdateSet`, `Delete`), Referenz-, restrict- und
+Unique-Prüfungen sowie bei Event-Sourcing `Load`, `Refresh`, `AtVersion`,
+`History`, `Stream`/`Watch` und `Append`. Die Abfrage trägt `geo = '<Heimat>'`;
+Postgres/YugabyteDB lesen dann nur diese Partition. Fällt eine fremde Region
+aus, antworten die Abfragen des Tenants unverändert schnell — ohne die
+Beschneidung liefe jede Abfrage ohne Regionsfilter in den Timeout.
+
+Folge: **die Zeilen eines Tenants gehören in die Heimatregion des Kontexts.**
+Liegt ein Datensatz woanders (per `SetGeo` oder weil er unter einem anderen
+`WithGeo` geschrieben wurde), sieht ihn ein Kontext mit anderer Heimat nicht
+mehr. `MoveTenant` bleibt der Weg, einen Mandanten samt aller Zeilen
+umzuziehen; danach muss der Kontext die neue Heimat tragen.
+
+Nicht beschnitten wird:
+
+- Kontexte ohne `WithGeo` und Topologien ohne Regionen,
+- `orm.SingleTenant` und `TenantFree`-Modelle (deren Zeilen können in jeder
+  Region liegen),
+- `GeoFlexible`-Modelle (die Heimat steht je Datensatz fest, der Kontext kennt
+  sie nicht; Replikate sind noch reine Metadaten),
+- `GeoGlobal`-Modelle (nicht partitioniert),
+- Export, Import, `MoveTenant`, `SetGeo`, Worker und Projektionen: sie lesen
+  bewusst über alle Partitionen.
+
+Die Regel hängt an der Topologie, nicht am Backend: SQLite beschneidet
+genauso (Verhaltensgleichheit).
 
 Zwei Dinge übernimmt dabei die Engine, weil sie auf partitionierten Tabellen
 kein natives Pendant haben — auf allen Backends gleich, SQLite eingeschlossen:
@@ -90,6 +121,37 @@ verwendet das deshalb nicht: liegt eine bestehende Partition nicht im
 deklarierten Tablespace, meldet `Migrate` `ErrPlacementMismatch`, statt eine
 Umbindung vorzutäuschen.
 :::
+
+## Umstellung eines partitionierten Modells auf GeoGlobal
+
+Wechselt ein bisher geo-partitioniertes CRUD-Modell auf `orm.GeoGlobal()`,
+baut `Migrate` die Tabelle um: Indizes und Tabelle werden beiseite benannt
+(`<tabelle>_vorglobal`), die Tabelle entsteht unpartitioniert in der
+Standardplatzierung, die Zeilen werden kopiert (mit ihrem Geo-Etikett), die
+Alt-Tabelle fällt weg, und die Fremdschlüssel der Kindtabellen werden auf das
+nun unpartitionierte Ziel nachgezogen. Der Umbau ist wiederaufnehmbar; er läuft
+beim nächsten `Migrate` an der Marke weiter.
+
+Die Zeilen werden in Stapeln zu 5000 kopiert (nach Schlüsselbereich, jeder
+Stapel ein eigener kurzer Befehl). Ein `statement_timeout` in der DSN reißt die
+Umstellung deshalb auch bei Millionen Zeilen nicht ab, und ein Abbruch mitten
+im Kopieren verliert nichts: die Alt-Tabelle bleibt, der nächste `Migrate`
+überspringt bereits Kopiertes und macht weiter. Gemessen: 1,5 Mio. Zeilen
+unter `statement_timeout=8000` in rund zwei Minuten (PostgreSQL 16). Schreiben
+auf das Modell während der Umstellung ist nicht vorgesehen — Instanzen vorher
+stoppen oder das Modell in einem Wartungsfenster umstellen. Regionen, die nicht
+mehr deklariert sind, stören nicht: die Zeilen behalten ihr Geo-Etikett.
+
+Eindeutigkeit gilt danach über alle Regionen. Stehen in der Alt-Tabelle
+Dubletten über Regionen hinweg (etwa nach einem Wettlauf zweier Knoten),
+bricht `Migrate` mit dem Namen der verletzten Eindeutigkeit ab. Dubletten in
+`<tabelle>_vorglobal` bereinigen (je Wert eine Zeile behalten), `Migrate`
+erneut starten.
+
+**Event-sourced Modelle** baut ORM++ nicht um: `Migrate` meldet mit Tabellennamen
+und Vorgehen, dass Read-Model, Archiv und Snapshots von Hand als normale
+Tabellen neu angelegt werden müssen (`CREATE TABLE`, `INSERT … SELECT`,
+`DROP TABLE`, `RENAME`), oder dass das Modell ohne `GeoGlobal` bleiben soll.
 
 ## Umzug in eine andere Region
 

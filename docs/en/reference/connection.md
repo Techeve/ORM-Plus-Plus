@@ -18,6 +18,18 @@ job.
 
 **Drivers:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
+**Connection pool (Postgres/YugabyteDB):** at most 30 open and 10 idle
+connections, lifetime 10 min, idle time 5 min; the ping on open has 10 s. The
+DSN parameters `connect_timeout` (seconds, covers the whole connection setup)
+and `statement_timeout` (milliseconds, applies to every statement on every
+pool connection) are passed through by pgx — set both for distributed
+clusters so that a half-dead region cannot hold queries forever:
+
+```go
+orm.Yugabyte("postgres://user@host:5433/db?connect_timeout=3&statement_timeout=8000")
+```
+
+
 **Options:**
 
 | Option | Meaning | Default |

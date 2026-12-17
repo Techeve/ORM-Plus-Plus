@@ -11,6 +11,17 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL-Treiber (pgx, database/sql)
 )
 
+// Vorgaben des Verbindungspools. Zu wenige offene Verbindungen machen aus
+// einer langsamen Region einen toten Knoten: ein Dutzend hängender Abfragen
+// belegt sie alle. Die Lebensdauer lässt Verbindungen nach Failover und
+// Neustart des Servers nicht ewig am alten Knoten kleben.
+const (
+	poolMaxOpen      = 30
+	poolMaxIdle      = 10
+	poolConnLifetime = 10 * time.Minute
+	poolIdleTime     = 5 * time.Minute
+)
+
 type pgDriver struct {
 	dsn string
 	yb  bool
@@ -32,8 +43,10 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("orm: %s öffnen: %w", which, err)
 	}
-	sdb.SetMaxOpenConns(10)
-	sdb.SetConnMaxIdleTime(5 * time.Minute)
+	sdb.SetMaxOpenConns(poolMaxOpen)
+	sdb.SetMaxIdleConns(poolMaxIdle)
+	sdb.SetConnMaxLifetime(poolConnLifetime)
+	sdb.SetConnMaxIdleTime(poolIdleTime)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := sdb.PingContext(ctx); err != nil {

@@ -126,7 +126,7 @@ orm.Topology(db,
 
 **Geo-Partitionierung ist Kernfähigkeit — sie gilt für alle Tabellen:**
 
-Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht — Reads filtern weiterhin nie auf Geo, `Get`/`Update`/`Delete` per ID finden den Datensatz in jeder Region. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
+Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant`/Worker lesen sie über alle Regionen. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
 
 Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel enthalten muss, sind zwei Dinge nicht mehr nativ darstellbar und wandern in die Engine — **topologie-, nicht backend-gebunden**, damit SQLite sich identisch verhält:
 
@@ -597,6 +597,16 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 ```
 
 Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` nutzen Savepoints. Event-Appends (Abschnitt 7) dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
+
+**Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
+eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
+Commit), führt `Tx` den Rückruf bis zu fünfmal mit wachsender Wartezeit und
+Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
+deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
+gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb
+einer Transaktion (`Insert`, `Update`, `Delete`, `UpdateSet`) wiederholt
+ORM++ bei denselben Fehlern ebenso; scheitern alle Versuche, erhält der
+Aufrufer den Datenbankfehler.
 
 ---
 

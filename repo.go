@@ -112,7 +112,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 		vals = append(vals, v)
 	}
 	if r.m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return nil, err
 		}
 		vals = append(vals, tenant.String())
@@ -153,8 +153,9 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	if f.ref.tenanted() {
 		args = append(args, tenant.String())
 	}
+	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
 	var one int
-	if err := r.h.q().QueryRowContext(ctx, f.refSQL, args...).Scan(&one); err != nil {
+	if err := r.h.q().QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("%w: %s.%s → %s(%s)", ErrInvalidReference, r.m.name, f.name, f.refModel, target)
 		}
@@ -237,9 +238,10 @@ check:
 		conds = append(conds, fmt.Sprintf("%q <> ?", r.m.pk.column))
 		args = append(args, self.String())
 
+		query, args := d.scopeToHome(ctx, r.m, fmt.Sprintf(
+			"SELECT 1 FROM %q WHERE %s", r.m.table, strings.Join(conds, " AND ")), args)
 		var one int
-		err := r.h.q().QueryRowContext(ctx, fmt.Sprintf(
-			"SELECT 1 FROM %q WHERE %s", r.m.table, strings.Join(conds, " AND ")), args...).Scan(&one)
+		err := r.h.q().QueryRowContext(ctx, query, args...).Scan(&one)
 		switch err {
 		case sql.ErrNoRows:
 		case nil:
@@ -314,6 +316,7 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
+	query, args = r.h.db().scopeToHome(ctx, r.m, query, args)
 	if lock {
 		query += r.h.db().dial.forUpdate()
 	}
@@ -395,7 +398,8 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
-	res, err := r.h.q().ExecContext(ctx, r.m.sqlc.update, vals...)
+	update, vals := r.h.db().scopeToHome(ctx, r.m, r.m.sqlc.update, vals)
+	res, err := r.h.q().ExecContext(ctx, update, vals...)
 	if err != nil {
 		return err
 	}
@@ -457,7 +461,8 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 		if r.m.tenanted() {
 			uvals = append(uvals, tenant.String())
 		}
-		res, err := h.q().ExecContext(ctx, r.m.sqlc.upsertUpdate, uvals...)
+		upd, uvals := d.scopeToHome(ctx, r.m, r.m.sqlc.upsertUpdate, uvals)
+		res, err := h.q().ExecContext(ctx, upd, uvals...)
 		if err != nil {
 			return err
 		}
@@ -478,17 +483,17 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 	if err != nil {
 		return err
 	}
+	d := r.h.db()
 	// restrict-Vorprüfung für sprechende Fehler (der FK würde es auch verhindern).
 	for _, by := range r.m.referencedBy {
 		for _, f := range by.fields {
 			if f.ref == r.m && f.refOn == odRestrict {
-				var one int
-				err := r.h.q().QueryRowContext(ctx, f.restrictSQL, id.String()).Scan(&one)
-				if err == nil {
-					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
-				}
-				if err != sql.ErrNoRows {
+				used, err := d.referenced(ctx, r.h, by, f, id.String())
+				if err != nil {
 					return err
+				}
+				if used {
+					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
 				}
 			}
 		}
@@ -497,7 +502,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
-	d := r.h.db()
+	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
 	// Auf Geo-Modellen ist kein FK auf diese Tabelle darstellbar
 	// (partitioniertes Ziel) — setnull/cascade übernimmt die Engine.
 	// Wo ein nativer FK existiert (SQLite, kollabierte Backends), hat er
@@ -513,7 +518,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		}
 	}
 	del := func(h Handle) error {
-		res, err := h.q().ExecContext(ctx, r.m.sqlc.deleteByPK, args...)
+		res, err := h.q().ExecContext(ctx, deleteSQL, args...)
 		if err != nil {
 			return err
 		}
@@ -529,6 +534,21 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return d.Tx(ctx, func(tx Tx) error { return del(tx) })
 	}
 	return del(r.h)
+}
+
+// referenced meldet, ob eine Zeile von by.f auf id zeigt (restrict-Vorprüfung).
+func (d *DB) referenced(ctx context.Context, h Handle, by *model, f *field, id string) (bool, error) {
+	query, args := d.scopeToHome(ctx, by, f.restrictSQL, []any{id})
+	var one int
+	err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
+	switch err {
+	case nil:
+		return true, nil
+	case sql.ErrNoRows:
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // emulateOnDelete zieht die ondelete-Semantik der Referenzen nach, die auf
@@ -551,13 +571,15 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 			}
 			switch f.refOn {
 			case odSetNull:
-				if _, err := h.q().ExecContext(ctx, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q IN (%s)", by.table, f.column, f.column, ph), idArgs...); err != nil {
+				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
+					"UPDATE %q SET %q = NULL WHERE %q IN (%s)", by.table, f.column, f.column, ph), idArgs)
+				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
 					return err
 				}
 			case odCascade:
-				rows, err := h.q().QueryContext(ctx, fmt.Sprintf(
-					"SELECT %q FROM %q WHERE %q IN (%s)", by.pkColumn(), by.table, f.column, ph), idArgs...)
+				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
+					"SELECT %q FROM %q WHERE %q IN (%s)", by.pkColumn(), by.table, f.column, ph), idArgs)
+				rows, err := h.q().QueryContext(ctx, query, args...)
 				if err != nil {
 					return err
 				}
@@ -582,13 +604,12 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 					for _, gf := range gby.fields {
 						if gf.ref == by && gf.refOn == odRestrict {
 							for _, c := range children {
-								var one int
-								err := h.q().QueryRowContext(ctx, gf.restrictSQL, c).Scan(&one)
-								if err == nil {
-									return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, gby.name, gf.name)
-								}
-								if err != sql.ErrNoRows {
+								used, err := d.referenced(ctx, h, gby, gf, c)
+								if err != nil {
 									return err
+								}
+								if used {
+									return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, gby.name, gf.name)
 								}
 							}
 						}
@@ -597,8 +618,9 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 				if err := d.emulateOnDelete(ctx, h, by, children); err != nil {
 					return err
 				}
-				if _, err := h.q().ExecContext(ctx, fmt.Sprintf(
-					"DELETE FROM %q WHERE %q IN (%s)", by.table, f.column, ph), idArgs...); err != nil {
+				query, args = d.scopeToHome(ctx, by, fmt.Sprintf(
+					"DELETE FROM %q WHERE %q IN (%s)", by.table, f.column, ph), idArgs)
+				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
 					return err
 				}
 			}

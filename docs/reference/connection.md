@@ -18,6 +18,19 @@ Typ-Wörterbuch. `Open` führt **keine** Schema-Änderungen aus — das macht
 
 **Treiber:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
+**Verbindungspool (Postgres/YugabyteDB):** höchstens 30 offene und 10
+Leerlauf-Verbindungen, Lebensdauer 10 min, Leerlauf 5 min; der Ping beim
+Öffnen hat 10 s. Die DSN-Parameter `connect_timeout` (Sekunden, gilt für den
+ganzen Verbindungsaufbau) und `statement_timeout` (Millisekunden, gilt für
+jede Anweisung jeder Pool-Verbindung) reicht pgx durch — beides sollte für
+verteilte Cluster gesetzt sein, damit eine halb tote Region Abfragen nicht
+unbegrenzt festhält:
+
+```go
+orm.Yugabyte("postgres://user@host:5433/db?connect_timeout=3&statement_timeout=8000")
+```
+
+
 **Optionen:**
 
 | Option | Bedeutung | Default |

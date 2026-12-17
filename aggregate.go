@@ -4,14 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"iter"
 	"reflect"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Aggregate wird in ES-Modelle eingebettet und bringt Identität, Version
@@ -112,7 +109,7 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 	}
 	e := new(T)
 	agg := wireAggregate(m, e, h, id)
-	if err := d.foldInto(ctx, readQ(h), m, agg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, readQ(h), m, agg, tenant, d.homeGeoOr(ctx, m), 0, nil); err != nil {
 		return nil, err
 	}
 	if agg.version == 0 {
@@ -123,7 +120,11 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 
 // foldInto lädt Snapshot + Restevents und faltet sie durch Apply in agg.self.
 // upToSeq > 0 begrenzt auf eine Aggregat-Sequenz, upToTime auf einen Zeitpunkt.
-func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, upToSeq int64, upToTime *time.Time) error {
+//
+// geo beschneidet die Zugriffe auf die Heimatregion ("" = alle Regionen):
+// die Aufrufer aus der Anwendung übergeben d.homeGeo, Worker und Import
+// lesen bewusst über alle Partitionen.
+func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
 	if d.esTypes == nil {
 		return fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
 	}
@@ -135,6 +136,10 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 		if m.tenanted() {
 			query += ` AND tenant_id = ?`
 			args = append(args, tenant.String())
+		}
+		if geo != "" {
+			query += ` AND geo = ?`
+			args = append(args, geo)
 		}
 		if upToSeq > 0 {
 			query += ` AND aggregate_seq <= ?`
@@ -163,6 +168,10 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 	if m.tenanted() {
 		query += ` AND tenant_id = ?`
 		args = append(args, tenant.String())
+	}
+	if geo != "" {
+		query += ` AND geo = ?`
+		args = append(args, geo)
 	}
 	if upToSeq > 0 {
 		query += ` AND aggregate_seq <= ?`
@@ -245,7 +254,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		return Position{}, err
 	}
 	if m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return Position{}, err
 		}
 	}
@@ -292,16 +301,12 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		// (kleiner darf sie sein — Events vor dem Snapshot archiviert;
 		// Duplikate verhindert der PK). Geo-Pinning: das Daten-Geo klebt ab
 		// dem ersten Event am Aggregat, unabhängig vom Context-Geo.
-		var cur, geoSeq int64
-		var homeGeo string
-		row := q.QueryRowContext(ctx, m.es.sqlTopAndSeq, a.id.String())
-		switch err := row.Scan(&cur, &homeGeo, &geoSeq); err {
-		case nil:
-			geo = homeGeo
-		case sql.ErrNoRows:
-			cur = 0 // neues Aggregat, Geo bleibt das aus dem Context
-		default:
+		cur, homeGeo, geoSeq, found, err := a.logTop(ctx, q)
+		if err != nil {
 			return err
+		}
+		if found {
+			geo = homeGeo
 		}
 		if cur > a.version {
 			return ErrVersionConflict
@@ -368,8 +373,8 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	} else {
 		for attempt := 0; ; attempt++ {
 			applied = false
-			err = d.Tx(ctx, func(tx Tx) error { return write(tx.q()) })
-			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isSerializationFailure(err)) {
+			err = d.txOnce(ctx, func(tx Tx) error { return write(tx.q()) })
+			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isRetryable(err)) {
 				time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
 				continue
 			}
@@ -411,6 +416,31 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	return Position{seqs: map[string]int64{geo: lastSeq}, projected: true}, nil
 }
 
+// logTop liest Log-Spitze, Heimat-Geo und Geo-Sequenz des Aggregats. Im
+// Heimat-Geo des Tenants zuerst — nur dort, damit eine fehlende Region
+// den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
+// es in allen Regionen gesucht: sonst legte der Append es in der falschen
+// Region neu an und das Geo-Pinning risse.
+func (a *Aggregate) logTop(ctx context.Context, q queryer) (cur int64, geo string, geoSeq int64, found bool, err error) {
+	m := a.rt.m
+	query, args := m.es.sqlTopAndSeq, []any{a.id.String()}
+	if home, ok := a.rt.h.db().homeGeo(ctx, m); ok {
+		query, args = m.es.sqlTopAndSeqHome, append(args, home)
+	}
+	err = q.QueryRowContext(ctx, query, args...).Scan(&cur, &geo, &geoSeq)
+	if err == sql.ErrNoRows && a.version > 0 && len(args) > 1 {
+		err = q.QueryRowContext(ctx, m.es.sqlTopAndSeq, a.id.String()).Scan(&cur, &geo, &geoSeq)
+	}
+	switch err {
+	case nil:
+		return cur, geo, geoSeq, true, nil
+	case sql.ErrNoRows:
+		return 0, "", 0, false, nil // neues Aggregat, Geo bleibt das aus dem Context
+	default:
+		return 0, "", 0, false, err
+	}
+}
+
 // --- Nachladen & Zeitreisen ---
 
 // Refresh lädt das Aggregat neu (z. B. nach ErrVersionConflict).
@@ -435,7 +465,7 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	}
 	fresh := reflect.New(m.goType)
 	freshAgg := wireAggregate(m, fresh.Interface(), a.rt.h, a.id)
-	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), 0, nil); err != nil {
 		return err
 	}
 	if freshAgg.version == 0 {
@@ -473,7 +503,7 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	}
 	fresh := reflect.New(m.goType).Interface()
 	freshAgg := wireAggregate(m, fresh, a.rt.h, a.id)
-	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, upToSeq, upToTime); err != nil {
+	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), upToSeq, upToTime); err != nil {
 		return nil, err
 	}
 	if freshAgg.version == 0 {
@@ -509,6 +539,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 				query += ` AND tenant_id = ?`
 				args = append(args, tenant.String())
 			}
+			query, args = d.scopeToHome(ctx, m, query, args)
 			query += ` ORDER BY aggregate_seq LIMIT 500`
 			batch, err := fetchEventRows(ctx, readQ(a.rt.h), m, query, args)
 			if err != nil {
@@ -555,15 +586,6 @@ func classifyAppendErr(err error, eventsTable string) error {
 func isSeqCollision(err error, eventsTable string) bool {
 	msg := err.Error()
 	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo")
-}
-
-// isSerializationFailure erkennt den Abbruch einer Transaktion durch einen
-// Wettlauf (SQLSTATE 40001). YugabyteDB meldet so unter Snapshot-Isolation,
-// was PostgreSQL als Unique-Verletzung meldet — dieselbe Ursache, anderer
-// Text. Wiederholbar, solange ORM++ die Transaktion selbst führt.
-func isSerializationFailure(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "40001"
 }
 
 // fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.

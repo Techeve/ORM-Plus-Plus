@@ -17,6 +17,14 @@ Koordination über **Leases mit Fencing** in der DB — pro Aufgabe arbeitet
 clusterweit genau eine Instanz, sticky; fällt sie aus (Lease-TTL bzw. `Close`),
 übernimmt eine andere. `ctx`-Abbruch oder `db.Close()` stoppt die Worker sauber.
 
+**Eine tote Region hält die übrigen nicht auf.** Projektion und Reaktoren
+arbeiten je Region mit eigener Frist (30 s); scheitert oder hängt eine Region,
+fährt der Worker mit den anderen fort, pausiert die Aufgabe dieser Region für
+10 s (damit der nächste Durchlauf die Frist nicht erneut zahlt) und meldet
+sie über `log/slog` (Warnung). Die Regionen kommen aus der deklarierten
+Topologie, nicht aus einer Abfrage über alle Partitionen. Der Herzschlag der
+Instanz läuft in einer eigenen Schleife und steht auch bei hängender Arbeit nicht.
+
 ## Deployment-Muster
 
 **Ein Prozess (SQLite, Desktop/Demo):**

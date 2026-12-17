@@ -90,3 +90,12 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 serialised write connection — behaviourally identical. Rollback on error
 return or panic; nested `Tx` use savepoints. Event appends may sit in the same
 transaction as CRUD writes.
+
+**Conflicts are retried:** If the database aborts a transaction because of a
+write conflict or deadlock (SQLSTATE `40001`/`40P01`, also at commit), `Tx`
+runs the callback again, up to five attempts with growing back-off and jitter;
+a cancelled context stops immediately. **The callback must therefore be
+idempotent** — mails, external calls or in-memory counters belong after the
+`Tx`, not inside it. Single write statements outside a transaction (`Insert`,
+`Update`, `Delete`, `UpdateSet`) are retried on the same errors; if every
+attempt fails, the caller receives the database error.

@@ -17,6 +17,14 @@ Coordination via **leases with fencing** in the DB — per task exactly one
 instance works cluster-wide, sticky; if it fails (lease TTL or `Close`) another
 takes over. `ctx` cancellation or `db.Close()` stops the workers cleanly.
 
+**A dead region does not hold up the others.** Projection and reactors work
+per region with their own deadline (30 s); if a region fails or hangs, the
+worker carries on with the others, pauses that region's task for 10 s (so the
+next pass does not pay the deadline again) and reports it through `log/slog`
+(warning). Regions come from the declared topology, not from a query across
+all partitions. The instance heartbeat runs in its own loop and does not stall
+while work hangs.
+
 ## Deployment patterns
 
 **One process (SQLite, desktop/demo):**
