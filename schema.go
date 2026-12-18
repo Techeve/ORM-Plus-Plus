@@ -45,7 +45,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 			}
 			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
 			// Bestandszeilen füllt EncryptFields bzw. der nächste Schreibzugriff)
-			// und Index additiv nachziehen.
+			// und Index additiv nachziehen — in der Form der Tabelle, wie sie
+			// gerade liegt (vor dem GeoGlobal-Umbau noch partitioniert).
+			part, err := d.physicallyPartitioned(m)
+			if err != nil {
+				return err
+			}
 			for _, f := range m.fields {
 				if !f.lookup {
 					continue
@@ -57,7 +62,7 @@ func (d *DB) applySchema(ctx context.Context) error {
 						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
 					}
 				}
-				for _, stmt := range lookupIndexStmts(m, f, d.partModel(m), true) {
+				for _, stmt := range lookupIndexStmts(m, f, part, true) {
 					if err := d.execDDL(ctx, stmt); err != nil {
 						return fmt.Errorf("orm: Lookup-Index auf %s.%s: %w", m.table, lc, err)
 					}
@@ -71,6 +76,18 @@ func (d *DB) applySchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// physicallyPartitioned: wie partModel, nur nach der Bestands-Tabelle statt der Deklaration.
+func (d *DB) physicallyPartitioned(m *model) (bool, error) {
+	if d.partModel(m) || !d.geoPartitioned() {
+		return d.partModel(m), nil
+	}
+	kind, err := d.dial.tableKind(d.q(), m.table)
+	if err != nil {
+		return false, fmt.Errorf("orm: Ablage von %s lesen: %w", m.table, err)
+	}
+	return kind == 'p', nil
 }
 
 // ensureESTables legt Event-Log (partitioniert, wo nativ), Archiv- und

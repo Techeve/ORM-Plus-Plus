@@ -304,3 +304,62 @@ func mustExec(t *testing.T, db *DB, query string, args ...any) {
 		t.Fatalf("%s: %v", query, err)
 	}
 }
+
+// GeoKonto trägt ein eindeutiges lookup-Feld: dessen Index existiert auf der
+// partitionierten Bestands-Tabelle schon (mit geo), bevor das Model auf
+// GeoGlobal wechselt.
+type GeoKonto struct {
+	ID    ID     `orm:"pk"`
+	Login string `orm:"encrypted,lookup,unique"`
+}
+
+func kontoTestDB(t *testing.T, store func() Driver, global bool, version int) (*DB, context.Context) {
+	t.Helper()
+	db, err := Open(store(), Encryption(StaticKey(testKey(7))))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	var opts []ModelOption
+	if global {
+		opts = append(opts, GeoGlobal())
+	}
+	Register[GeoKonto](db, CRUD(), opts...)
+	Topology(db, Region("eu-central"), Region("na"))
+	SchemaVersion(db, version)
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate (global=%t): %v", global, err)
+	}
+	return db, WithTenant(context.Background(), SingleTenant)
+}
+
+// Beim Wechsel auf GeoGlobal läuft das additive Schema vor dem Umbau. Der
+// Lookup-Index muss dort die Form der noch partitionierten Tabelle haben,
+// sonst scheitert Migrate an der fehlenden Partitionsspalte.
+func TestGeoGlobalUmbauMitLookupIndex(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+
+	db1, ctx1 := kontoTestDB(t, store, false, 1)
+	if err := Repo[GeoKonto](db1).Insert(WithGeo(ctx1, "eu-central"), &GeoKonto{Login: "anna"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Repo[GeoKonto](db1).Insert(WithGeo(ctx1, "na"), &GeoKonto{Login: "ben"}); err != nil {
+		t.Fatal(err)
+	}
+	db1.Close()
+
+	db2, ctx2 := kontoTestDB(t, store, true, 2)
+	if partitioniert(db2) {
+		if kind, _ := db2.dial.tableKind(db2.q(), "geo_konto"); kind != 'r' {
+			t.Fatalf("nach dem Umbau: relkind %q, erwartet 'r' (unpartitioniert)", kind)
+		}
+	}
+	got, err := Query[GeoKonto](db2, ctx2).Where(Eq("Login", "ben")).First()
+	if err != nil || got.Login != "ben" {
+		t.Fatalf("Lookup nach Umbau: %+v (%v)", got, err)
+	}
+	if err := Repo[GeoKonto](db2).Insert(WithGeo(ctx2, "eu-central"), &GeoKonto{Login: "ben"}); err == nil {
+		t.Fatal("Unique über Regionen: doppelter Login wurde angenommen")
+	}
+}
