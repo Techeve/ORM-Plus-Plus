@@ -53,7 +53,7 @@ func (d *DB) writeSchemaState(ctx context.Context, q queryer, st schemaState) er
 		ON CONFLICT (id) DO UPDATE SET schema_version = excluded.schema_version,
 			target_version = excluded.target_version, phase = excluded.phase,
 			models_checksum = excluded.models_checksum, updated_at = excluded.updated_at`,
-		st.current, st.target, st.phase, st.checksum, nowUTC().Format(time.RFC3339Nano))
+		st.current, st.target, st.phase, st.checksum, nowUTC().Format(timeFormat))
 	return err
 }
 
@@ -74,7 +74,7 @@ func (d *DB) setPhase(ctx context.Context, st *schemaState, phase string) error 
 	_, err := d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
 		VALUES (?, ?, ?, ?, ?)`,
-		version, from, phase, nowUTC().Format(time.RFC3339Nano), d.instanceID.String())
+		version, from, phase, nowUTC().Format(timeFormat), d.instanceID.String())
 	return err
 }
 
@@ -443,7 +443,7 @@ func (d *DB) runBatchScript(ctx context.Context, version int, bs *batchScript) e
 	if p.state == "done" {
 		return nil
 	}
-	if err := bs.fn(ctx, Batch{d: d, version: version, step: step}); err != nil {
+	if err := bs.fn(finishing(ctx), Batch{d: d, version: version, step: step}); err != nil {
 		return fmt.Errorf("orm: BatchScript %q: %w", bs.name, err)
 	}
 	p, err = d.readProgress(ctx, version, step)

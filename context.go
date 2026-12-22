@@ -7,6 +7,7 @@ type ctxKey int
 const (
 	ctxTenant ctxKey = iota
 	ctxGeo
+	ctxFinishing
 )
 
 type geoScope struct {
@@ -44,6 +45,18 @@ func WithGeo(ctx context.Context, home string, opts ...GeoOption) context.Contex
 		o(&g)
 	}
 	return context.WithValue(ctx, ctxGeo, g)
+}
+
+// finishing kennzeichnet Arbeit der Engine, die einen inzwischen archivierten
+// Tenant noch betrifft: Reaktoren auf seine letzten Events und
+// Migrations-Skripte. Eine Ablehnung hielte sie für alle Tenants an.
+func finishing(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxFinishing, true)
+}
+
+func isFinishing(ctx context.Context) bool {
+	on, _ := ctx.Value(ctxFinishing).(bool)
+	return on
 }
 
 func tenantFrom(ctx context.Context) (ID, bool) {

@@ -101,7 +101,7 @@ func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ..
 	_, err = d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
 		VALUES (?, 'tenant-import', ?, ?, ?)`,
-		d.schemaVersion, id.String(), nowUTC().Format(time.RFC3339Nano), d.instanceID.String())
+		d.schemaVersion, id.String(), nowUTC().Format(timeFormat), d.instanceID.String())
 	return err
 }
 
@@ -129,6 +129,8 @@ type importRecord struct {
 	Type  string          `json:"type"`
 	Model string          `json:"model"`
 	Data  json.RawMessage `json:"data"`
+
+	Hidden map[string]json.RawMessage `json:"hidden"` // Felder mit json:"-"
 
 	// Kopfzeile (seit v1.2.0; ältere Exporte tragen sie nicht).
 	SchemaVersion *int   `json:"schema_version"`
@@ -245,7 +247,7 @@ func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas str
 			if m.kind == kindEventSourced {
 				continue
 			}
-			pr, err := d.importRow(m, rec.Data, id, geo, replicas)
+			pr, err := d.importRow(m, rec.Data, rec.Hidden, id, geo, replicas)
 			if err != nil {
 				return err
 			}
@@ -322,12 +324,21 @@ func (d *DB) checkExportSchema(rec importRecord, cfg importCfg) error {
 
 // importRow dekodiert eine Zeile und kodiert sie für das Ziel — dabei
 // werden encrypted-Felder mit dem aktuellen Schlüssel neu verschlüsselt.
-func (d *DB) importRow(m *model, raw json.RawMessage, tenant ID, geo, replicas string) (pendingRow, error) {
+func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.RawMessage, tenant ID, geo, replicas string) (pendingRow, error) {
 	inst := reflect.New(m.goType)
 	if err := json.Unmarshal(raw, inst.Interface()); err != nil {
 		return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s: %w", m.name, err)
 	}
 	rv := inst.Elem()
+	for _, f := range m.fields {
+		data, ok := hidden[f.name]
+		if !ok || !f.jsonSkip {
+			continue
+		}
+		if err := json.Unmarshal(data, rv.FieldByIndex(f.index).Addr().Interface()); err != nil {
+			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
+		}
+	}
 	cols := make([]string, 0, len(m.fields)+3)
 	vals := make([]any, 0, len(m.fields)+3)
 	for _, f := range m.fields {
@@ -399,7 +410,7 @@ func (d *DB) importEvent(m *model, raw json.RawMessage) (pendingEvent, error) {
 	}
 	return pendingEvent{
 		m: m, aggID: ev.Subject, aggSeq: ev.AggregateSeq, eventID: ev.ID,
-		occurred: ev.Time.UTC().Format(time.RFC3339Nano), typeID: typeID, data: string(ev.Data),
+		occurred: ev.Time.UTC().Format(timeFormat), typeID: typeID, data: string(ev.Data),
 	}, nil
 }
 
@@ -517,7 +528,7 @@ func (t *TenantRegistry) beginImport(ctx context.Context, id ID) error {
 	if _, err := t.d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_tenant_imports (tenant_id, started_at, started_by) VALUES (?, ?, ?)
 		ON CONFLICT (tenant_id) DO UPDATE SET started_at = excluded.started_at, started_by = excluded.started_by`,
-		id.String(), nowUTC().Format(time.RFC3339Nano), t.d.instanceID.String()); err != nil {
+		id.String(), nowUTC().Format(timeFormat), t.d.instanceID.String()); err != nil {
 		return err
 	}
 	t.set(id, "importing")

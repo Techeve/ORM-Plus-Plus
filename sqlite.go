@@ -2,11 +2,23 @@ package orm
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"net/url"
+	"strings"
 
-	_ "modernc.org/sqlite" // CGO-freier SQLite-Treiber
+	"modernc.org/sqlite" // CGO-freier SQLite-Treiber
 )
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("ormpp_lower", 1,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			if s, ok := args[0].(string); ok {
+				return strings.ToLower(s), nil
+			}
+			return args[0], nil
+		})
+}
 
 type sqliteDriver struct {
 	path   string
@@ -103,6 +115,18 @@ func (sqliteDialect) forUpdate() string { return "" }
 // SQLite kollabiert alle Regionen physisch: keine Partitionierung,
 // die Geo-Spalte trägt weiter das deklarierte Daten-Geo.
 func (sqliteDialect) partitionClause() string { return "" }
+
+// LIKE faltet in SQLite nur ASCII, "Ä" und "ä" blieben verschieden.
+func (sqliteDialect) like(col string) string {
+	return fmt.Sprintf(`ormpp_lower(%q) LIKE ormpp_lower(?) ESCAPE '\'`, col)
+}
+
+func (sqliteDialect) nullsLargest(desc bool) string {
+	if desc {
+		return " NULLS FIRST"
+	}
+	return " NULLS LAST"
+}
 
 func (sqliteDialect) readSnapshotSQL() string { return "" }
 

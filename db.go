@@ -246,7 +246,7 @@ func (d *DB) persistTopology(ctx context.Context) error {
 			INSERT INTO ormpp_geo_regions (name, status, placement, topology_version, created_at)
 			VALUES (?, 'active', ?, 1, ?)
 			ON CONFLICT (name) DO UPDATE SET placement = excluded.placement`,
-			r.name, r.placement, nowUTC().Format(time.RFC3339Nano)); err != nil {
+			r.name, r.placement, nowUTC().Format(timeFormat)); err != nil {
 			return fmt.Errorf("orm: Region %s registrieren: %w", r.name, err)
 		}
 	}
@@ -564,6 +564,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.reconcileGeoPartitions(ctx); err != nil {
 		return err
 	}
+	if err := d.fixTimeColumns(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
 		return err
 	}
@@ -679,7 +682,8 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			app_version TEXT NOT NULL,
 			schema_version INTEGER NOT NULL,
 			started_at TEXT NOT NULL,
-			last_heartbeat TEXT NOT NULL
+			last_heartbeat TEXT NOT NULL,
+			fixed_time INTEGER NOT NULL DEFAULT 0
 		)`,
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_leases (
 			name TEXT PRIMARY KEY,
@@ -753,6 +757,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_instances", "fixed_time", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
 	} {

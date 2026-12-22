@@ -98,7 +98,7 @@ func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 		if t.IsZero() && !f.notNull {
 			return nil, nil
 		}
-		return t.UTC().Format(time.RFC3339Nano), nil
+		return t.UTC().Format(timeFormat), nil
 	case dString:
 		return v.String(), nil
 	case dBool:

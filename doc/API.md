@@ -224,7 +224,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 
 #### Sicherung & Wiederherstellung (`Import`)
 
-`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Vertrag:
+`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Der Vertrag:
 
 | Thema | Zusage |
 |---|---|
@@ -244,7 +244,7 @@ Der Import in einen **frisch angelegten** Tenant (Klonen, Staging) funktioniert 
 
 **Tenant-Regeln (nicht abschaltbar):**
 
-1. **Insert-Verifikation:** Jeder `Insert`/`Append` prüft die Context-Tenant-ID gegen das Register — unbekannt oder archiviert ⇒ `orm.ErrUnknownTenant`. Durchsetzung engine-seitig (In-Memory-Cache des Registers, Invalidierung über die Event-Kette) plus FK-Constraint, wo die DB das nativ kann; das Verhalten ist auf allen Backends identisch.
+1. **Insert-Verifikation:** Jeder Schreibzugriff (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) prüft die Context-Tenant-ID gegen das Register — unbekannt oder archiviert ⇒ `orm.ErrUnknownTenant`. Ausnahme: `OnEvent`-Handler und `BatchScript`s dürfen mit ihrem Context auch in archivierte Tenants schreiben, damit offene Events und Migrationen zu Ende laufen. Durchsetzung engine-seitig (In-Memory-Cache des Registers, Invalidierung über die Event-Kette) plus FK-Constraint, wo die DB das nativ kann; das Verhalten ist auf allen Backends identisch.
 2. **Write-once:** `tenant_id` wird beim Insert gesetzt und ist danach unveränderlich. Die Engine nimmt das Feld in kein `UPDATE` auf; es existiert keine API, einen Datensatz einem anderen Tenant zuzuordnen (Mandanten-Fusion wäre eine explizite, auditierte Verwaltungsoperation, Stufe 2).
 3. **Scope in jeder Operation — auch per ID:** Alle Queries, Updates und Deletes filtern automatisch auf den Context-Tenant; auch `Get`/`Update`/`Delete` per Primärschlüssel. Ein per ID angesprochener Datensatz eines fremden Tenants verhält sich exakt wie nicht existent (`ErrNotFound`). Nicht-ID-Filter ohne Tenant sind konstruktionsbedingt unmöglich (fail-closed Context).
 
@@ -530,6 +530,13 @@ orm.Like(field, pattern)               orm.In(field, vs...)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
+
+Diese Bedingungen verhalten sich auf allen Backends gleich:
+
+- `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
+- `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht.
+- Beim Sortieren zählt ein leeres Feld als größter Wert: aufsteigend am Ende, absteigend am Anfang.
+- Zeiten vergleicht die Datenbank auf die Nanosekunde genau.
 
 Feldnamen sind die Go-Feldnamen des Structs (die Engine mappt auf Spalten). Unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit in der DB.
 

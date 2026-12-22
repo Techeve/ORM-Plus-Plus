@@ -300,7 +300,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 
 	ev := esEventsTable(m)
 	now := nowUTC()
-	occurred := now.Format(time.RFC3339Nano)
+	occurred := now.Format(timeFormat)
 	var lastSeq int64
 	var applied bool
 

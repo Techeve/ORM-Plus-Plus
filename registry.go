@@ -39,6 +39,7 @@ type field struct {
 	index    []int  // reflect-Indexpfad
 	goType   reflect.Type
 	nullable bool // Pointer-Typ ⇒ NULL erlaubt
+	jsonSkip bool // json:"-": encoding/json lässt das Feld aus
 	notNull  bool // Spalte ist NOT NULL (CRUD): der Zero-Value wird gespeichert, nicht NULL
 
 	pk         bool
@@ -211,6 +212,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 			}
 			m.version = f
 		}
+		f.jsonSkip = sf.Tag.Get("json") == "-"
 		f.notNull = mode.kind == kindCRUD && !f.nullable
 	}
 	if other := r.byTable(m.table); other != nil {

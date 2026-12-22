@@ -37,7 +37,7 @@ func (d *DB) pruneInstances(ctx context.Context) error {
 }
 
 func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
-	cutoff := nowUTC().Add(-instanceRetention).Format(time.RFC3339Nano)
+	cutoff := nowUTC().Add(-instanceRetention).Format(timeFormat)
 	res, err := d.q().ExecContext(ctx, fmt.Sprintf(`
 		DELETE FROM ormpp_instances WHERE instance_id IN (
 			SELECT instance_id FROM ormpp_instances
@@ -53,10 +53,10 @@ func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
 // aktualisiert ihre Schema-Version und den Heartbeat.
 func (d *DB) registerInstance(ctx context.Context) error {
-	now := nowUTC().Format(time.RFC3339Nano)
+	now := nowUTC().Format(timeFormat)
 	_, err := d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, fixed_time)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
 		ON CONFLICT (instance_id) DO UPDATE SET
 			schema_version = excluded.schema_version,
 			app_version = excluded.app_version,
@@ -75,7 +75,7 @@ func (d *DB) registerInstance(ctx context.Context) error {
 func (d *DB) heartbeat(ctx context.Context) error {
 	_, err := d.q().ExecContext(ctx,
 		`UPDATE ormpp_instances SET last_heartbeat = ? WHERE instance_id = ?`,
-		nowUTC().Format(time.RFC3339Nano), d.instanceID.String())
+		nowUTC().Format(timeFormat), d.instanceID.String())
 	return err
 }
 
@@ -117,10 +117,6 @@ func (d *DB) livingOlderInstance(ctx context.Context, version int) (string, int,
 // Koordination läuft über Lease-Zeilen, nicht über Advisory-Locks —
 // YugabyteDB-kompatibel; auf SQLite trivial korrekt (eine Schreib-Connection).
 
-// leaseTimeFormat hat feste Breite: das Ablaufdatum wird in SQL als Text
-// verglichen, RFC3339Nano ließe Endnullen weg und sortierte dann falsch.
-const leaseTimeFormat = "2006-01-02T15:04:05.000000000Z07:00"
-
 // acquireLease nimmt oder erneuert eine Lease. false, wenn ein anderer
 // Halter sie noch gültig hält. Prüfen und Schreiben ist eine Anweisung:
 // getrennt gewännen zwei Instanzen dieselbe abgelaufene Lease.
@@ -133,7 +129,7 @@ func (d *DB) acquireLease(ctx context.Context, name string, ttl time.Duration) (
 				THEN ormpp_leases.fencing_token ELSE ormpp_leases.fencing_token + 1 END,
 			holder = excluded.holder, expires_at = excluded.expires_at
 		WHERE ormpp_leases.holder = excluded.holder OR ormpp_leases.expires_at < ?`,
-		name, d.instanceID.String(), now.Add(ttl).Format(leaseTimeFormat), now.Format(leaseTimeFormat))
+		name, d.instanceID.String(), now.Add(ttl).Format(timeFormat), now.Format(timeFormat))
 	if err != nil {
 		return false, err
 	}

@@ -72,7 +72,7 @@ func (d *DB) MigrationStatus(ctx context.Context) (MigrationStatus, error) {
 		}
 	}
 	// Lebende Migrations-Worker je Region.
-	cutoff := nowUTC().Add(-instanceTTL).Format(time.RFC3339Nano)
+	cutoff := nowUTC().Add(-instanceTTL).Format(timeFormat)
 	rows, err := d.qr().QueryContext(ctx, `
 		SELECT geo, COUNT(*) FROM ormpp_instances
 		WHERE migration_role = ? AND last_heartbeat > ? GROUP BY geo`,

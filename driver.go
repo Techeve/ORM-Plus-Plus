@@ -59,6 +59,11 @@ type dialect interface {
 	// partitionClause ist die PARTITION-BY-Klausel der Event-Tabellen
 	// ("" = Backend partitioniert nicht; SQLite kollabiert).
 	partitionClause() string
+	// like ist der Mustervergleich einer Spalte mit einem Platzhalter, ohne
+	// Unterscheidung von Groß- und Kleinschreibung.
+	like(col string) string
+	// nullsLargest ergänzt ORDER BY so, dass NULL als größter Wert zählt.
+	nullsLargest(desc bool) string
 	// readSnapshotSQL macht aus der laufenden Tx einen festen Lesestand
 	// ("" = ist sie von sich aus).
 	readSnapshotSQL() string
