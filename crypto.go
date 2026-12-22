@@ -73,6 +73,25 @@ func encryptValue(p KeyProvider, plain []byte) ([]byte, error) {
 	return gcm.Seal(out, nonce, plain, nil), nil
 }
 
+// looksEncrypted erkennt den Aufbau eines Ciphertexts, ohne ihn zu öffnen:
+// Version, lesbare Key-ID, Platz für Nonce und Prüfsumme.
+func looksEncrypted(blob []byte) bool {
+	const nonceAndTag = 12 + 16
+	if len(blob) < 2 || blob[0] != cipherVersion {
+		return false
+	}
+	idLen := int(blob[1])
+	if idLen == 0 || len(blob) < 2+idLen+nonceAndTag {
+		return false
+	}
+	for _, c := range blob[2 : 2+idLen] {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func decryptValue(p KeyProvider, blob []byte) ([]byte, error) {
 	if len(blob) < 2 || blob[0] != cipherVersion {
 		return nil, fmt.Errorf("orm: unbekanntes Ciphertext-Format")
