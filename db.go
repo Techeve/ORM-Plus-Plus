@@ -643,7 +643,8 @@ func isTransientConflict(err error) bool {
 	for _, sign := range []string{
 		"40001", "Restart read required", "could not serialize access", "tuple concurrently updated",
 		"pg_type_typname_nsp_index", "pg_class_relname_nsp_index",
-		"(SQLITE_BUSY)", // Wechsel in den WAL-Modus beachtet busy_timeout nicht
+		"deleted while still in use", // YugabyteDB: gleichzeitiges CREATE derselben Tabelle
+		"(SQLITE_BUSY)",              // Wechsel in den WAL-Modus beachtet busy_timeout nicht
 	} {
 		if strings.Contains(msg, sign) {
 			return true
