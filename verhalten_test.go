@@ -80,6 +80,48 @@ func TestArchivierterTenantNurLesbar(t *testing.T) {
 	}
 }
 
+// Events von vor dem Archivieren arbeitet ein Reaktor noch ab, sonst stünde
+// er für alle Tenants still.
+func TestReaktorNachArchivierung(t *testing.T) {
+	t.Parallel()
+	db := terminDB(t, newTestStore(t))
+	bg := context.Background()
+	a, err := db.Tenants().Create(bg, TenantInfo{Name: "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxA, ctxB := WithTenant(bg, a.ID), WithTenant(bg, SingleTenant)
+	repo := Repo[Termin](db)
+	x := &Termin{Name: "offen"}
+	if err := repo.Insert(ctxA, x); err != nil {
+		t.Fatal(err)
+	}
+	OnEvent[Ticket](db, "*", func(ctx context.Context, ce CloudEvent, tx Tx) error {
+		ctx = WithTenant(ctx, ce.Tenant)
+		if _, err := Repo[Termin](tx).Query(ctx).UpdateSet(Set("Name", "erledigt")); err != nil {
+			return err
+		}
+		return Repo[Termin](tx).Insert(ctx, &Termin{Name: "neu"})
+	})
+	for _, ctx := range []context.Context{ctxA, ctxB} {
+		if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Tenants().Archive(bg, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.processReactor(bg, db.reactors[0]); err != nil {
+		t.Fatalf("Reaktor: %v", err)
+	}
+	if got, err := repo.Get(ctxA, x.ID); err != nil || got.Name != "erledigt" {
+		t.Errorf("Event des archivierten Tenants: %+v, %v", got, err)
+	}
+	if n, err := repo.Query(ctxB).Count(); n != 1 || err != nil {
+		t.Errorf("Event des aktiven Tenants: %d, %v", n, err)
+	}
+}
+
 func TestBedingungenAufAllenBackendsGleich(t *testing.T) {
 	t.Parallel()
 	db := terminDB(t, newTestStore(t))
@@ -201,7 +243,7 @@ func TestZeitFesterBreite(t *testing.T) {
 
 	// Bestand von vor der Umstellung, in Stapeln kleiner als die Tabelle.
 	altSchreiben(db)
-	if _, err := db.q().ExecContext(bg, `DELETE FROM ormpp_migration_progress WHERE step = ?`, timeFixStep); err != nil {
+	if _, err := db.q().ExecContext(bg, `DELETE FROM ormpp_migration_progress`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.fixTimeColumns(bg, 3); err != nil {
@@ -209,10 +251,23 @@ func TestZeitFesterBreite(t *testing.T) {
 	}
 	pruefen(db)
 
-	// Danach läuft nichts mehr, bis eine alte Instanz geschrieben hat.
-	if due, err := db.timeFixDue(bg); due || err != nil {
-		t.Errorf("Umstellung erneut fällig: %v", err)
+	// Rollendes Upgrade: eine alte Instanz schreibt danach noch und trägt
+	// sich beim Beenden aus. Der nächste Start holt es nach.
+	altSchreiben(db)
+	pruefen(terminDB(t, store))
+
+	// Bleibt es ruhig, ist es nach einem Tag erledigt …
+	if _, err := db.q().ExecContext(bg, `UPDATE ormpp_migration_progress SET last_key = ? WHERE version = 0`,
+		nowUTC().Add(-2*timeFixSettle).Format(timeFormat)); err != nil {
+		t.Fatal(err)
 	}
+	if err := db.fixTimeColumns(bg, 3); err != nil {
+		t.Fatal(err)
+	}
+	if due, _, err := db.timeFixDue(bg); len(due) > 0 || err != nil {
+		t.Errorf("Umstellung erneut fällig: %d Modelle, %v", len(due), err)
+	}
+	// … bis wieder eine alte Instanz im Register steht.
 	altSchreiben(db)
 	if _, err := db.q().ExecContext(bg, `INSERT INTO ormpp_instances
 		(instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat)

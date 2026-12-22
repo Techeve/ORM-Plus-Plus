@@ -443,7 +443,7 @@ func (d *DB) runBatchScript(ctx context.Context, version int, bs *batchScript) e
 	if p.state == "done" {
 		return nil
 	}
-	if err := bs.fn(ctx, Batch{d: d, version: version, step: step}); err != nil {
+	if err := bs.fn(finishing(ctx), Batch{d: d, version: version, step: step}); err != nil {
 		return fmt.Errorf("orm: BatchScript %q: %w", bs.name, err)
 	}
 	p, err = d.readProgress(ctx, version, step)

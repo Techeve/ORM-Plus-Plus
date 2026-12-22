@@ -692,7 +692,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			}
 			err := d.Tx(ctx, func(tx Tx) error {
 				if matched {
-					if err := r.fn(ctx, ce, tx); err != nil {
+					if err := r.fn(finishing(ctx), ce, tx); err != nil {
 						return err
 					}
 				}

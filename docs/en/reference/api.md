@@ -199,7 +199,7 @@ Importing into a **freshly created** tenant (cloning, staging) works the same wa
 
 **Tenant rules (not switchable off):**
 
-1. **Insert verification:** every write (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends.
+1. **Insert verification:** every write (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Exception: `OnEvent` handlers and `BatchScript`s may write to archived tenants with their context, so that pending events and migrations can finish. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends.
 2. **Write-once:** `tenant_id` is set at insert and immutable afterwards. The engine never includes the field in an `UPDATE`; there is no API to reassign a record to another tenant (tenant merging would be an explicit, audited admin operation, stage 2).
 3. **Scope in every operation — including by ID:** all queries, updates and deletes automatically filter on the context tenant; including `Get`/`Update`/`Delete` by primary key. A record of a foreign tenant addressed by ID behaves exactly as if it didn't exist (`ErrNotFound`). Non-ID filters without a tenant are impossible by construction (fail-closed context).
 

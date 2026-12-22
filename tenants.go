@@ -172,10 +172,10 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 			return err
 		}
 	}
-	switch status {
-	case "active":
+	switch {
+	case status == "active", status == "archived" && isFinishing(ctx):
 		return nil
-	case "importing":
+	case status == "importing":
 		// Ein abgebrochener Import lässt den Status stehen: der Tenant ist
 		// erkennbar unvollständig statt still halb gefüllt.
 		return fmt.Errorf("%w: %s", ErrImportIncomplete, tenant)
