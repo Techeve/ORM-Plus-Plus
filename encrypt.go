@@ -115,6 +115,9 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 	keys := d.opts.keys
 
 	sel := []string{m.pk.column}
+	if m.tenanted() {
+		sel = append(sel, "tenant_id")
+	}
 	for _, f := range ce.fields {
 		sel = append(sel, f.column)
 		if f.lookup {
@@ -163,6 +166,15 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 				n++
 				u := rowUpdate{pk: pk}
 				i := 1
+				var tenant ID
+				if m.tenanted() {
+					if err := tenant.Scan(raws[i]); err != nil {
+						rows.Close()
+						return err
+					}
+					i++
+				}
+				cell := m.cell(tenant, pk)
 				for _, f := range ce.fields {
 					raw := raws[i]
 					i++
@@ -185,14 +197,14 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 					if looksEncrypted(blob) {
 						// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
 						// Als Klartext behandelt würde der Wert doppelt verschlüsselt.
-						if plain, err = decryptValue(keys, blob); err != nil {
+						if plain, err = decryptValue(keys, blob, cell, f.column); err != nil {
 							rows.Close()
 							return fmt.Errorf("orm: EncryptFields: %s.%s (%s): %w", m.name, f.name, pk, err)
 						}
 						already = true
 					}
 					if !already {
-						enc, err := encryptValue(keys, plain)
+						enc, err := encryptValue(keys, plain, nil)
 						if err != nil {
 							rows.Close()
 							return err

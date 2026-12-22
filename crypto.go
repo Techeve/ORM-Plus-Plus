@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 )
 
@@ -43,10 +44,47 @@ func Encryption(p KeyProvider) OpenOption {
 	return func(o *openOptions) { o.keys = p }
 }
 
-// Ciphertext-Layout: 0x01 | len(keyID) | keyID | Nonce(12) | AES-256-GCM(Plaintext).
-const cipherVersion = 0x01
+// Ciphertext-Layout: Version | len(keyID) | keyID | Nonce(12) | AES-256-GCM(Plaintext).
+const (
+	cipherUnbound = 0x01 // öffnet überall
+	cipherBound   = 0x02 // öffnet nur an der Stelle, für die er geschrieben wurde
+)
 
-func encryptValue(p KeyProvider, plain []byte) ([]byte, error) {
+// cellRef ist die Stelle, an der ein Wert liegt. Ist sie Teil der Prüfsumme,
+// fällt auf, wenn jemand Ciphertext in eine andere Zeile oder Spalte kopiert.
+type cellRef struct {
+	table  string
+	tenant string // leer bei TenantFree
+	pk     string
+}
+
+func (m *model) cell(tenant ID, pk string) cellRef {
+	c := cellRef{table: m.table, pk: pk}
+	if m.tenanted() {
+		c.tenant = tenant.String()
+	}
+	return c
+}
+
+// aad kodiert mit Längen: sonst ergäben ("ab","c") und ("a","bc") dasselbe.
+func (c cellRef) aad(column string) ([]byte, error) {
+	if c.table == "" || c.pk == "" {
+		return nil, fmt.Errorf("orm: Spalte %s: Zeile des verschlüsselten Werts ist unbekannt", column)
+	}
+	out := []byte{cipherBound}
+	for _, part := range []string{c.table, column, c.tenant, c.pk} {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(part)))
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
+// encryptValue bindet den Wert an aad; nil ergibt das ungebundene Format.
+func encryptValue(p KeyProvider, plain, aad []byte) ([]byte, error) {
+	version := byte(cipherBound)
+	if aad == nil {
+		version = cipherUnbound
+	}
 	id, key, err := p.CurrentKey()
 	if err != nil {
 		return nil, err
@@ -67,17 +105,17 @@ func encryptValue(p KeyProvider, plain []byte) ([]byte, error) {
 		return nil, err
 	}
 	out := make([]byte, 0, 2+len(id)+len(nonce)+len(plain)+gcm.Overhead())
-	out = append(out, cipherVersion, byte(len(id)))
+	out = append(out, version, byte(len(id)))
 	out = append(out, id...)
 	out = append(out, nonce...)
-	return gcm.Seal(out, nonce, plain, nil), nil
+	return gcm.Seal(out, nonce, plain, aad), nil
 }
 
 // looksEncrypted erkennt den Aufbau eines Ciphertexts, ohne ihn zu öffnen:
 // Version, lesbare Key-ID, Platz für Nonce und Prüfsumme.
 func looksEncrypted(blob []byte) bool {
 	const nonceAndTag = 12 + 16
-	if len(blob) < 2 || blob[0] != cipherVersion {
+	if len(blob) < 2 || blob[0] != cipherUnbound && blob[0] != cipherBound {
 		return false
 	}
 	idLen := int(blob[1])
@@ -92,9 +130,20 @@ func looksEncrypted(blob []byte) bool {
 	return true
 }
 
-func decryptValue(p KeyProvider, blob []byte) ([]byte, error) {
-	if len(blob) < 2 || blob[0] != cipherVersion {
-		return nil, fmt.Errorf("orm: unbekanntes Ciphertext-Format")
+func decryptValue(p KeyProvider, blob []byte, cell cellRef, column string) ([]byte, error) {
+	if len(blob) < 2 {
+		return nil, fmt.Errorf("orm: Ciphertext beschädigt")
+	}
+	var aad []byte
+	switch blob[0] {
+	case cipherUnbound:
+	case cipherBound:
+		var err error
+		if aad, err = cell.aad(column); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("orm: unbekanntes Ciphertext-Format %#x", blob[0])
 	}
 	idLen := int(blob[1])
 	if len(blob) < 2+idLen {
@@ -117,9 +166,9 @@ func decryptValue(p KeyProvider, blob []byte) ([]byte, error) {
 	if len(rest) < gcm.NonceSize() {
 		return nil, fmt.Errorf("orm: Ciphertext beschädigt")
 	}
-	plain, err := gcm.Open(nil, rest[:gcm.NonceSize()], rest[gcm.NonceSize():], nil)
+	plain, err := gcm.Open(nil, rest[:gcm.NonceSize()], rest[gcm.NonceSize():], aad)
 	if err != nil {
-		return nil, fmt.Errorf("orm: Entschlüsselung fehlgeschlagen (Key %q): %w", id, err)
+		return nil, fmt.Errorf("orm: Entschlüsselung fehlgeschlagen — falscher Schlüssel (%q), Wert beschädigt oder von einer anderen Stelle kopiert: %w", id, err)
 	}
 	return plain, nil
 }

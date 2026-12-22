@@ -367,7 +367,8 @@ func (q *queryBuilder[T]) All() ([]*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scanModelRows[T](q.r.h, q.r.m, rows)
+	tenant, _ := tenantFrom(q.ctx)
+	return scanModelRows[T](q.r.h, q.r.m, tenant, rows)
 }
 
 func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
@@ -384,8 +385,9 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 			return
 		}
 		defer rows.Close()
+		tenant, _ := tenantFrom(q.ctx)
 		for rows.Next() {
-			e, err := scanModelRow[T](q.r.h, q.r.m, rows)
+			e, err := scanModelRow[T](q.r.h, q.r.m, tenant, rows)
 			if !yield(e, err) || err != nil {
 				return
 			}

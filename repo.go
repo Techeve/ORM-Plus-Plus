@@ -335,7 +335,7 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	if err != nil {
 		return nil, err
 	}
-	list, err := scanModelRows[T](r.h, r.m, rows)
+	list, err := scanModelRows[T](r.h, r.m, tenant, rows)
 	if err != nil {
 		return nil, err
 	}

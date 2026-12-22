@@ -95,7 +95,7 @@ func TestEncryptFieldsInPlace(t *testing.T) {
 		`SELECT "secret" FROM "wallet" WHERE "owner" = ?`, "o05").Scan(&rawSecret); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawSecret) < 2 || rawSecret[0] != cipherVersion || bytes.Contains(rawSecret, []byte("s3cr3t")) {
+	if len(rawSecret) < 2 || rawSecret[0] != cipherUnbound || bytes.Contains(rawSecret, []byte("s3cr3t")) {
 		t.Fatalf("secret-Spalte ist kein Ciphertext: %x", rawSecret[:min(8, len(rawSecret))])
 	}
 	db.Close()
@@ -235,7 +235,7 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 	if err := db.q().QueryRowContext(bg, `SELECT "secret" FROM "locker2" WHERE "id" = ?`, canary).Scan(&canarySecret); err != nil {
 		t.Fatal(err)
 	}
-	if len(canarySecret) > 0 && canarySecret[0] == cipherVersion {
+	if len(canarySecret) > 0 && canarySecret[0] == cipherUnbound {
 		t.Fatal("Checkpoint ignoriert: Kanarien-Zeile vor dem Checkpoint wurde neu angefasst")
 	}
 	for _, id := range behind {
@@ -243,7 +243,7 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 		if err := db.q().QueryRowContext(bg, `SELECT "secret" FROM "locker2" WHERE "id" = ?`, id).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
-		if len(s) < 2 || s[0] != cipherVersion {
+		if len(s) < 2 || s[0] != cipherUnbound {
 			t.Fatalf("Zeile %s hinter dem Checkpoint blieb Klartext", id)
 		}
 	}
@@ -290,7 +290,7 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 		if err := db.q().QueryRowContext(bg, `SELECT "secret" FROM "locker2" WHERE "id" = ?`, id).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
-		if prev[0] == cipherVersion && !bytes.Equal(prev, s) {
+		if prev[0] == cipherUnbound && !bytes.Equal(prev, s) {
 			t.Fatalf("Zeile %s wurde neu verschluesselt, obwohl schon Ciphertext vorlag", id)
 		}
 	}

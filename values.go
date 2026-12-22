@@ -86,7 +86,7 @@ func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 		} else {
 			plain = v.Bytes()
 		}
-		return encryptValue(d.opts.keys, plain)
+		return encryptValue(d.opts.keys, plain, nil)
 	case dID:
 		id := v.Interface().(ID)
 		if id.IsZero() && !f.notNull {
@@ -120,7 +120,7 @@ func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 }
 
 // decodeField schreibt einen Treiberwert zurück in ein Go-Feld.
-func decodeField(d *DB, f *field, target reflect.Value, raw any) error {
+func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) error {
 	if f.dk == dJSON {
 		if raw == nil {
 			target.SetZero()
@@ -175,7 +175,7 @@ func decodeField(d *DB, f *field, target reflect.Value, raw any) error {
 		if !ok {
 			return fmt.Errorf("orm: encrypted-Spalte %s: %T statt BLOB", f.column, raw)
 		}
-		plain, err := decryptValue(d.opts.keys, blob)
+		plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
 		if err != nil {
 			return fmt.Errorf("orm: Spalte %s: %w", f.column, err)
 		}
@@ -279,9 +279,19 @@ func rawInt(raw any) (int64, bool) {
 	return 0, false
 }
 
+// rawCell liefert die Stelle einer gelesenen Zeile; raws beginnt mit den
+// Feldern in Deklarationsreihenfolge.
+func (m *model) rawCell(tenant ID, raws []any) cellRef {
+	if !m.hasEncrypted {
+		return cellRef{}
+	}
+	pk, _ := rawString(raws[m.pkPos])
+	return m.cell(tenant, pk)
+}
+
 // scanModelRows liest alle Zeilen eines *sql.Rows in Model-Instanzen.
 // Die Scan-Puffer werden über die Zeilen hinweg wiederverwendet.
-func scanModelRows[T any](h Handle, m *model, rows *sql.Rows) ([]*T, error) {
+func scanModelRows[T any](h Handle, m *model, tenant ID, rows *sql.Rows) ([]*T, error) {
 	defer rows.Close()
 	n := len(m.fields)
 	if m.kind == kindEventSourced {
@@ -294,7 +304,7 @@ func scanModelRows[T any](h Handle, m *model, rows *sql.Rows) ([]*T, error) {
 	}
 	var out []*T
 	for rows.Next() {
-		e, err := scanModelRowInto[T](h, m, rows, raws, ptrs)
+		e, err := scanModelRowInto[T](h, m, tenant, rows, raws, ptrs)
 		if err != nil {
 			return nil, err
 		}
@@ -303,7 +313,7 @@ func scanModelRows[T any](h Handle, m *model, rows *sql.Rows) ([]*T, error) {
 	return out, rows.Err()
 }
 
-func scanModelRow[T any](h Handle, m *model, rows *sql.Rows) (*T, error) {
+func scanModelRow[T any](h Handle, m *model, tenant ID, rows *sql.Rows) (*T, error) {
 	n := len(m.fields)
 	if m.kind == kindEventSourced {
 		n += 2
@@ -313,17 +323,18 @@ func scanModelRow[T any](h Handle, m *model, rows *sql.Rows) (*T, error) {
 	for i := range raws {
 		ptrs[i] = &raws[i]
 	}
-	return scanModelRowInto[T](h, m, rows, raws, ptrs)
+	return scanModelRowInto[T](h, m, tenant, rows, raws, ptrs)
 }
 
-func scanModelRowInto[T any](h Handle, m *model, rows *sql.Rows, raws, ptrs []any) (*T, error) {
+func scanModelRowInto[T any](h Handle, m *model, tenant ID, rows *sql.Rows, raws, ptrs []any) (*T, error) {
 	if err := rows.Scan(ptrs...); err != nil {
 		return nil, err
 	}
 	e := new(T)
 	rv := reflect.ValueOf(e).Elem()
+	cell := m.rawCell(tenant, raws)
 	for i, f := range m.fields {
-		if err := decodeField(h.db(), f, rv.FieldByIndex(f.index), raws[i]); err != nil {
+		if err := decodeField(h.db(), f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
 			return nil, err
 		}
 	}

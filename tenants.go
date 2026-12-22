@@ -374,8 +374,9 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 			return err
 		}
 		inst := reflect.New(m.goType)
+		cell := m.rawCell(tenant, raws)
 		for i, f := range m.fields {
-			if err := decodeField(d, f, inst.Elem().FieldByIndex(f.index), raws[i]); err != nil {
+			if err := decodeField(d, f, cell, inst.Elem().FieldByIndex(f.index), raws[i]); err != nil {
 				return err
 			}
 		}

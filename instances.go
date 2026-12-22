@@ -50,25 +50,50 @@ func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
 	return int(n), err
 }
 
+// Was eine Instanz mit gespeicherten Werten kann. Andere richten sich danach,
+// solange sie im Register steht; ältere Bibliotheksstände melden 0.
+const (
+	formatFixedTime  = 1 // schreibt Zeiten mit fester Breite
+	formatReadsBound = 2 // liest gebundenen Ciphertext
+
+	currentFormat = formatReadsBound
+)
+
+// bindStep ist der Fortschritts-Schlüssel (mit der Tabelle), unter dem eine
+// neuere Version festhält, dass alle Werte gebunden sind.
+const bindStep = "bind-encrypted"
+
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
 // aktualisiert ihre Schema-Version und den Heartbeat.
 func (d *DB) registerInstance(ctx context.Context) error {
 	now := nowUTC().Format(timeFormat)
 	_, err := d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, fixed_time)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (instance_id) DO UPDATE SET
 			schema_version = excluded.schema_version,
 			app_version = excluded.app_version,
 			last_heartbeat = excluded.last_heartbeat`,
 		d.instanceID.String(), d.hostname, d.opts.instanceGeo, int(d.opts.migrationRole),
-		d.opts.appVersion, d.schemaVersion, now, now)
+		d.opts.appVersion, d.schemaVersion, now, now, currentFormat)
 	if err != nil {
 		return fmt.Errorf("orm: Instanz registrieren: %w", err)
 	}
 	// Aufräumen ist Pflege, kein Startbedingung: ein Fehler hält den Start nicht auf.
 	_ = d.pruneInstances(ctx)
 	return nil
+}
+
+// startHeartbeat läuft auch ohne StartWorkers: andere Instanzen richten sich
+// danach, ob diese noch lebt und welche Formate sie versteht.
+func (d *DB) startHeartbeat() {
+	if d.beatCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d.beatCancel = cancel
+	d.beatWG.Add(1)
+	go d.heartbeatLoop(ctx)
 }
 
 // heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz.

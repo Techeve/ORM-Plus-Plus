@@ -207,7 +207,7 @@ func (d *DB) workerLoop(ctx context.Context) {
 // eine hängende Aufgabe den Herzschlag nicht anhält (sonst gälte die Instanz
 // nach instanceTTL als beendet und FinalizeMigration sähe sie nicht mehr).
 func (d *DB) heartbeatLoop(ctx context.Context) {
-	defer d.workerWG.Done()
+	defer d.beatWG.Done()
 	tick := time.NewTicker(d.beatEvery)
 	defer tick.Stop()
 	lastPrune := time.Now()
