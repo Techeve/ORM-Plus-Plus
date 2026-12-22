@@ -19,6 +19,11 @@ const (
 	phaseFinalizing = "finalizing"
 )
 
+const (
+	migrationLease    = "migration"
+	migrationLeaseTTL = 30 * time.Second
+)
+
 // schemaState ist die eine Zeile in ormpp_schema_state.
 type schemaState struct {
 	current  int
@@ -140,28 +145,16 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 	d.setActiveReplaces(pending)
 
 	// Leader-Lease: genau eine Instanz führt aus, die anderen warten.
-	for {
-		ok, err := d.acquireLease(ctx, "migration", 30*time.Second)
-		if err != nil {
-			return err
-		}
-		if ok {
-			break
-		}
+	ok, err := d.awaitLease(ctx, migrationLease, migrationLeaseTTL, func() (bool, error) {
 		cur, err := d.readSchemaState(ctx)
-		if err != nil {
-			return err
-		}
-		if cur.current >= target || (cur.target == target && cur.phase == phaseDualWrite) {
-			return nil // fremder Leader ist fertig
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
+		return cur.current >= target || cur.target == target &&
+			(cur.phase == phaseDualWrite || cur.phase == phaseFinalizing), err
+	})
+	if err != nil || !ok {
+		return err
 	}
-	defer d.releaseLease(bgCtx(), "migration")
+	ctx, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
+	defer release()
 
 	// Zustand ggf. neu laden (Lease-Wartezeit) und Ziel setzen.
 	st, err = d.readSchemaState(ctx)
@@ -169,6 +162,11 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 		return err
 	}
 	if st.current >= target {
+		return nil
+	}
+	if st.phase == phaseFinalizing && st.target == target {
+		// Eine Finalisierung brach ab: Alt-Tabellen können schon fehlen.
+		// FinalizeMigration setzt sie fort, hier ist nichts mehr zu tun.
 		return nil
 	}
 	if st.phase == phaseIdle || st.phase == "" || st.target != target {
@@ -466,23 +464,38 @@ func throttleBatch(rate Rate, n int, started time.Time) {
 
 // drainDualWrite verarbeitet die Trigger-Queue: Schreibvorgänge von
 // Alt-Instanzen werden in die neuen Tabellen nachgezogen. At-least-once —
-// Zeilen werden erst nach erfolgreicher Verarbeitung gelöscht.
-func (d *DB) drainDualWrite(ctx context.Context) error {
+// Zeilen werden erst nach erfolgreicher Verarbeitung gelöscht. keep hält die
+// Lease zwischen den Stapeln; false beendet den Lauf.
+func (d *DB) drainDualWrite(ctx context.Context, keep func() bool) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.drainQueue(ctx, keep)
+}
+
+// drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
+func (d *DB) drainQueue(ctx context.Context, keep func() bool) error {
 	d.dwMu.Lock()
 	active := d.activeReplace
 	d.dwMu.Unlock()
 	if len(active) == 0 {
 		return nil
 	}
-	for {
+	// Nur eigene Tabellen: Einträge einer fremden Generation blieben sonst
+	// vorn in der Queue liegen und verdeckten die eigenen dahinter.
+	tables := make([]any, 0, len(active))
+	for tbl := range active {
+		tables = append(tables, tbl)
+	}
+	query := fmt.Sprintf(`SELECT id, tbl, pk, op FROM ormpp_dualwrite_queue WHERE tbl IN (%s) ORDER BY id LIMIT 200`,
+		strings.TrimSuffix(strings.Repeat("?, ", len(tables)), ", "))
+	for keep() {
 		type qrow struct {
 			id          int64
 			tbl, pk, op string
 		}
 		var batch []qrow
 		{
-			rows, err := d.q().QueryContext(ctx,
-				`SELECT id, tbl, pk, op FROM ormpp_dualwrite_queue ORDER BY id LIMIT 200`)
+			rows, err := d.q().QueryContext(ctx, query, tables...)
 			if err != nil {
 				return err
 			}
@@ -502,24 +515,16 @@ func (d *DB) drainDualWrite(ctx context.Context) error {
 		if len(batch) == 0 {
 			return nil
 		}
-		progressed := false
 		for _, r := range batch {
-			cr := active[r.tbl]
-			if cr == nil {
-				continue // Queue-Eintrag einer fremden Generation
-			}
-			if err := d.applyQueued(ctx, cr, r.pk, r.op); err != nil {
+			if err := d.applyQueued(ctx, active[r.tbl], r.pk, r.op); err != nil {
 				return err
 			}
 			if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE id = ?`, r.id); err != nil {
 				return err
 			}
-			progressed = true
-		}
-		if !progressed {
-			return nil
 		}
 	}
+	return nil
 }
 
 func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string) error {
@@ -559,7 +564,8 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 	if st.current == version && st.target == 0 && st.phase == phaseIdle {
 		return nil // bereits finalisiert — idempotent
 	}
-	if st.target != version || st.phase != phaseDualWrite {
+	// finalizing: ein früherer Aufruf brach ab, dieser setzt ihn fort.
+	if st.target != version || st.phase != phaseDualWrite && st.phase != phaseFinalizing {
 		return fmt.Errorf("orm: Version %d ist nicht im Dual-Write (Phase %q, Ziel v%d): %w",
 			version, st.phase, st.target, ErrMigrationPending)
 	}
@@ -572,34 +578,23 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 	} else if id != "" {
 		return fmt.Errorf("orm: Instanz %s meldet noch Schema v%d: %w", id, v, ErrMigrationPending)
 	}
-	ok, err := d.acquireLease(ctx, "migration", 30*time.Second)
+	ok, err := d.acquireLease(ctx, migrationLease, migrationLeaseTTL)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return fmt.Errorf("orm: Migrations-Lease ist belegt: %w", ErrMigrationPending)
 	}
-	defer d.releaseLease(bgCtx(), "migration")
+	ctx, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
+	defer release()
 
-	if err := d.setPhase(ctx, &st, phaseFinalizing); err != nil {
-		return err
-	}
-	// Nachzügler vollständig einarbeiten, dann Dual-Write beenden.
-	if err := d.drainDualWrite(ctx); err != nil {
-		return err
-	}
-	d.dwMu.Lock()
-	active := d.activeReplace
-	d.activeReplace = nil
-	d.dwMu.Unlock()
-	for tbl := range active {
-		// Trigger fallen mit der Tabelle.
-		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
-			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
-		}
-		if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE tbl = ?`, tbl); err != nil {
+	if st.phase != phaseFinalizing {
+		if err := d.setPhase(ctx, &st, phaseFinalizing); err != nil {
 			return err
 		}
+	}
+	if err := d.retireOldTables(ctx); err != nil {
+		return err
 	}
 	if err := d.dropRemovedDeprecated(ctx); err != nil {
 		return err
@@ -608,6 +603,48 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 	st.current, st.target = version, 0
 	st.checksum = d.reg.checksum()
 	return d.setPhase(ctx, &st, phaseIdle)
+}
+
+// retireOldTables arbeitet Nachzügler ein und entfernt die Alt-Tabellen.
+// Wiederaufnehmbar: bis zum Ende bleiben die Schritte bekannt, eine schon
+// entfernte Tabelle verliert nur noch ihre Queue-Einträge.
+func (d *DB) retireOldTables(ctx context.Context) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	d.dwMu.Lock()
+	active := d.activeReplace
+	d.dwMu.Unlock()
+	dropQueue := func(tbl string) error {
+		_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE tbl = ?`, tbl)
+		return err
+	}
+	for tbl := range active {
+		cols, err := d.dial.tableColumns(d.q(), tbl)
+		if err != nil {
+			return err
+		}
+		if len(cols) == 0 {
+			if err := dropQueue(tbl); err != nil {
+				return err
+			}
+		}
+	}
+	if err := d.drainQueue(ctx, func() bool { return true }); err != nil {
+		return err
+	}
+	for tbl := range active {
+		// Trigger fallen mit der Tabelle.
+		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
+			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
+		}
+		if err := dropQueue(tbl); err != nil {
+			return err
+		}
+	}
+	d.dwMu.Lock()
+	d.activeReplace = nil
+	d.dwMu.Unlock()
+	return nil
 }
 
 // dropRemovedDeprecated entfernt Spalten, die als deprecated markiert wurden

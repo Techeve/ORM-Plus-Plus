@@ -45,6 +45,10 @@ type DB struct {
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
 	pausedUntil   map[string]time.Time        // pausierte Worker-Aufgaben (nur Worker-Goroutine)
+	leaseRetry    map[string]time.Time        // nächster Versuch bei fremder Lease (nur Worker-Goroutine)
+	maintained    map[*model]time.Time        // letzter Snapshot-/Archivlauf (nur Worker-Goroutine)
+	projected     map[*model]bool             // seitdem neue Events projiziert (nur Worker-Goroutine)
+	drainMu       sync.Mutex                  // ein Dual-Write-Nachlauf je Instanz
 	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
 	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
 
@@ -162,6 +166,9 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		migrations:    map[int][]MigrationStep{},
 		leaseUntil:    map[string]time.Time{},
 		pausedUntil:   map[string]time.Time{},
+		leaseRetry:    map[string]time.Time{},
+		maintained:    map[*model]time.Time{},
+		projected:     map[*model]bool{},
 		reconciled:    map[*model]bool{},
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
@@ -347,6 +354,9 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	if d.workerCancel != nil {
 		return nil
 	}
+	if err := d.checkReactors(); err != nil {
+		return err
+	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
 	d.workerWG.Add(2)
@@ -411,6 +421,19 @@ func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 	return nil
 }
 
+// readSnapshot öffnet eine Lese-Tx, in der alle Abfragen denselben Stand sehen.
+func (d *DB) readSnapshot(ctx context.Context) (q queryer, done func(), err error) {
+	pool := d.sql
+	if d.sqlRead != nil {
+		pool = d.sqlRead
+	}
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	return (&txHandle{parent: d, tx: tx}).q(), func() { _ = tx.Rollback() }, nil
+}
+
 // inTransaction nutzt die laufende Transaktion des Handles oder öffnet eine.
 func inTransaction(ctx context.Context, h Handle, fn func(h Handle) error) error {
 	if h.inTx() {
@@ -468,6 +491,26 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	sum := d.reg.checksum()
+
+	if st.current == 0 {
+		// Mehrere Instanzen starten gleichzeitig auf einer leeren Datenbank:
+		// eine legt an, die anderen warten und finden den fertigen Stand vor.
+		ok, err := d.awaitLease(ctx, migrationLease, migrationLeaseTTL, func() (bool, error) {
+			st, err = d.readSchemaState(ctx)
+			return st.current > 0, err
+		})
+		if err != nil {
+			return err
+		}
+		if ok {
+			held, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
+			defer release()
+			ctx = held
+			if st, err = d.readSchemaState(ctx); err != nil {
+				return err
+			}
+		}
+	}
 
 	switch {
 	case st.current == 0:
@@ -554,8 +597,7 @@ func (d *DB) execDDL(ctx context.Context, stmt string) error {
 		// Versuch (oder eine andere Instanz) trifft dann auf das fertige
 		// Objekt. applySchema legt ohnehin nur an, was es zuvor als
 		// fehlend gelesen hat.
-		if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") &&
-			strings.Contains(err.Error(), "already exists") {
+		if alreadyApplied(stmt, err) {
 			return nil
 		}
 		if !isTransientConflict(err) {
@@ -570,14 +612,37 @@ func (d *DB) execDDL(ctx context.Context, stmt string) error {
 	return err
 }
 
+// alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
+// ausgeführt hat.
+func alreadyApplied(stmt string, err error) bool {
+	msg := err.Error()
+	if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") {
+		return strings.Contains(msg, "already exists")
+	}
+	return strings.Contains(stmt, " ADD COLUMN ") &&
+		(strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate column"))
+}
+
+// isTransientConflict erkennt DDL-Fehler, nach denen eine Wiederholung hilft.
+// Zwei gleichzeitige CREATE derselben Tabelle melden auf PostgreSQL keinen
+// Konflikt, sondern verletzen einen Unique-Index des Katalogs.
 func isTransientConflict(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isRetryable(err) {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "40001") ||
-		strings.Contains(msg, "Restart read required") ||
-		strings.Contains(msg, "could not serialize access")
+	for _, sign := range []string{
+		"40001", "Restart read required", "could not serialize access", "tuple concurrently updated",
+		"pg_type_typname_nsp_index", "pg_class_relname_nsp_index",
+	} {
+		if strings.Contains(msg, sign) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DB) bootstrapSystemTables(ctx context.Context) error {

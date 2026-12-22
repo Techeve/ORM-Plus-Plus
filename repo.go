@@ -743,6 +743,9 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		if err := d.moveEvents(ctx, r.h, esEventsTable(r.m), ef, home); err != nil {
 			return err
 		}
+		if err := d.capCheckpoints(ctx, r.h.q(), r.m); err != nil {
+			return err
+		}
 		for _, t := range []string{esArchiveTable(r.m), esSnapsTable(r.m)} {
 			if err := moveGeoColumn(ctx, r.h, t, ef, home); err != nil {
 				return err

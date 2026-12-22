@@ -304,11 +304,15 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 	// der Normalfall (bestehendes Aggregat) braucht dann nur EINE Abfrage
 	// vor dem Insert statt zwei.
 	ev := m.table + "_events" // esEventsTable ist hier noch nicht nutzbar (Zyklus vermeiden)
+	tenantCol := "''"
+	if m.tenanted() {
+		tenantCol = "tenant_id"
+	}
 	topAndSeq := func(scope string) string {
-		return fmt.Sprintf(`SELECT a.cur, a.geo,
+		return fmt.Sprintf(`SELECT a.cur, a.geo, a.tenant,
 		COALESCE((SELECT MAX(e.seq) FROM %q e WHERE e.geo = a.geo), 0)
-		FROM (SELECT aggregate_seq AS cur, geo FROM %q WHERE aggregate_id = ?%s
-		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, ev, scope)
+		FROM (SELECT aggregate_seq AS cur, geo, %s AS tenant FROM %q WHERE aggregate_id = ?%s
+		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, tenantCol, ev, scope)
 	}
 	es.sqlTopAndSeq = topAndSeq("")
 	es.sqlTopAndSeqHome = topAndSeq(" AND geo = ?")

@@ -100,7 +100,7 @@ func TestMigrationExpandContractTwoInstances(t *testing.T) {
 	if err := Repo[Customer](db1).Delete(ctx, a.ID); err != nil {
 		t.Fatalf("Delete alt: %v", err)
 	}
-	if err := db2.drainDualWrite(bg); err != nil {
+	if err := db2.drainDualWrite(bg, func() bool { return true }); err != nil {
 		t.Fatalf("drainDualWrite: %v", err)
 	}
 	if acc, err := Repo[Account](db2).Get(ctx, c.ID); err != nil || acc.Address != "Weg 3, Ulm" {

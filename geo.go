@@ -119,7 +119,8 @@ func (d *DB) reconcileGeoPartitions(ctx context.Context) error {
 	if err != nil || !ok {
 		return err
 	}
-	defer d.releaseLease(ctx, "geo-partitions")
+	ctx, release := d.holdLease(ctx, "geo-partitions", geoLeaseTTL)
+	defer release()
 
 	for _, m := range d.reg.ordered {
 		if m.opts.geoMode == geoGlobal {
@@ -875,6 +876,9 @@ func moveEventBatch(ctx context.Context, h Handle, ev string, f geoFilter, to st
 	}
 	if len(batch) == 0 {
 		return 0, nil
+	}
+	if err := h.db().dial.lockGeoSeq(ctx, h.q(), ev, to); err != nil {
+		return 0, err
 	}
 	var top int64
 	if err := h.q().QueryRowContext(ctx, fmt.Sprintf(

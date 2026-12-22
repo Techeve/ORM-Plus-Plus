@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"path"
 	"reflect"
 	"strings"
@@ -24,9 +25,47 @@ func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64,
 	return seq, err
 }
 
-func setCheckpoint(ctx context.Context, q queryer, consumer, geo string, seq int64) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq) VALUES (?, ?, ?)
-		ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq`, consumer, geo, seq)
+// errCheckpointMoved: ein anderer Worker war schneller; die Tx mit den
+// Wirkungen des Stapels rollt zurück, der Lauf liest den Stand neu.
+var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschrieben")
+
+// advanceCheckpoint setzt den Checkpoint von from auf to, aber nur, wenn er
+// noch auf from steht. Eine Lease kann mitten in der Arbeit ablaufen; erst
+// diese Bedingung verhindert, dass zwei Worker dieselben Events verarbeiten.
+func advanceCheckpoint(ctx context.Context, q queryer, consumer, geo string, from, to int64) error {
+	query, args := `UPDATE ormpp_checkpoints SET seq = ? WHERE consumer = ? AND geo = ? AND seq = ?`,
+		[]any{to, consumer, geo, from}
+	if from == 0 {
+		query, args = `INSERT INTO ormpp_checkpoints (consumer, geo, seq) VALUES (?, ?, ?)
+			ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq WHERE ormpp_checkpoints.seq = 0`,
+			[]any{consumer, geo, to}
+	}
+	res, err := q.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	return errCheckpointMoved
+}
+
+// capCheckpoints senkt die Checkpoints eines Models auf die Spitze des Logs.
+// Nach dem Löschen oder Umziehen von Events vergibt die Region deren
+// Sequenzen neu; ein höherer Checkpoint übersprünge die neuen Events.
+func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model) error {
+	consumers := []any{"projection:" + m.table}
+	d.reactorMu.Lock()
+	for _, r := range d.reactors {
+		if r.typ == m.goType {
+			consumers = append(consumers, "view:"+r.name)
+		}
+	}
+	d.reactorMu.Unlock()
+	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE ormpp_checkpoints SET seq = %s WHERE consumer IN (%s) AND seq > %s`,
+		top, strings.TrimSuffix(strings.Repeat("?, ", len(consumers)), ", "), top), consumers...)
 	return err
 }
 
@@ -34,7 +73,9 @@ func setCheckpoint(ctx context.Context, q queryer, consumer, geo string, seq int
 // Auf partitionierten Backends sind das die deklarierten Regionen: die Frage
 // an den Log selbst ginge über ALLE Partitionen und hinge an der
 // schwächsten Region. Sonst (eine Region, SQLite) die im Log vorkommenden
-// Geos, inkl. Archiv.
+// Geos; das Archiv braucht es nicht, das Ende jedes Aggregats bleibt im Log.
+// Die Rekursion springt im Index (geo, seq) von Geo zu Geo, statt ihn ganz
+// zu lesen: die Frage stellt der Worker bei jedem Durchlauf.
 func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 	if d.geoPartitioned() {
 		regs := d.regionPlacements()
@@ -44,7 +85,12 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 		}
 		return out, nil
 	}
-	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT geo FROM %s`, esEventsFrom(m, true)))
+	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`
+		WITH RECURSIVE g(geo) AS (
+			SELECT MIN(geo) FROM %[1]q
+			UNION ALL
+			SELECT (SELECT MIN(e.geo) FROM %[1]q e WHERE e.geo > g.geo) FROM g WHERE g.geo IS NOT NULL
+		) SELECT geo FROM g WHERE geo IS NOT NULL`, esEventsTable(m)))
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +215,30 @@ func (d *DB) heartbeatLoop(ctx context.Context) {
 // workerLeaseTTL: Aufgaben-Leases der Worker; Failover nach Ablauf.
 const workerLeaseTTL = 15 * time.Second
 
+// leaseRetryEvery: Abstand der Versuche, solange eine andere Instanz die
+// Lease hält; jeder Versuch ist ein Schreibzugriff.
+const leaseRetryEvery = time.Second
+
+// Snapshots und Archiv lesen den ganzen Log: nach neuen Events höchstens
+// jede Sekunde, sonst (SnapshotMaxAge) alle zehn.
+const (
+	maintainBusy = time.Second
+	maintainIdle = 10 * time.Second
+)
+
+// maintenanceDue meldet, ob Snapshots und Archiv eines Models wieder dran sind.
+func (d *DB) maintenanceDue(m *model) bool {
+	wait := maintainIdle
+	if d.projected[m] {
+		wait = maintainBusy
+	}
+	if time.Since(d.maintained[m]) < wait {
+		return false
+	}
+	d.maintained[m], d.projected[m] = time.Now(), false
+	return true
+}
+
 // Frist einer Worker-Aufgabe je Region (Projektion, Reaktor, Snapshot,
 // Archiv) und Pause nach einem Fehler.
 const (
@@ -187,9 +257,13 @@ func (d *DB) tryLease(ctx context.Context, name string) bool {
 	if until, ok := d.leaseUntil[name]; ok && time.Now().Before(until) {
 		return true
 	}
+	if time.Now().Before(d.leaseRetry[name]) {
+		return false
+	}
 	ok, err := d.acquireLease(ctx, name, workerLeaseTTL)
 	if err != nil || !ok {
 		delete(d.leaseUntil, name)
+		d.leaseRetry[name] = time.Now().Add(leaseRetryEvery)
 		return false
 	}
 	d.leaseUntil[name] = time.Now().Add(workerLeaseTTL / 2)
@@ -220,6 +294,9 @@ func (d *DB) processOnce(ctx context.Context) {
 			d.reconciled[m] = err == nil && !d.paused("reconcile:"+m.table)
 		}
 		_ = d.processProjection(ctx, m)
+		if !d.maintenanceDue(m) {
+			continue
+		}
 		_ = d.bounded(ctx, "snapshot:"+m.table, func(ctx context.Context) error { return d.maybeSnapshot(ctx, m) })
 		_ = d.bounded(ctx, "archive:"+m.table, func(ctx context.Context) error { return d.maybeArchive(ctx, m) })
 	}
@@ -233,7 +310,7 @@ func (d *DB) processOnce(ctx context.Context) {
 		_ = d.processReactor(ctx, r)
 	}
 	if d.tryLease(ctx, "worker:dualwrite") {
-		_ = d.drainDualWrite(ctx)
+		_ = d.drainDualWrite(ctx, func() bool { return d.tryLease(ctx, "worker:dualwrite") })
 	}
 }
 
@@ -256,6 +333,9 @@ const projectBatch = 1000
 func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
 	for {
 		done, err := d.projectRegionBatch(ctx, m, consumer, geo)
+		if errors.Is(err, errCheckpointMoved) {
+			continue
+		}
 		if err != nil || done {
 			return err
 		}
@@ -312,13 +392,14 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	if events == 0 {
 		return true, nil
 	}
+	d.projected[m] = true
 	err = d.Tx(ctx, func(tx Tx) error {
 		for _, t := range order {
 			if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
 				return err
 			}
 		}
-		return setCheckpoint(ctx, tx.q(), consumer, geo, last)
+		return advanceCheckpoint(ctx, tx.q(), consumer, geo, cp, last)
 	})
 	return events < projectBatch, err
 }
@@ -339,6 +420,74 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	}
 	return d.upsertReadModel(ctx, q, m, aggID, tenant, geo, inst.Elem(), agg.version)
 }
+
+// rebuildAggregate faltet ein Aggregat ab dem ersten Event, ohne Snapshot,
+// und ersetzt Read-Model-Zeile und Snapshots: beide können noch den Zustand
+// einer früheren Fassung von Apply tragen.
+func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggKey) error {
+	id, err := ParseID(key.id)
+	if err != nil {
+		return err
+	}
+	inst := reflect.New(m.goType)
+	agg := wireAggregate(m, inst.Interface(), d, id)
+	if err := d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil); err != nil {
+		return err
+	}
+	res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ?`, esSnapsTable(m)), key.id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := d.saveSnapshot(ctx, q, m, agg, key.tenant, key.geo); err != nil {
+			return err
+		}
+	}
+	// Die Zeile hat meist schon diese Version; ohne das Zurücksetzen bliebe
+	// sie stehen. Ein gleichzeitiger Append gewinnt über seine höhere Version.
+	if _, err := q.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE %q SET "aggregate_seq" = 0 WHERE "id" = ? AND "aggregate_seq" <= ?`, m.table), key.id, agg.version); err != nil {
+		return err
+	}
+	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, inst.Elem(), agg.version)
+}
+
+type aggKey struct {
+	id, geo string
+	tenant  ID
+}
+
+// aggregateKeys liest die nächsten Aggregate nach after, sortiert nach ID.
+func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after string) ([]aggKey, error) {
+	tenantCol := "''"
+	if m.tenanted() {
+		tenantCol = "MAX(tenant_id)"
+	}
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT aggregate_id, MAX(geo), %s FROM %q
+		WHERE aggregate_id > ? GROUP BY aggregate_id ORDER BY aggregate_id LIMIT %d`,
+		tenantCol, esEventsTable(m), rebuildBatch), after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []aggKey
+	for rows.Next() {
+		var k aggKey
+		var tenant string
+		if err := rows.Scan(&k.id, &k.geo, &tenant); err != nil {
+			return nil, err
+		}
+		if m.tenanted() {
+			if k.tenant, err = ParseID(tenant); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+const rebuildBatch = 200
 
 // upsertReadModel schreibt den Zustand eines Aggregats als Read-Model-Zeile.
 //
@@ -462,6 +611,21 @@ func Named(name string) ConsumerOption {
 	return func(r *reactor) { r.name = name }
 }
 
+// checkReactors lehnt doppelte Konsumentennamen ab: beide teilten sich einen
+// Checkpoint, und der zweite bekäme nie ein Event.
+func (d *DB) checkReactors() error {
+	d.reactorMu.Lock()
+	defer d.reactorMu.Unlock()
+	seen := map[string]bool{}
+	for _, r := range d.reactors {
+		if seen[r.name] {
+			return fmt.Errorf("orm: OnEvent-Konsument %q ist doppelt — mit orm.Named unterscheiden", r.name)
+		}
+		seen[r.name] = true
+	}
+	return nil
+}
+
 // OnEvent registriert einen persistenten, checkpointed Reaktor: at-least-once,
 // Handler müssen idempotent sein. pattern matcht den Event-Kurznamen
 // (Glob, z. B. "zone.*"). Registrierung vor StartWorkers.
@@ -517,11 +681,15 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 						return err
 					}
 				}
-				return setCheckpoint(ctx, tx.q(), consumer, geo, row.seq)
+				return advanceCheckpoint(ctx, tx.q(), consumer, geo, cp, row.seq)
 			})
+			if errors.Is(err, errCheckpointMoved) {
+				break
+			}
 			if err != nil {
 				return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
 			}
+			cp = row.seq
 		}
 	}
 }
@@ -654,17 +822,22 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	if agg.version == 0 {
 		return nil
 	}
-	state, err := marshalSnapshot(agg.self)
-	if err != nil {
-		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
-	}
 	// Der Snapshot residiert wie sein Aggregat: das Geo kommt aus dem
 	// Event-Log (Hot, sonst Archiv) — gepinnt seit dem ersten Event.
 	geo, err := d.aggregateGeo(ctx, m, aggID)
 	if err != nil {
 		return err
 	}
-	sn := esSnapsTable(m)
+	return d.Tx(ctx, func(tx Tx) error { return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo) })
+}
+
+// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab.
+func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string) error {
+	state, err := marshalSnapshot(agg.self)
+	if err != nil {
+		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
+	}
+	sn, aggID := esSnapsTable(m), agg.id.String()
 	cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
 	vals := []any{aggID, agg.version, geo, nowUTC().Format(time.RFC3339Nano), state}
 	if m.tenanted() {
@@ -675,22 +848,16 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	if d.partModel(m) {
 		target = `"aggregate_id", "aggregate_seq", "geo"`
 	}
-	return d.Tx(ctx, func(tx Tx) error {
-		query := insertSQL(sn, cols) + fmt.Sprintf(` ON CONFLICT (%s)
-			DO UPDATE SET taken_at = excluded.taken_at, state = excluded.state`, target)
-		if _, err := tx.q().ExecContext(ctx, query, vals...); err != nil {
-			return err
-		}
-		keep := m.opts.snapshotKeepLast
-		if keep < 1 {
-			keep = 1
-		}
-		prune := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq NOT IN
-			(SELECT aggregate_seq FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT %d)`,
-			sn, sn, keep)
-		_, err := tx.q().ExecContext(ctx, prune, aggID, aggID)
+	query := insertSQL(sn, cols) + fmt.Sprintf(` ON CONFLICT (%s)
+		DO UPDATE SET taken_at = excluded.taken_at, state = excluded.state`, target)
+	if _, err := q.ExecContext(ctx, query, vals...); err != nil {
 		return err
-	})
+	}
+	prune := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq NOT IN
+		(SELECT aggregate_seq FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT %d)`,
+		sn, sn, max(m.opts.snapshotKeepLast, 1))
+	_, err = q.ExecContext(ctx, prune, aggID, aggID)
+	return err
 }
 
 // --- Archivierung ---
@@ -829,25 +996,38 @@ func (d *DB) waitForProjection(ctx context.Context, m *model, pos Position, time
 }
 
 // RebuildProjection baut das Read-Model eines ES-Models komplett neu aus
-// dem Event-Strom auf (synchron).
+// dem Event-Strom auf (synchron). Läuft neben Workern und Appends; die Zeilen
+// bleiben währenddessen lesbar.
 func RebuildProjection[T any](ctx context.Context, h Handle) error {
 	d := h.db()
 	m := d.reg.models[reflect.TypeFor[T]()]
 	if m == nil || m.kind != kindEventSourced {
 		return fmt.Errorf("orm: RebuildProjection[%T]: kein registriertes EventSourced-Model", *new(T))
 	}
-	consumer := "projection:" + m.table
-	err := d.Tx(ctx, func(tx Tx) error {
-		if _, err := tx.q().ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q`, m.table)); err != nil {
+	for after := ""; ; {
+		keys, err := d.aggregateKeys(ctx, readQ(h), m, after)
+		if err != nil {
 			return err
 		}
-		_, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, consumer)
-		return err
-	})
-	if err != nil {
-		return err
+		if len(keys) == 0 {
+			break
+		}
+		err = inTransaction(ctx, h, func(h Handle) error {
+			for _, k := range keys {
+				if err := d.rebuildAggregate(ctx, h.q(), m, k); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		after = keys[len(keys)-1].id
 	}
-	return d.processProjection(ctx, m)
+	_, err := h.q().ExecContext(ctx, fmt.Sprintf(
+		`DELETE FROM %q WHERE "id" NOT IN (SELECT aggregate_id FROM %q)`, m.table, esEventsTable(m)))
+	return err
 }
 
 // RebuildView spielt den Event-Strom erneut durch einen benannten
@@ -868,5 +1048,20 @@ func RebuildView(ctx context.Context, d *DB, name string) error {
 	if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, "view:"+name); err != nil {
 		return err
 	}
-	return d.processReactor(ctx, target)
+	m := d.reg.models[target.typ]
+	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
+		return nil
+	}
+	geos, err := d.eventGeos(ctx, m)
+	if err != nil {
+		return err
+	}
+	// Ohne Lease: arbeitet ein Worker gleichzeitig, teilt der Checkpoint die
+	// Events zwischen beiden auf.
+	for _, geo := range geos {
+		if err := d.reactRegion(ctx, m, target, "view:"+name, geo); err != nil {
+			return err
+		}
+	}
+	return nil
 }

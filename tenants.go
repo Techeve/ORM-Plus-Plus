@@ -321,18 +321,25 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Ein gemeinsamer Lesestand für alle Tabellen: sonst enthielte der Auszug
+	// eine Zeile, deren Referenzziel erst nach dessen Tabelle entstand.
+	q, done, err := d.readSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	for _, m := range ordered {
 		if !m.tenanted() {
 			continue
 		}
-		if err := d.exportRows(ctx, enc, m, id); err != nil {
+		if err := d.exportRows(ctx, q, enc, m, id); err != nil {
 			return err
 		}
 		if m.kind == kindEventSourced {
-			if err := d.exportEvents(ctx, enc, m, id); err != nil {
+			if err := d.exportEvents(ctx, q, enc, m, id); err != nil {
 				return err
 			}
-			if err := d.exportSnapshots(ctx, enc, m, id); err != nil {
+			if err := d.exportSnapshots(ctx, q, enc, m, id); err != nil {
 				return err
 			}
 		}
@@ -344,10 +351,10 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 }
 
 // exportRows schreibt die Zeilen eines Models (CRUD oder ES-Read-Model).
-func (d *DB) exportRows(ctx context.Context, enc *json.Encoder, m *model, tenant ID) error {
+func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *model, tenant ID) error {
 	query := fmt.Sprintf("SELECT %s FROM %q WHERE tenant_id = ? ORDER BY %q",
 		selectList(m), m.table, m.pkColumn())
-	rows, err := d.qr().QueryContext(ctx, query, tenant.String())
+	rows, err := q.QueryContext(ctx, query, tenant.String())
 	if err != nil {
 		return err
 	}
@@ -390,10 +397,10 @@ func (d *DB) exportRows(ctx context.Context, enc *json.Encoder, m *model, tenant
 }
 
 // exportEvents schreibt den Event-Strom (Hot + Archiv) als CloudEvents-JSON.
-func (d *DB) exportEvents(ctx context.Context, enc *json.Encoder, m *model, tenant ID) error {
+func (d *DB) exportEvents(ctx context.Context, q queryer, enc *json.Encoder, m *model, tenant ID) error {
 	query := fmt.Sprintf(`SELECT %s FROM %s WHERE tenant_id = ? ORDER BY aggregate_id, aggregate_seq`,
 		esEventSelect(m), esEventsFrom(m, true))
-	rows, err := d.qr().QueryContext(ctx, query, tenant.String())
+	rows, err := q.QueryContext(ctx, query, tenant.String())
 	if err != nil {
 		return err
 	}
@@ -422,10 +429,10 @@ func (d *DB) exportEvents(ctx context.Context, enc *json.Encoder, m *model, tena
 }
 
 // exportSnapshots schreibt die Snapshots eines ES-Models.
-func (d *DB) exportSnapshots(ctx context.Context, enc *json.Encoder, m *model, tenant ID) error {
+func (d *DB) exportSnapshots(ctx context.Context, q queryer, enc *json.Encoder, m *model, tenant ID) error {
 	query := fmt.Sprintf(`SELECT aggregate_id, aggregate_seq, taken_at, state FROM %q
 		WHERE tenant_id = ? ORDER BY aggregate_id, aggregate_seq`, esSnapsTable(m))
-	rows, err := d.qr().QueryContext(ctx, query, tenant.String())
+	rows, err := q.QueryContext(ctx, query, tenant.String())
 	if err != nil {
 		return err
 	}

@@ -734,6 +734,7 @@ func TestWorkerLeaseCoordination(t *testing.T) {
 	}
 	// Lease frei ⇒ Instanz 2 übernimmt.
 	db1.releaseLease(bg, "worker:es:ticket")
+	clear(db2.leaseRetry) // die Wartezeit nach dem Fehlversuch überspringen
 	db2.processOnce(bg)
 	cp, err = getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 1 {

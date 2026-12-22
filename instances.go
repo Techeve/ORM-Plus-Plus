@@ -2,7 +2,7 @@ package orm
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -117,48 +117,82 @@ func (d *DB) livingOlderInstance(ctx context.Context, version int) (string, int,
 // Koordination läuft über Lease-Zeilen, nicht über Advisory-Locks —
 // YugabyteDB-kompatibel; auf SQLite trivial korrekt (eine Schreib-Connection).
 
+// leaseTimeFormat hat feste Breite: das Ablaufdatum wird in SQL als Text
+// verglichen, RFC3339Nano ließe Endnullen weg und sortierte dann falsch.
+const leaseTimeFormat = "2006-01-02T15:04:05.000000000Z07:00"
+
 // acquireLease nimmt oder erneuert eine Lease. false, wenn ein anderer
-// Halter sie noch gültig hält.
+// Halter sie noch gültig hält. Prüfen und Schreiben ist eine Anweisung:
+// getrennt gewännen zwei Instanzen dieselbe abgelaufene Lease.
 func (d *DB) acquireLease(ctx context.Context, name string, ttl time.Duration) (bool, error) {
-	me := d.instanceID.String()
-	acquired := false
-	err := d.Tx(ctx, func(tx Tx) error {
-		acquired = false // Tx kann den Rückruf wiederholen
-		var holder, expires string
-		var token int64
-		err := tx.q().QueryRowContext(ctx,
-			`SELECT holder, fencing_token, expires_at FROM ormpp_leases WHERE name = ?`, name).
-			Scan(&holder, &token, &expires)
-		now := nowUTC()
-		until := now.Add(ttl).Format(time.RFC3339Nano)
-		switch err {
-		case sql.ErrNoRows:
-			_, err := tx.q().ExecContext(ctx,
-				`INSERT INTO ormpp_leases (name, holder, fencing_token, expires_at) VALUES (?, ?, 1, ?)`,
-				name, me, until)
-			acquired = err == nil
-			return err
-		case nil:
-			if holder == me {
-				_, err := tx.q().ExecContext(ctx,
-					`UPDATE ormpp_leases SET expires_at = ? WHERE name = ?`, until, name)
-				acquired = err == nil
-				return err
+	now := nowUTC()
+	res, err := d.q().ExecContext(ctx, `
+		INSERT INTO ormpp_leases (name, holder, fencing_token, expires_at) VALUES (?, ?, 1, ?)
+		ON CONFLICT (name) DO UPDATE SET
+			fencing_token = CASE WHEN ormpp_leases.holder = excluded.holder
+				THEN ormpp_leases.fencing_token ELSE ormpp_leases.fencing_token + 1 END,
+			holder = excluded.holder, expires_at = excluded.expires_at
+		WHERE ormpp_leases.holder = excluded.holder OR ormpp_leases.expires_at < ?`,
+		name, d.instanceID.String(), now.Add(ttl).Format(leaseTimeFormat), now.Format(leaseTimeFormat))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// errLeaseLost beendet den Context einer Aufgabe, deren Lease verloren ging.
+var errLeaseLost = errors.New("orm: Lease verloren")
+
+// holdLease erneuert eine gehaltene Lease im Hintergrund, solange die Aufgabe
+// läuft. Geht sie verloren, endet der gelieferte Context: sonst arbeiteten
+// zwei Instanzen zugleich. release beendet die Erneuerung und gibt sie frei.
+func (d *DB) holdLease(ctx context.Context, name string, ttl time.Duration) (held context.Context, release func()) {
+	held, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(ttl / 3)
+		defer tick.Stop()
+		renewed := time.Now()
+		for {
+			select {
+			case <-held.Done():
+				return
+			case <-tick.C:
 			}
-			exp, perr := time.Parse(time.RFC3339Nano, expires)
-			if perr == nil && exp.After(now) {
-				return nil // gültig bei fremdem Halter
+			ok, err := d.acquireLease(held, name, ttl)
+			if err == nil && ok {
+				renewed = time.Now()
+			} else if err == nil || time.Since(renewed) >= ttl {
+				cancel(fmt.Errorf("%w: %s", errLeaseLost, name))
+				return
 			}
-			_, err := tx.q().ExecContext(ctx,
-				`UPDATE ormpp_leases SET holder = ?, fencing_token = ?, expires_at = ? WHERE name = ?`,
-				me, token+1, until, name)
-			acquired = err == nil
-			return err
-		default:
-			return err
 		}
-	})
-	return acquired, err
+	}()
+	return held, func() {
+		cancel(nil)
+		<-done
+		d.releaseLease(bgCtx(), name)
+	}
+}
+
+// awaitLease wartet auf eine Lease; ready beendet das Warten vorzeitig, wenn
+// der andere Halter die Arbeit schon erledigt hat (acquired=false).
+func (d *DB) awaitLease(ctx context.Context, name string, ttl time.Duration, ready func() (bool, error)) (acquired bool, err error) {
+	for {
+		if ok, err := d.acquireLease(ctx, name, ttl); err != nil || ok {
+			return ok, err
+		}
+		if ok, err := ready(); err != nil || ok {
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 }
 
 func (d *DB) releaseLease(ctx context.Context, name string) {
