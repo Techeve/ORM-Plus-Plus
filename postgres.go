@@ -161,6 +161,12 @@ func (pgDialect) limitAll() string { return "ALL" }
 
 func (pgDialect) forUpdate() string { return " FOR UPDATE" }
 
+// readSnapshotSQL: DEFERRABLE, weil YugabyteDB sonst mitten im Lesen mit
+// "Restart read required" abbrechen kann.
+func (pgDialect) readSnapshotSQL() string {
+	return `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE`
+}
+
 func (pgDialect) partitionClause() string { return ` PARTITION BY LIST ("geo")` }
 
 // partitionSQL: eine LIST-Partition je deklarierter Region plus eine

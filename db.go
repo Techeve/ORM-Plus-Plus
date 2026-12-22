@@ -427,9 +427,15 @@ func (d *DB) readSnapshot(ctx context.Context) (q queryer, done func(), err erro
 	if d.sqlRead != nil {
 		pool = d.sqlRead
 	}
-	tx, err := pool.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, err
+	}
+	if stmt := d.dial.readSnapshotSQL(); stmt != "" {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			return nil, nil, err
+		}
 	}
 	return (&txHandle{parent: d, tx: tx}).q(), func() { _ = tx.Rollback() }, nil
 }
@@ -637,6 +643,7 @@ func isTransientConflict(err error) bool {
 	for _, sign := range []string{
 		"40001", "Restart read required", "could not serialize access", "tuple concurrently updated",
 		"pg_type_typname_nsp_index", "pg_class_relname_nsp_index",
+		"(SQLITE_BUSY)", // Wechsel in den WAL-Modus beachtet busy_timeout nicht
 	} {
 		if strings.Contains(msg, sign) {
 			return true
@@ -723,7 +730,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_checkpoints (
 			consumer TEXT NOT NULL,
 			geo TEXT NOT NULL,
-			seq %s NOT NULL,
+			seq %[1]s NOT NULL,
+			epoch %[1]s NOT NULL DEFAULT 0,
+			model TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (consumer, geo)
 		)`, d.dial.columnType(kInt)),
 		`CREATE TABLE IF NOT EXISTS ormpp_geo_regions (
@@ -739,23 +748,22 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 		}
 	}
-	// Bestands-DBs aus Phase 1/2: neue Zustandsspalten additiv ergänzen.
-	cols, err := d.dial.tableColumns(d.q(), "ormpp_schema_state")
-	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for _, c := range cols {
-		have[c] = true
-	}
-	for col, ddl := range map[string]string{
-		"target_version": `ALTER TABLE ormpp_schema_state ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0`,
-		"phase":          `ALTER TABLE ormpp_schema_state ADD COLUMN phase TEXT NOT NULL DEFAULT 'idle'`,
+	// Bestands-DBs: später dazugekommene Spalten additiv ergänzen.
+	for _, c := range []struct{ table, column, ddl string }{
+		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
+		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if !have[col] {
-			if err := d.execDDL(ctx, ddl); err != nil {
-				return fmt.Errorf("orm: ormpp_schema_state erweitern: %w", err)
-			}
+		cols, err := d.dial.tableColumns(d.q(), c.table)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(cols, c.column) {
+			continue
+		}
+		if err := d.execDDL(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
+			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}
 	return nil

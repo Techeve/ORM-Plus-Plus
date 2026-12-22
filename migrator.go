@@ -221,6 +221,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 				}
 			}
 		}
+		if err := d.addMissingIndexes(ctx); err != nil {
+			return err
+		}
 		if err := d.setPhase(ctx, &st, phaseDualWrite); err != nil {
 			return err
 		}

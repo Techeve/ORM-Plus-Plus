@@ -443,7 +443,8 @@ func (a *Aggregate) restore(ctx context.Context, tenant ID) error {
 	fresh := reflect.New(m.goType)
 	agg := wireAggregate(m, fresh.Interface(), a.rt.h, a.id)
 	if a.version > 0 {
-		if err := d.foldInto(ctx, readQ(a.rt.h), m, agg, tenant, d.homeGeoOr(ctx, m), a.version, nil); err != nil {
+		// Ohne Geo: das Aggregat kann in einer anderen Region liegen als der Context.
+		if err := d.foldInto(ctx, readQ(a.rt.h), m, agg, tenant, "", a.version, nil); err != nil {
 			return err
 		}
 		if agg.version == 0 {

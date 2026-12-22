@@ -15,30 +15,42 @@ import (
 
 // --- Checkpoints (ormpp_checkpoints) ---
 
-func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64, error) {
-	var seq int64
+// checkpoint ist der Stand eines Konsumenten in einer Region. epoch zählt
+// hoch, wenn Events aus dem Log verschwinden: dann gelten Sequenzen neu, und
+// ein davor gelesener Stand darf nicht mehr fortgeschrieben werden.
+type checkpoint struct{ seq, epoch int64 }
+
+func readCheckpoint(ctx context.Context, q queryer, consumer, geo string) (checkpoint, error) {
+	var cp checkpoint
 	err := q.QueryRowContext(ctx,
-		`SELECT seq FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&seq)
+		`SELECT seq, epoch FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&cp.seq, &cp.epoch)
 	if err == sql.ErrNoRows {
-		return 0, nil
+		return cp, nil
 	}
-	return seq, err
+	return cp, err
+}
+
+func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64, error) {
+	cp, err := readCheckpoint(ctx, q, consumer, geo)
+	return cp.seq, err
 }
 
 // errCheckpointMoved: ein anderer Worker war schneller; die Tx mit den
 // Wirkungen des Stapels rollt zurück, der Lauf liest den Stand neu.
 var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschrieben")
 
-// advanceCheckpoint setzt den Checkpoint von from auf to, aber nur, wenn er
-// noch auf from steht. Eine Lease kann mitten in der Arbeit ablaufen; erst
-// diese Bedingung verhindert, dass zwei Worker dieselben Events verarbeiten.
-func advanceCheckpoint(ctx context.Context, q queryer, consumer, geo string, from, to int64) error {
-	query, args := `UPDATE ormpp_checkpoints SET seq = ? WHERE consumer = ? AND geo = ? AND seq = ?`,
-		[]any{to, consumer, geo, from}
-	if from == 0 {
-		query, args = `INSERT INTO ormpp_checkpoints (consumer, geo, seq) VALUES (?, ?, ?)
-			ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq WHERE ormpp_checkpoints.seq = 0`,
-			[]any{consumer, geo, to}
+// advanceCheckpoint setzt den Checkpoint eines Konsumenten von from auf to,
+// aber nur, wenn er noch auf from steht. Eine Lease kann mitten in der Arbeit
+// ablaufen; erst diese Bedingung verhindert, dass zwei Worker dieselben
+// Events verarbeiten.
+func advanceCheckpoint(ctx context.Context, q queryer, m *model, consumer, geo string, from checkpoint, to int64) error {
+	query, args := `UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
+		[]any{to, m.table, consumer, geo, from.seq, from.epoch}
+	if from == (checkpoint{}) {
+		query, args = `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model) VALUES (?, ?, ?, ?)
+			ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq, model = excluded.model
+			WHERE ormpp_checkpoints.seq = 0 AND ormpp_checkpoints.epoch = 0`,
+			[]any{consumer, geo, to, m.table}
 	}
 	res, err := q.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -52,20 +64,23 @@ func advanceCheckpoint(ctx context.Context, q queryer, consumer, geo string, fro
 
 // capCheckpoints senkt die Checkpoints eines Models auf die Spitze des Logs.
 // Nach dem Löschen oder Umziehen von Events vergibt die Region deren
-// Sequenzen neu; ein höherer Checkpoint übersprünge die neuen Events.
+// Sequenzen neu; ein höherer Checkpoint übersprünge die neuen Events. Die
+// Konsumenten stehen in der Tabelle, denn diese Instanz muss sie nicht kennen.
 func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model) error {
-	consumers := []any{"projection:" + m.table}
+	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
+	args := []any{m.table, "projection:" + m.table}
+	known := ""
 	d.reactorMu.Lock()
-	for _, r := range d.reactors {
+	for _, r := range d.reactors { // Zeilen aus älteren Ständen tragen noch kein Model
 		if r.typ == m.goType {
-			consumers = append(consumers, "view:"+r.name)
+			known += ", ?"
+			args = append(args, "view:"+r.name)
 		}
 	}
 	d.reactorMu.Unlock()
-	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
-	_, err := q.ExecContext(ctx, fmt.Sprintf(
-		`UPDATE ormpp_checkpoints SET seq = %s WHERE consumer IN (%s) AND seq > %s`,
-		top, strings.TrimSuffix(strings.Repeat("?, ", len(consumers)), ", "), top), consumers...)
+	_, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE ormpp_checkpoints
+		SET epoch = epoch + 1, seq = CASE WHEN seq > %[1]s THEN %[1]s ELSE seq END
+		WHERE model = ? OR consumer IN (?%[2]s)`, top, known), args...)
 	return err
 }
 
@@ -343,7 +358,7 @@ func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) 
 }
 
 func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
-	cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
+	cp, err := readCheckpoint(ctx, d.qr(), consumer, geo)
 	if err != nil {
 		return false, err
 	}
@@ -360,7 +375,7 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	}
 	query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq LIMIT %d`,
 		sel, esEventsTable(m), projectBatch)
-	rows, err := d.qr().QueryContext(ctx, query, geo, cp)
+	rows, err := d.qr().QueryContext(ctx, query, geo, cp.seq)
 	if err != nil {
 		return false, err
 	}
@@ -399,7 +414,7 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 				return err
 			}
 		}
-		return advanceCheckpoint(ctx, tx.q(), consumer, geo, cp, last)
+		return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, last)
 	})
 	return events < projectBatch, err
 }
@@ -656,7 +671,7 @@ func (d *DB) processReactor(ctx context.Context, r *reactor) error {
 // reactRegion stellt dem Reaktor die neuen Events einer Region zu.
 func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, geo string) error {
 	for {
-		cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
+		cp, err := readCheckpoint(ctx, d.qr(), consumer, geo)
 		if err != nil {
 			return err
 		}
@@ -664,7 +679,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 		// archivierte Events erneut ein.
 		query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ? ORDER BY seq LIMIT 500`,
 			esEventSelect(m), esEventsFrom(m, true))
-		batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp})
+		batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp.seq})
 		if err != nil || len(batch) == 0 {
 			return err
 		}
@@ -681,7 +696,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 						return err
 					}
 				}
-				return advanceCheckpoint(ctx, tx.q(), consumer, geo, cp, row.seq)
+				return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, row.seq)
 			})
 			if errors.Is(err, errCheckpointMoved) {
 				break
@@ -689,7 +704,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			if err != nil {
 				return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
 			}
-			cp = row.seq
+			cp.seq = row.seq
 		}
 	}
 }

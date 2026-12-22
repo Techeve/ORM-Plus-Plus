@@ -390,6 +390,55 @@ func TestMassenloeschenGeoReferenzen(t *testing.T) {
 	}
 }
 
+type Konzern struct {
+	ID ID `orm:"pk"`
+}
+
+type Filiale struct {
+	ID        ID `orm:"pk"`
+	KonzernID ID `orm:"ref=Konzern,ondelete=cascade"`
+}
+
+type Inventar struct {
+	ID        ID `orm:"pk"`
+	FilialeID ID `orm:"ref=Filiale,ondelete=restrict"`
+}
+
+// Ein TenantFree-Model hat beim Löschen keinen Tenant: restrict gilt dann
+// über alle, sonst blieben Enkel ohne Eltern zurück.
+func TestKaskadeAusTenantFreiemModel(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db, err := Open(newTestStore(t)())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	Register[Konzern](db, CRUD(), TenantFree())
+	Register[Filiale](db, CRUD())
+	Register[Inventar](db, CRUD())
+	Topology(db, Region("eu"))
+	if err := db.Migrate(bg); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithGeo(WithTenant(bg, SingleTenant), "eu")
+	k := &Konzern{}
+	if err := Repo[Konzern](db).Insert(bg, k); err != nil {
+		t.Fatal(err)
+	}
+	f := &Filiale{KonzernID: k.ID}
+	if err := Repo[Filiale](db).Insert(ctx, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := Repo[Inventar](db).Insert(ctx, &Inventar{FilialeID: f.ID}); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, "Delete", Repo[Konzern](db).Delete(bg, k.ID), ErrReferenceInUse)
+	if _, err := Repo[Filiale](db).Get(ctx, f.ID); err != nil {
+		t.Errorf("Filiale trotz restrict gelöscht: %v", err)
+	}
+}
+
 func TestExportGleicherStand(t *testing.T) {
 	t.Parallel()
 	db, ctx := testDB(t)

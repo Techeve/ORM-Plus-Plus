@@ -104,6 +104,8 @@ func (sqliteDialect) forUpdate() string { return "" }
 // die Geo-Spalte trägt weiter das deklarierte Daten-Geo.
 func (sqliteDialect) partitionClause() string { return "" }
 
+func (sqliteDialect) readSnapshotSQL() string { return "" }
+
 func (sqliteDialect) partitionSQL(string, []regionPlacement) []string { return nil }
 
 func (sqliteDialect) adoptRegionSQL(string, []string, regionPlacement) []string { return nil }

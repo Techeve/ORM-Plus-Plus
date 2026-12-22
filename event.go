@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,60 +175,67 @@ func (td *typeDict) typeOf(id int64) (string, bool) {
 	return s, ok
 }
 
-// bootstrapEventTypes lädt das Typ-Wörterbuch und registriert die
-// deklarierten Event-Typen aller ES-Modelle.
+// bootstrapEventTypes registriert die deklarierten Event-Typen aller
+// ES-Modelle und lädt das Typ-Wörterbuch.
 func (d *DB) bootstrapEventTypes(ctx context.Context) error {
-	dict := &typeDict{byID: map[int64]string{}, byName: map[string]int64{}}
-	rows, err := d.q().QueryContext(ctx, `SELECT type_id, type FROM ormpp_event_types`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		var full string
-		if err := rows.Scan(&id, &full); err != nil {
-			rows.Close()
-			return err
-		}
-		dict.byID[id] = full
-		dict.byName[full] = id
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	var next int64 = 1
-	for id := range dict.byID {
-		if id >= next {
-			next = id + 1
-		}
-	}
+	var declared []string
 	for _, m := range d.reg.ordered {
 		if m.kind != kindEventSourced {
 			continue
 		}
-		prefix := d.opts.eventTypePrefix
-		if prefix == "" {
-			prefix = strings.ReplaceAll(m.goType.PkgPath(), "/", ".")
+		m.es.prefix = d.opts.eventTypePrefix
+		if m.es.prefix == "" {
+			m.es.prefix = strings.ReplaceAll(m.goType.PkgPath(), "/", ".")
 		}
-		m.es.prefix = prefix
 		for _, decl := range m.es.decls {
-			full := m.es.fullType(decl.name, decl.version)
-			if _, ok := dict.byName[full]; ok {
-				continue
-			}
-			if _, err := d.q().ExecContext(ctx,
-				`INSERT INTO ormpp_event_types (type_id, type) VALUES (?, ?)`, next, full); err != nil {
-				return fmt.Errorf("orm: Event-Typ %q registrieren: %w", full, err)
-			}
-			dict.byID[next] = full
-			dict.byName[full] = next
-			next++
+			declared = append(declared, m.es.fullType(decl.name, decl.version))
 		}
 	}
-	d.esTypes = dict
-	return nil
+	for {
+		dict, err := d.loadEventTypes(ctx)
+		if err != nil {
+			return err
+		}
+		missing := slices.DeleteFunc(slices.Clone(declared), func(full string) bool {
+			_, ok := dict.byName[full]
+			return ok
+		})
+		if len(missing) == 0 {
+			d.esTypes = dict
+			return nil
+		}
+		// Startet eine zweite Instanz gleichzeitig, vergibt sie dieselben
+		// Nummern: wer verliert, liest neu und nimmt die nächste freie.
+		next := int64(1)
+		for id := range dict.byID {
+			next = max(next, id+1)
+		}
+		for i, full := range missing {
+			if _, err := d.q().ExecContext(ctx,
+				`INSERT INTO ormpp_event_types (type_id, type) VALUES (?, ?) ON CONFLICT DO NOTHING`, next+int64(i), full); err != nil {
+				return fmt.Errorf("orm: Event-Typ %q registrieren: %w", full, err)
+			}
+		}
+	}
+}
+
+func (d *DB) loadEventTypes(ctx context.Context) (*typeDict, error) {
+	rows, err := d.q().QueryContext(ctx, `SELECT type_id, type FROM ormpp_event_types`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dict := &typeDict{byID: map[int64]string{}, byName: map[string]int64{}}
+	for rows.Next() {
+		var id int64
+		var full string
+		if err := rows.Scan(&id, &full); err != nil {
+			return nil, err
+		}
+		dict.byID[id] = full
+		dict.byName[full] = id
+	}
+	return dict, rows.Err()
 }
 
 // --- Event-Zeilen lesen ---

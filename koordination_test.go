@@ -97,21 +97,32 @@ func TestCheckpointNurVomBekanntenStand(t *testing.T) {
 	t.Parallel()
 	db, _ := postenDB(t)
 	bg := context.Background()
+	m := db.reg.byName["Ticket"]
 	for _, s := range []struct {
-		from, to int64
-		want     error
+		from checkpoint
+		to   int64
+		want error
 	}{
-		{0, 5, nil},
-		{0, 3, errCheckpointMoved},
-		{5, 9, nil},
-		{5, 7, errCheckpointMoved},
+		{checkpoint{}, 5, nil},
+		{checkpoint{}, 3, errCheckpointMoved},
+		{checkpoint{seq: 5}, 9, nil},
+		{checkpoint{seq: 5}, 7, errCheckpointMoved},
 	} {
-		if err := advanceCheckpoint(bg, db.q(), "test", "local", s.from, s.to); !errors.Is(err, s.want) {
-			t.Errorf("%d→%d: %v, erwartet %v", s.from, s.to, err, s.want)
+		if err := advanceCheckpoint(bg, db.q(), m, "test", "local", s.from, s.to); !errors.Is(err, s.want) {
+			t.Errorf("%d→%d: %v, erwartet %v", s.from.seq, s.to, err, s.want)
 		}
 	}
-	if cp, err := getCheckpoint(bg, db.q(), "test", "local"); cp != 9 || err != nil {
-		t.Errorf("Checkpoint %d, %v", cp, err)
+	// Events verschwinden, während ein Worker mit dem alten Stand arbeitet.
+	alt, err := readCheckpoint(bg, db.q(), "test", "local")
+	if alt.seq != 9 || err != nil {
+		t.Errorf("Checkpoint %d, %v", alt.seq, err)
+	}
+	if err := db.capCheckpoints(bg, db.q(), m); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, "veralteter Stand", advanceCheckpoint(bg, db.q(), m, "test", "local", alt, 10), errCheckpointMoved)
+	if cp, err := getCheckpoint(bg, db.q(), "test", "local"); cp != 0 || err != nil {
+		t.Errorf("Checkpoint über der Log-Spitze: %d, %v", cp, err)
 	}
 }
 
@@ -466,4 +477,38 @@ func TestIndexNachtraeglich(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantErr(t, "zweiter gleicher Text", Repo[Note](db).Insert(ctx, &Note{Text: "x"}), ErrUniqueConflict)
+
+	// Ein neues unique-Feld füllt erst der Backfill mit verschiedenen Werten.
+	if err := Repo[Note](db).Insert(ctx, &Note{Text: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	type Note struct {
+		ID     ID     `orm:"pk"`
+		Text   string `orm:"required"`
+		Nummer string `orm:"unique"`
+	}
+	v3, err := Open(store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v3.Close() })
+	Register[Note](v3, CRUD(), Unique("Text"))
+	SchemaVersion(v3, 3)
+	MigrationTo(v3, 3, BatchScript("nummern", func(context.Context, Batch) error {
+		list, err := Repo[Note](v3).Query(ctx).All()
+		if err != nil {
+			return err
+		}
+		for _, n := range list {
+			n.Nummer = n.Text
+			if err := Repo[Note](v3).Update(ctx, n); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	if err := v3.Migrate(bg); err != nil {
+		t.Fatalf("neues unique-Feld: %v", err)
+	}
+	wantErr(t, "gleiche Nummer", Repo[Note](v3).Insert(ctx, &Note{Text: "z", Nummer: "x"}), ErrUniqueConflict)
 }

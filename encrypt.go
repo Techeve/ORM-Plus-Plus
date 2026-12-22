@@ -180,6 +180,7 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						rows.Close()
 						return fmt.Errorf("orm: EncryptFields: %s.%s: unerwarteter Typ %T", m.name, f.name, raw)
 					}
+					before := len(u.sets)
 					plain, already := blob, false
 					if looksEncrypted(blob) {
 						// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
@@ -198,8 +199,6 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						}
 						u.sets = append(u.sets, fmt.Sprintf("%q = ?", f.column))
 						u.args = append(u.args, enc)
-						u.conds = append(u.conds, fmt.Sprintf(" AND %q = ?", f.column))
-						u.olds = append(u.olds, raw)
 					}
 					if hasLookup {
 						lk, err := lookupHash(keys, string(plain))
@@ -212,6 +211,10 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 							u.sets = append(u.sets, fmt.Sprintf("%q = ?", f.lookupColumn()))
 							u.args = append(u.args, lk)
 						}
+					}
+					if len(u.sets) > before {
+						u.conds = append(u.conds, fmt.Sprintf(" AND %q = ?", f.column))
+						u.olds = append(u.olds, raw)
 					}
 				}
 				if len(u.sets) > 0 {

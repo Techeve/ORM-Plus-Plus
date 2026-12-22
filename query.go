@@ -555,7 +555,10 @@ func (q *queryBuilder[T]) Delete() (int64, error) {
 // auf Geo-Modellen kein nativer Fremdschlüssel durchsetzt.
 func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int64, err error) {
 	d, m := q.r.h.db(), q.r.m
-	tenant, _ := tenantFrom(q.ctx)
+	tenant, err := q.r.tenantScope(q.ctx)
+	if err != nil {
+		return 0, err
+	}
 	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
 		deleted = 0 // die Tx kann wiederholt werden
 		ids, err := queryStrings(q.ctx, h.q(), fmt.Sprintf("SELECT %q FROM %q", m.pk.column, m.table)+where, args)
@@ -576,7 +579,7 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 			}
 			deleted += n
 		}
-		return d.emulateOnDelete(q.ctx, h, m, ids)
+		return d.emulateOnDelete(q.ctx, h, m, ids, tenant)
 	})
 	return deleted, err
 }

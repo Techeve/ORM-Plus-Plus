@@ -45,12 +45,7 @@ func (d *DB) applySchema(ctx context.Context) error {
 			}
 			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
 			// Bestandszeilen füllt EncryptFields bzw. der nächste Schreibzugriff)
-			// und Index additiv nachziehen — in der Form der Tabelle, wie sie
-			// gerade liegt (vor dem GeoGlobal-Umbau noch partitioniert).
-			part, err := d.physicallyPartitioned(m)
-			if err != nil {
-				return err
-			}
+			// additiv nachziehen; den Index legt addMissingIndexes an.
 			for _, f := range m.fields {
 				if !f.lookup {
 					continue
@@ -61,12 +56,6 @@ func (d *DB) applySchema(ctx context.Context) error {
 					if err := d.execDDL(ctx, stmt); err != nil {
 						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
 					}
-				}
-			}
-			for _, stmt := range indexStmts(m, part) {
-				stmt = strings.Replace(stmt, "INDEX ", "INDEX IF NOT EXISTS ", 1)
-				if err := d.execDDL(ctx, stmt); err != nil {
-					return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, err, stmt)
 				}
 			}
 		}
@@ -217,6 +206,25 @@ func createTableSQL(d *DB, m *model) []string {
 		stmts = append(stmts, create)
 	}
 	return append(stmts, indexStmts(m, part)...)
+}
+
+// addMissingIndexes legt nachträglich deklarierte Indizes auf bestehenden
+// Tabellen an. Erst nach dem Backfill: ein neues unique-Feld trägt vorher in
+// allen Zeilen denselben Leerwert.
+func (d *DB) addMissingIndexes(ctx context.Context) error {
+	for _, m := range d.reg.ordered {
+		part, err := d.physicallyPartitioned(m)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range indexStmts(m, part) {
+			stmt = strings.Replace(stmt, "INDEX ", "INDEX IF NOT EXISTS ", 1)
+			if err := d.execDDL(ctx, stmt); err != nil {
+				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), stmt)
+			}
+		}
+	}
+	return nil
 }
 
 // indexStmts erzeugt die Index-DDL eines Models (Tags + Model-Optionen).

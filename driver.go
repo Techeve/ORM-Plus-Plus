@@ -59,6 +59,9 @@ type dialect interface {
 	// partitionClause ist die PARTITION-BY-Klausel der Event-Tabellen
 	// ("" = Backend partitioniert nicht; SQLite kollabiert).
 	partitionClause() string
+	// readSnapshotSQL macht aus der laufenden Tx einen festen Lesestand
+	// ("" = ist sie von sich aus).
+	readSnapshotSQL() string
 	// partitionSQL erzeugt die Partitionen einer Event-Tabelle: eine je
 	// Region plus eine DEFAULT-Partition (idempotent).
 	partitionSQL(table string, regions []regionPlacement) []string

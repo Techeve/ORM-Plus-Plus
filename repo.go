@@ -471,13 +471,17 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	d := r.h.db()
 	rv := reflect.ValueOf(e).Elem()
 	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
-		return retryConflicts(ctx, func() error {
+		upsert := func() error {
 			hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, vals)
 			if err == nil && !hit {
 				return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
 			}
 			return err
-		})
+		}
+		if r.h.inTx() {
+			return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
+		}
+		return retryConflicts(ctx, upsert)
 	}
 	// Geo-Modelle: erst UPDATE nach pk (findet den Datensatz in JEDER
 	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
@@ -538,7 +542,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		return d.emulateOnDelete(ctx, h, r.m, ids)
+		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
 	if d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
 		return inTransaction(ctx, r.h, del)
@@ -567,7 +571,8 @@ func inIDs(ids []string) iter.Seq2[string, []any] {
 
 // checkRestrict scheitert, wenn eine Zeile mit ondelete=restrict auf eine der
 // IDs zeigt. Referenzen anderer Tenants zählen nicht: sonst verriete der
-// Fehler, dass eine fremde ID existiert.
+// Fehler, dass eine fremde ID existiert. Ohne Tenant (TenantFree-Model als
+// Ausgangspunkt) zählen alle.
 func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
 	for _, by := range m.referencedBy {
 		for _, f := range by.fields {
@@ -576,7 +581,7 @@ func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string
 			}
 			for in, args := range inIDs(ids) {
 				query := f.restrictSQL + in
-				if m.tenanted() && by.tenanted() {
+				if !tenant.IsZero() && by.tenanted() {
 					query += ` AND "tenant_id" = ?`
 					args = append(args, tenant.String())
 				}
@@ -599,7 +604,7 @@ func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string
 // partitionierten Zieltabellen keinen nativen FK haben. Wo es ihn doch gibt
 // (SQLite, kollabierte Backends), sind die Kinder schon behandelt und die
 // Emulation findet nichts mehr vor.
-func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string) error {
+func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
 	if !d.geoEngine(m) {
 		return nil
 	}
@@ -610,7 +615,7 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 			}
 			for in, args := range inIDs(ids) {
 				if f.refOn == odCascade {
-					if err := d.cascadeChildren(ctx, h, by, f, in, args); err != nil {
+					if err := d.cascadeChildren(ctx, h, by, f, in, args, tenant); err != nil {
 						return err
 					}
 					continue
@@ -628,14 +633,13 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 
 // cascadeChildren löscht die Kinder der gelöschten Zeilen samt deren
 // Abhängigen; restrict eine Ebene tiefer hält die Kaskade auf, wie nativ.
-func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any) error {
+func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
 	query, scoped := d.scopeToHome(ctx, by, fmt.Sprintf(
 		"SELECT %q FROM %q WHERE %q", by.pkColumn(), by.table, f.column)+in, args)
 	children, err := queryStrings(ctx, h.q(), query, scoped)
 	if err != nil || len(children) == 0 {
 		return err
 	}
-	tenant, _ := tenantFrom(ctx)
 	if err := d.checkRestrict(ctx, h, by, children, tenant); err != nil {
 		return err
 	}
@@ -643,7 +647,7 @@ func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field,
 	if _, err := h.q().ExecContext(ctx, query, scoped...); err != nil {
 		return constraintErr(err, ErrReferenceInUse)
 	}
-	return d.emulateOnDelete(ctx, h, by, children)
+	return d.emulateOnDelete(ctx, h, by, children, tenant)
 }
 
 func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {
