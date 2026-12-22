@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -38,6 +39,7 @@ type field struct {
 	index    []int  // reflect-Indexpfad
 	goType   reflect.Type
 	nullable bool // Pointer-Typ ⇒ NULL erlaubt
+	notNull  bool // Spalte ist NOT NULL (CRUD): der Zero-Value wird gespeichert, nicht NULL
 
 	pk         bool
 	indexed    bool
@@ -54,6 +56,7 @@ type field struct {
 	enum       []string
 	defaultVal string
 	hasDefault bool
+	defaultGo  reflect.Value // defaultVal im Typ des Feldes
 
 	refModel string // Go-Struct-Name des Ziel-Models ("" = keine Referenz)
 	refOn    onDelete
@@ -94,6 +97,7 @@ type model struct {
 		update       string
 		upsert       string
 		upsertUpdate string // Upsert-Schritt 1 auf Geo-Modellen (ohne Versionsbedingung)
+		returning    string // liefert nach einem Upsert die neue Version ("" ohne version-Feld)
 		deleteByPK   string
 	}
 	// updateFields: die Nicht-pk-/Nicht-immutable-Felder in SET-Reihenfolge.
@@ -202,8 +206,15 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 			m.pk = f
 		}
 		if f.version {
+			if m.version != nil {
+				r.errf("%s: mehr als ein version-Feld", m.name)
+			}
 			m.version = f
 		}
+		f.notNull = mode.kind == kindCRUD && !f.nullable
+	}
+	if other := r.byTable(m.table); other != nil {
+		r.errf("%s: Tabelle %q gehört schon zu Model %s", m.name, m.table, other.name)
 	}
 
 	if mode.kind == kindEventSourced {
@@ -385,6 +396,13 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 	if f.required && f.hasDefault {
 		return nil, fmt.Errorf("required und default sind nicht kombinierbar")
 	}
+	if f.hasDefault {
+		v, err := parseDefault(f.goType, f.defaultVal)
+		if err != nil {
+			return nil, err
+		}
+		f.defaultGo = v
+	}
 	if f.enum != nil {
 		base := f.goType
 		if base.Kind() == reflect.Pointer {
@@ -447,6 +465,9 @@ func (r *registry) resolve() error {
 	}
 	var errs []error
 	for _, m := range r.ordered {
+		m.referencedBy = nil // Migrate darf mehrmals laufen
+	}
+	for _, m := range r.ordered {
 		for _, f := range m.fields {
 			if f.refModel == "" {
 				continue
@@ -471,7 +492,7 @@ func (r *registry) resolve() error {
 			if target.tenanted() {
 				f.refSQL += ` AND tenant_id = ?`
 			}
-			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q = ?", m.table, f.column)
+			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q", m.table, f.column)
 		}
 	}
 	if len(errs) > 0 {
@@ -528,18 +549,28 @@ func (m *model) buildSQL() {
 	}
 	m.sqlc.getByPK = g
 
-	var sets, upserts []string
+	var sets, upserts, upsertSets []string
+	m.updateFields = nil
 	for _, f := range m.fields {
 		if f.pk || f.immutable {
 			continue
 		}
 		m.updateFields = append(m.updateFields, f)
 		sets = append(sets, fmt.Sprintf("%q = ?", f.column))
+		if f.version {
+			// Die Version zählt die Datenbank: das übergebene Objekt kann veraltet sein.
+			next := fmt.Sprintf("%q = %q.%q + 1", f.column, m.table, f.column)
+			upserts, upsertSets = append(upserts, next), append(upsertSets, next)
+			m.sqlc.returning = fmt.Sprintf(" RETURNING %q", f.column)
+			continue
+		}
 		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", f.column, f.column))
+		upsertSets = append(upsertSets, fmt.Sprintf("%q = ?", f.column))
 	}
 	for _, f := range m.updateLookups {
 		lc := f.lookupColumn()
 		sets = append(sets, fmt.Sprintf("%q = ?", lc))
+		upsertSets = append(upsertSets, fmt.Sprintf("%q = ?", lc))
 		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", lc, lc))
 	}
 	u := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(sets, ", "), m.pk.column)
@@ -551,19 +582,22 @@ func (m *model) buildSQL() {
 	}
 	m.sqlc.update = u
 
-	if len(upserts) > 0 {
-		m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO UPDATE SET %s",
-			m.pk.column, strings.Join(upserts, ", "))
-	} else {
-		m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO NOTHING", m.pk.column)
+	if len(upserts) == 0 {
+		upserts = []string{fmt.Sprintf("%q = excluded.%q", m.pk.column, m.pk.column)}
+	}
+	m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO UPDATE SET %s",
+		m.pk.column, strings.Join(upserts, ", "))
+	if m.tenanted() {
+		// Die ID einer Zeile eines anderen Tenants darf sie nicht überschreiben.
+		m.sqlc.upsert += fmt.Sprintf(` WHERE %q."tenant_id" = excluded."tenant_id"`, m.table)
 	}
 	// Zweistufiger Upsert (Geo-Modelle): ON CONFLICT bräuchte auf
 	// partitionierten Tabellen (pk, geo) als Ziel und legte einen
 	// umgezogenen Datensatz unter altem Context-Geo doppelt an. Deshalb
 	// UPDATE nach pk (über alle Partitionen), bei 0 Zeilen INSERT —
 	// ohne Versionsbedingung, wie der native Upsert.
-	if len(sets) > 0 {
-		uu := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(sets, ", "), m.pk.column)
+	if len(upsertSets) > 0 {
+		uu := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(upsertSets, ", "), m.pk.column)
 		if m.tenanted() {
 			uu += ` AND tenant_id = ?`
 		}
@@ -638,6 +672,49 @@ func (r *registry) checksum() string {
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+func (r *registry) byTable(table string) *model {
+	for _, m := range r.ordered {
+		if m.table == table {
+			return m
+		}
+	}
+	return nil
+}
+
+// parseDefault wandelt den Text eines default-Tags in den Typ des Feldes.
+func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
+	v := reflect.New(t).Elem()
+	var err error
+	switch t.Kind() {
+	case reflect.String:
+		v.SetString(text)
+	case reflect.Bool:
+		var b bool
+		b, err = strconv.ParseBool(text)
+		v.SetBool(b)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		var n int64
+		n, err = strconv.ParseInt(text, 10, t.Bits())
+		v.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		var n uint64
+		n, err = strconv.ParseUint(text, 10, t.Bits())
+		v.SetUint(n)
+	case reflect.Float32, reflect.Float64:
+		var n float64
+		n, err = strconv.ParseFloat(text, t.Bits())
+		v.SetFloat(n)
+	case reflect.Pointer:
+		return v, nil // wirkt nur als Spaltendefault, nil bleibt NULL
+	default:
+		return v, fmt.Errorf("default geht nur auf String-, Zahl- und Bool-Feldern")
+	}
+	if err != nil {
+		return v, fmt.Errorf("default %q passt nicht zu %s", text, t)
+	}
+	return v, nil
 }
 
 func joinErrs(errs []error) error {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,8 +97,27 @@ type Tx interface {
 }
 
 type txHandle struct {
-	parent *DB
-	tx     *sql.Tx
+	parent     *DB
+	tx         *sql.Tx
+	onCommit   []func()
+	onRollback []func()
+}
+
+// afterCommit führt fn nach dem Commit aus, außerhalb einer Tx sofort.
+func afterCommit(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onCommit = append(t.onCommit, fn)
+		return
+	}
+	fn()
+}
+
+// afterRollback nimmt Änderungen an Objekten im Speicher zurück, wenn die Tx
+// scheitert oder wiederholt wird.
+func afterRollback(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onRollback = append(t.onRollback, fn)
+	}
 }
 
 func (t *txHandle) db() *DB    { return t.parent }
@@ -368,17 +388,35 @@ func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 		return err
 	}
 	th := &txHandle{parent: d, tx: stx}
-	defer func() {
-		if p := recover(); p != nil {
-			_ = stx.Rollback()
-			panic(p)
+	committed := false
+	defer func() { // greift auch bei Panic und runtime.Goexit
+		if committed {
+			return
+		}
+		_ = stx.Rollback()
+		for _, undo := range slices.Backward(th.onRollback) {
+			undo()
 		}
 	}()
 	if err := fn(th); err != nil {
-		_ = stx.Rollback()
 		return err
 	}
-	return stx.Commit()
+	if err := stx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	for _, done := range th.onCommit {
+		done()
+	}
+	return nil
+}
+
+// inTransaction nutzt die laufende Transaktion des Handles oder öffnet eine.
+func inTransaction(ctx context.Context, h Handle, fn func(h Handle) error) error {
+	if h.inTx() {
+		return fn(h)
+	}
+	return h.db().Tx(ctx, func(tx Tx) error { return fn(tx) })
 }
 
 // Migrate validiert die Registry, bootstrapt Systemtabellen, registriert die
