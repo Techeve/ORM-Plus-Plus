@@ -8,18 +8,34 @@ import (
 	_ "modernc.org/sqlite" // CGO-freier SQLite-Treiber
 )
 
-type sqliteDriver struct{ path string }
+type sqliteDriver struct {
+	path   string
+	memory bool
+}
 
 // SQLite öffnet eine eingebettete SQLite-Datenbank (Datei oder ":memory:").
 // WAL-Modus, aktivierte Foreign Keys und busy_timeout sind fest eingestellt.
-func SQLite(path string) Driver { return sqliteDriver{path: path} }
+func SQLite(path string) Driver {
+	if path == ":memory:" {
+		return sqliteDriver{path: "ormpp-" + NewID().String(), memory: true}
+	}
+	return sqliteDriver{path: path}
+}
+
+// dsn baut die Verbindungsangabe. Im Speicher teilen sich Schreib- und
+// Lese-Pool über den Shared Cache dieselbe Datenbank, sonst sähe jede
+// Verbindung ihre eigene, leere. read_uncommitted, weil Tabellensperren dort
+// am busy_timeout vorbei sofort scheitern.
+func (d sqliteDriver) dsn(params string) string {
+	if d.memory {
+		params += "&mode=memory&cache=shared&_pragma=read_uncommitted(1)"
+	}
+	return "file:" + url.PathEscape(d.path) + "?" + params
+}
 
 func (d sqliteDriver) connect() (*sql.DB, dialect, error) {
-	dsn := fmt.Sprintf(
-		"file:%s?_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)",
-		url.PathEscape(d.path),
-	)
-	sdb, err := sql.Open("sqlite", dsn)
+	sdb, err := sql.Open("sqlite", d.dsn(
+		"_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("orm: SQLite öffnen: %w", err)
 	}
@@ -32,11 +48,7 @@ func (d sqliteDriver) connect() (*sql.DB, dialect, error) {
 // connectRead öffnet den Lese-Pool: WAL erlaubt beliebig viele Leser
 // parallel zum Schreiber; query_only macht die Verbindungen hart lesend.
 func (d sqliteDriver) connectRead() (*sql.DB, error) {
-	dsn := fmt.Sprintf(
-		"file:%s?_pragma=query_only(1)&_pragma=busy_timeout(5000)",
-		url.PathEscape(d.path),
-	)
-	rdb, err := sql.Open("sqlite", dsn)
+	rdb, err := sql.Open("sqlite", d.dsn("_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return nil, fmt.Errorf("orm: SQLite-Lese-Pool öffnen: %w", err)
 	}
