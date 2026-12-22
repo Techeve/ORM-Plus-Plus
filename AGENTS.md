@@ -64,7 +64,8 @@ DB-Details.
 | `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |
 | `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (GeoFlexible) |
-| `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation) |
+| `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
+| `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
 | `observe.go` | `MigrationStatus` (Phase/Fortschritt/Worker je Region), `Health` (Instanzen/Lag/Regionen) |
 | `query.go` | `QueryBuilder[T]` + freies `orm.Query[T]` (läuft auch gegen ES-Read-Models) |
 | `event.go` | `Event`, `CloudEvent`, `Position`, `Events`/`E`/`V`, Typ-Wörterbuch, Hot/Archiv-Union-Quelle |

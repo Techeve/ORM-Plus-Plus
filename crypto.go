@@ -40,13 +40,29 @@ func (s staticKey) Key(id string) ([]byte, error) {
 
 // Encryption aktiviert die Feld-Verschlüsselung. Pflicht, sobald ein Model
 // encrypted-Felder deklariert (sonst schlägt Migrate fehl).
-func Encryption(p KeyProvider) OpenOption {
-	return func(o *openOptions) { o.keys = p }
+func Encryption(p KeyProvider, opts ...EncryptionOption) OpenOption {
+	return func(o *openOptions) {
+		o.keys = p
+		for _, opt := range opts {
+			opt(o)
+		}
+	}
+}
+
+// EncryptionOption konfiguriert Encryption.
+type EncryptionOption func(*openOptions)
+
+// RequireBound lehnt verschlüsselte Werte ab, die nicht an ihre Stelle
+// gebunden sind — sonst ließe sich ein alter Wert weiterhin in eine andere
+// Zeile kopieren. Einschalten, sobald der Bestand umgestellt ist; Migrate
+// meldet ErrUnboundCiphertext, falls noch etwas fehlt.
+func RequireBound() EncryptionOption {
+	return func(o *openOptions) { o.requireBound = true }
 }
 
 // Ciphertext-Layout: Version | len(keyID) | keyID | Nonce(12) | AES-256-GCM(Plaintext).
 const (
-	cipherUnbound = 0x01 // öffnet überall
+	cipherUnbound = 0x01 // öffnet überall; nur noch aus älteren Bibliotheksständen
 	cipherBound   = 0x02 // öffnet nur an der Stelle, für die er geschrieben wurde
 )
 
@@ -79,12 +95,15 @@ func (c cellRef) aad(column string) ([]byte, error) {
 	return out, nil
 }
 
-// encryptValue bindet den Wert an aad; nil ergibt das ungebundene Format.
-func encryptValue(p KeyProvider, plain, aad []byte) ([]byte, error) {
-	version := byte(cipherBound)
-	if aad == nil {
-		version = cipherUnbound
+func encryptValue(p KeyProvider, plain []byte, cell cellRef, column string) ([]byte, error) {
+	aad, err := cell.aad(column)
+	if err != nil {
+		return nil, err
 	}
+	return sealValue(p, plain, cipherBound, aad)
+}
+
+func sealValue(p KeyProvider, plain []byte, version byte, aad []byte) ([]byte, error) {
 	id, key, err := p.CurrentKey()
 	if err != nil {
 		return nil, err

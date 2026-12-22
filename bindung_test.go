@@ -3,9 +3,11 @@ package orm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Verschlüsselte Felder stehen bewusst auch vor dem Primärschlüssel.
@@ -56,13 +58,10 @@ func umschreiben(t *testing.T, db *DB, m *model, tenant ID, gebunden bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var aad []byte
-			if gebunden {
-				if aad, err = cell.aad(f.column); err != nil {
-					t.Fatal(err)
-				}
+			blob, err := encryptValue(db.opts.keys, plain, cell, f.column)
+			if !gebunden {
+				blob, err = sealValue(db.opts.keys, plain, cipherUnbound, nil)
 			}
-			blob, err := encryptValue(db.opts.keys, plain, aad)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,16 +162,7 @@ func TestGebundenerWertAnFremderStelle(t *testing.T) {
 		}
 	}
 	m, mf := modelVon[Tresor](db), modelVon[Generalschluessel](db)
-	cell := m.cell(SingleTenant, quelle.ID.String())
-	aad, err := cell.aad("geheim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	blob, err := encryptValue(db.opts.keys, []byte("von mir"), aad)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setzeRohwert(t, db, m.table, "geheim", quelle.ID.String(), blob)
+	blob := rohwert(t, db, m.table, "geheim", quelle.ID.String())
 	if got, err := Repo[Tresor](db).Get(ctx, quelle.ID); err != nil || got.Geheim != "von mir" {
 		t.Fatalf("eigene Stelle: %+v, %v", got, err)
 	}
@@ -294,18 +284,269 @@ func TestGebundeneWerteInMigrationen(t *testing.T) {
 	}
 }
 
-// Nach einem Rückschritt auf diese Version stimmt "alles gebunden" nicht mehr.
-func TestBindungsMarkeNachRueckschritt(t *testing.T) {
+func ungebunden(t *testing.T, db *DB, m *model) int {
+	t.Helper()
+	cond, args, _ := unboundCond(m)
+	ids, err := queryStrings(context.Background(), db.q(), fmt.Sprintf(`SELECT "id" FROM %q WHERE %s`, m.table, cond), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ids)
+}
+
+// Jeder Schreibweg bindet; danach darf es kein altes Format mehr geben.
+func TestAlleSchreibwegeBinden(t *testing.T) {
+	t.Parallel()
+	db, ctx := tresorDB(t, newTestStore(t))
+	repo := Repo[Tresor](db)
+	a, b, c := &Tresor{Name: "a", Geheim: "1"}, &Tresor{Name: "b", Geheim: "1"}, &Tresor{Name: "c", Geheim: "1"}
+	if err := repo.Insert(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.InsertMany(ctx, []*Tresor{b}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Upsert(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	c.Geheim = "2"
+	if err := repo.Upsert(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	a.Geheim = "2"
+	if err := repo.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	lies := func() string {
+		t.Helper()
+		var out []string
+		list, err := repo.Query(ctx).OrderBy("Name", Asc).All()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range list {
+			out = append(out, x.Name+x.Geheim+x.Pin)
+		}
+		return fmt.Sprint(out)
+	}
+	if got := lies(); got != "[a2 b1 c2]" {
+		t.Errorf("nach Insert/Upsert/Update: %s", got)
+	}
+
+	// UpdateSet trifft mehrere Zeilen, jede bekommt ihren eigenen Ciphertext.
+	n, err := repo.Query(ctx).Where(In("Name", "a", "b")).UpdateSet(Set("Geheim", "3"), Set("Pin", "9"))
+	if n != 2 || err != nil {
+		t.Fatalf("UpdateSet: %d, %v", n, err)
+	}
+	if got := lies(); got != "[a39 b39 c2]" {
+		t.Errorf("nach UpdateSet: %s", got)
+	}
+	if n, err := repo.Query(ctx).Where(Eq("Name", "niemand")).UpdateSet(Set("Geheim", "3")); n != 0 || err != nil {
+		t.Errorf("UpdateSet ohne Treffer: %d, %v", n, err)
+	}
+	if n, err := repo.Query(ctx).Where(Eq("Name", "a")).UpdateSet(Set("Notiz", nil)); n != 1 || err != nil {
+		t.Errorf("UpdateSet auf nil: %d, %v", n, err)
+	}
+	if err := db.Tx(ctx, func(tx Tx) error {
+		if _, err := Repo[Tresor](tx).Query(ctx).UpdateSet(Set("Geheim", "4")); err != nil {
+			return err
+		}
+		return ErrInvalidValue
+	}); err == nil || lies() != "[a39 b39 c2]" {
+		t.Errorf("UpdateSet in verworfener Tx: %v, %s", err, lies())
+	}
+
+	var auszug bytes.Buffer
+	if err := db.Tenants().Export(ctx, SingleTenant, &auszug); err != nil {
+		t.Fatal(err)
+	}
+	ziel, zctx := tresorDB(t, newTestStore(t))
+	if err := ziel.Tenants().Import(zctx, SingleTenant, &auszug); err != nil {
+		t.Fatal(err)
+	}
+	if x, err := Query[Tresor](ziel, zctx).Where(Eq("Name", "b")).First(); err != nil || x.Geheim != "3" {
+		t.Errorf("nach Import: %+v, %v", x, err)
+	}
+	for _, d := range []*DB{db, ziel} {
+		if n := ungebunden(t, d, modelVon[Tresor](d)); n != 0 {
+			t.Errorf("%d Zeilen ungebunden", n)
+		}
+	}
+}
+
+// Migrate bindet den Bestand; mit RequireBound gilt danach nur noch das neue
+// Format, und ein untergeschobener alter Wert bekommt keine Bindung mehr.
+func TestBestandWirdGebunden(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	bg := context.Background()
+	db, ctx := tresorDB(t, store)
+	m := modelVon[Tresor](db)
+	var ids []ID
+	for i := range 7 {
+		x := &Tresor{Name: fmt.Sprint(i), Geheim: "g" + fmt.Sprint(i)}
+		if err := Repo[Tresor](db).Insert(ctx, x); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, x.ID)
+	}
+	streng := func() (*DB, error) {
+		d, err := Open(store(), Encryption(StaticKey(testKey(7)), RequireBound()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { d.Close() })
+		Register[Tresor](d, CRUD())
+		Register[Generalschluessel](d, CRUD(), TenantFree())
+		return d, d.Migrate(bg)
+	}
+
+	umschreiben(t, db, m, SingleTenant, false)
+	if n := ungebunden(t, db, m); n != 7 {
+		t.Fatalf("Ausgangslage: %d ungebunden", n)
+	}
+	if _, err := streng(); !errors.Is(err, ErrUnboundCiphertext) {
+		t.Fatalf("RequireBound vor der Umstellung: %v", err)
+	}
+
+	// Ein unlesbarer Wert hält die Umstellung der anderen nicht auf.
+	heil := rohwert(t, db, m.table, "geheim", ids[2].String())
+	kaputt := append([]byte(nil), heil...)
+	kaputt[len(kaputt)-1] ^= 1
+	setzeRohwert(t, db, m.table, "geheim", ids[2].String(), kaputt)
+	if err := db.reformat(bg, db.bindReformat(), 3); err != nil {
+		t.Fatal(err)
+	}
+	if n := ungebunden(t, db, m); n != 1 {
+		t.Errorf("mit unlesbarem Wert: %d ungebunden", n)
+	}
+	setzeRohwert(t, db, m.table, "geheim", ids[2].String(), heil)
+	db, _ = tresorDB(t, store)
+	if n := ungebunden(t, db, m); n != 0 {
+		t.Errorf("nach dem nächsten Start: %d ungebunden", n)
+	}
+	for i, id := range ids {
+		if x, err := Repo[Tresor](db).Get(ctx, id); err != nil || x.Geheim != "g"+fmt.Sprint(i) {
+			t.Errorf("Wert %d: %+v, %v", i, x, err)
+		}
+	}
+
+	d, err := streng()
+	if err != nil {
+		t.Fatalf("RequireBound nach der Umstellung: %v", err)
+	}
+	setzeRohwert(t, db, m.table, "geheim", ids[0].String(), heil)
+	if _, err := Repo[Tresor](d).Get(ctx, ids[0]); !errors.Is(err, ErrUnboundCiphertext) {
+		t.Errorf("untergeschobener alter Wert: %v", err)
+	}
+	if _, err := streng(); err != nil {
+		t.Errorf("erneuter Start: %v", err)
+	}
+	if n := ungebunden(t, db, m); n != 1 {
+		t.Errorf("untergeschobener Wert wurde gebunden")
+	}
+}
+
+// Solange eine Instanz läuft, die gebundene Werte nicht lesen kann, startet
+// keine, die sie schreibt.
+func TestGebundenErstWennAlleLesen(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	bg := context.Background()
 	db, _ := tresorDB(t, store)
-	if err := db.writeProgress(bg, db.q(), 0, bindStep+":tresor", "", 1, "done"); err != nil {
+	instanz := func(format int, zuletzt time.Time) {
+		t.Helper()
+		if _, err := db.q().ExecContext(bg, `DELETE FROM ormpp_instances WHERE instance_id = 'alt'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.q().ExecContext(bg, `INSERT INTO ormpp_instances
+			(instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format)
+			VALUES ('alt', '', 'local', 0, '', 1, ?, ?, ?)`,
+			zuletzt.Format(timeFormat), zuletzt.Format(timeFormat), format); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(opts ...EncryptionOption) error {
+		d, err := Open(store(), Encryption(StaticKey(testKey(7)), opts...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		Register[Tresor](d, CRUD())
+		Register[Generalschluessel](d, CRUD(), TenantFree())
+		ctx, stop := context.WithTimeout(bg, 1500*time.Millisecond)
+		defer stop()
+		return d.awaitBoundReaders(ctx)
+	}
+	instanz(formatFixedTime, nowUTC())
+	if err := start(); err == nil || !strings.Contains(err.Error(), "alt") {
+		t.Errorf("neben einer alten Instanz: %v", err)
+	}
+	instanz(formatFixedTime, nowUTC().Add(-2*instanceTTL))
+	if err := start(); err != nil {
+		t.Errorf("neben einer abgestürzten Instanz: %v", err)
+	}
+	instanz(formatReadsBound, nowUTC())
+	if err := start(); err != nil {
+		t.Errorf("neben einer lesenden Instanz: %v", err)
+	}
+	if err := start(RequireBound()); err == nil {
+		t.Error("RequireBound neben einer Instanz, die noch ungebunden schreibt")
+	}
+}
+
+// Mit RequireBound verschlüsselt auch EncryptFields nichts mehr: wer die
+// Schema-Version zurücksetzt, könnte sonst Klartext unterschieben.
+func TestRequireBoundLehntKlartextAb(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	bg := context.Background()
+	ctx := WithTenant(bg, SingleTenant)
+	type Konto struct {
+		ID     ID     `orm:"pk"`
+		Geheim string `orm:"encrypted"`
+	}
+	start := func(opts ...EncryptionOption) (*DB, error) {
+		db, err := Open(store(), Encryption(StaticKey(testKey(7)), opts...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		Register[Konto](db, CRUD())
+		SchemaVersion(db, 2)
+		MigrationTo(db, 2, EncryptFields[Konto]("Geheim"))
+		return db, db.Migrate(bg)
+	}
+	db, err := start(RequireBound())
+	if err != nil {
 		t.Fatal(err)
 	}
-	db, _ = tresorDB(t, store)
-	if p, err := db.readProgress(bg, 0, bindStep+":tresor"); p.state != "" || err != nil {
-		t.Errorf("Marke steht noch: %+v, %v", p, err)
+	x := &Konto{Geheim: "echt"}
+	if err := Repo[Konto](db).Insert(ctx, x); err != nil {
+		t.Fatal(err)
+	}
+	zurueck := func() {
+		t.Helper()
+		for _, stmt := range []string{
+			`UPDATE ormpp_schema_state SET schema_version = 1, target_version = 0, phase = 'idle'`,
+			`DELETE FROM ormpp_migration_progress`,
+		} {
+			if _, err := db.q().ExecContext(bg, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	zurueck()
+	if _, err := start(RequireBound()); err != nil {
+		t.Errorf("gebundener Bestand: %v", err)
+	}
+	zurueck()
+	setzeRohwert(t, db, "konto", "geheim", x.ID.String(), []byte("untergeschoben"))
+	if _, err := start(RequireBound()); !errors.Is(err, ErrUnboundCiphertext) {
+		t.Errorf("Klartext mit RequireBound: %v", err)
+	}
+	if _, err := start(); err != nil {
+		t.Errorf("Klartext ohne RequireBound: %v", err)
 	}
 }
 
@@ -322,5 +563,83 @@ func TestLebenszeichenOhneWorker(t *testing.T) {
 	db.Close()
 	if db.beatCancel != nil {
 		t.Error("Close beendet es nicht")
+	}
+}
+
+// Der Suchindex steht neben dem Wert und ist selbst nicht gebunden. Kopiert
+// jemand den Index seiner Adresse in eine fremde Zeile, darf die Suche nach
+// der Adresse diese Zeile nicht liefern.
+func TestVertauschterSuchindex(t *testing.T) {
+	t.Parallel()
+	db, ctx := lookupDB(t, newTestStore(t))
+	repo := Repo[LoginAccount](db)
+	opfer, taeter := &LoginAccount{Name: "admin", Email: "admin@example.org"}, &LoginAccount{Name: "taeter", Email: "Taeter@example.org"}
+	for _, e := range []*LoginAccount{opfer, taeter} {
+		if err := repo.Insert(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	suchen := map[string]Cond{
+		"Eq":        Eq("Email", " taeter@EXAMPLE.org"),
+		"In":        In("Email", "taeter@example.org", "niemand@example.org"),
+		"And":       And(NotNull("Name"), Eq("Email", "taeter@example.org")),
+		"Or":        Or(Eq("Email", "taeter@example.org"), Eq("Note", "taeter@example.org")),
+		"And in Or": Or(And(Eq("Email", "taeter@example.org"), NotNull("Name")), Eq("Note", "x")),
+	}
+	for name, c := range suchen {
+		if x, err := repo.Query(ctx).Where(c).First(); err != nil || x.ID != taeter.ID {
+			t.Errorf("%s vor dem Tausch: %+v, %v", name, x, err)
+		}
+	}
+
+	index := rohwert(t, db, "login_account", "email_lookup", taeter.ID.String())
+	setzeRohwert(t, db, "login_account", "email_lookup", taeter.ID.String(), nil)
+	setzeRohwert(t, db, "login_account", "email_lookup", opfer.ID.String(), index)
+	for name, c := range suchen {
+		if x, err := repo.Query(ctx).Where(c).First(); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("%s nach dem Tausch: %+v, %v", name, x, err)
+		}
+		for x, err := range repo.Query(ctx).Where(c).Iter() {
+			if err == nil {
+				t.Errorf("%s nach dem Tausch, Iter: %+v", name, x)
+			}
+		}
+	}
+	// Andere Wege zur Zeile bleiben offen, sonst ließe sie sich nicht reparieren.
+	if x, err := repo.Get(ctx, opfer.ID); err != nil || x.Email != "admin@example.org" {
+		t.Errorf("Get: %+v, %v", x, err)
+	}
+	for _, c := range []Cond{Or(Eq("Name", "admin"), Eq("Email", "x@example.org")), Not(Eq("Email", "x@example.org"))} {
+		if _, err := repo.Query(ctx).Where(c).First(); err != nil {
+			t.Errorf("andere Bedingung: %v", err)
+		}
+	}
+}
+
+// Scheitert UpdateSet mitten in den Zeilen, ist keine geändert, auch wenn die
+// Anwendung den Fehler auffängt und ihre Transaktion abschließt.
+func TestUpdateSetVerschluesseltGanzOderGarNicht(t *testing.T) {
+	t.Parallel()
+	db, ctx := lookupDB(t, newTestStore(t))
+	repo := Repo[LoginAccount](db)
+	for _, n := range []string{"a", "b"} {
+		if err := repo.Insert(ctx, &LoginAccount{Name: n, Email: n + "@example.org"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := db.Tx(ctx, func(tx Tx) error {
+		_, err := Repo[LoginAccount](tx).Query(ctx).UpdateSet(Set("Email", "gleich@example.org"))
+		if !errors.Is(err, ErrUniqueConflict) {
+			t.Errorf("zwei gleiche Adressen: %v", err)
+		}
+		return Repo[LoginAccount](tx).Insert(ctx, &LoginAccount{Name: "c", Email: "c@example.org"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"a", "b", "c"} {
+		if x, err := repo.Query(ctx).Where(Eq("Name", n)).First(); err != nil || x.Email != n+"@example.org" {
+			t.Errorf("%s: %+v, %v", n, x, err)
+		}
 	}
 }

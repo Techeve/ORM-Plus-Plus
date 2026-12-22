@@ -405,7 +405,9 @@ db, err := orm.Open(orm.Postgres(dsn),
 - `encrypted` gilt für `string`- und `[]byte`-Felder (auch Pointer) und ist nicht kombinierbar mit `pk`/`index`/`json`/`version`/`default`/`enum`/`ref`; `unique` geht nur zusammen mit `lookup` (unten).
 - Verschlüsselte Felder sind **nicht indizierbar, nicht filterbar und nicht sortierbar** (`Where`/`OrderBy` auf ein `encrypted`-Feld ⇒ Query-Fehler) — die DB kann Ciphertext nicht sinnvoll vergleichen. `UpdateSet` verschlüsselt engine-seitig. Ausnahme: `lookup`-Felder erlauben Gleichheit (unten).
 - **Leere Zellen:** `NULL` und der leere Blob dekodieren beide als Zero-Value (Pointer bleiben `nil`). Das trägt insbesondere nachträglich per `Migrate` ergänzte `encrypted`-Spalten: `ALTER ADD COLUMN` befüllt Bestandszeilen mit dem leeren Blob-Zero-Literal, und die bleiben lesbar, bis der nächste Schreibzugriff echten Ciphertext ablegt (seit v1.3.1).
-- **Gebundener Ciphertext:** Die Engine liest zwei Formate: das bisherige und eines, dessen Prüfsumme Tabelle, Spalte, Tenant und Primärschlüssel einschließt. Kopiert jemand einen gebundenen Wert in eine andere Zeile, schlägt das Entschlüsseln fehl. Diese Version schreibt noch das bisherige Format; sie muss auf allen Instanzen laufen, bevor eine spätere gebunden schreibt.
+- **An die Stelle gebunden:** Die Prüfsumme jedes Werts schließt Tabelle, Spalte, Tenant und Primärschlüssel ein. Kopiert jemand mit Schreibzugriff auf die Datenbank einen Wert in eine andere Zeile, schlägt das Entschlüsseln fehl. Nicht erkannt wird, wenn ein älterer Wert derselben Zelle zurückgespielt wird. `UpdateSet` auf ein verschlüsseltes Feld schreibt deshalb zeilenweise.
+- **Bestand:** `Migrate` bindet ältere Werte nachträglich, einen Tag lang bei jedem Start erneut (rollendes Upgrade). Nicht entschlüsselbare Werte bleiben liegen und stehen im Log. Läuft noch eine Instanz, die gebundene Werte nicht lesen kann, wartet `Migrate` rund eine Minute und bricht dann ab — zuerst alle Instanzen auf eine Version bringen, die sie liest. Zurück geht es danach nur noch auf eine Version, die gebundene Werte liest.
+- **`orm.RequireBound()`:** Erst damit ist der Schutz vollständig, sonst nimmt die Engine alte Werte weiterhin an. Einschalten, sobald der Bestand umgestellt ist: `orm.Encryption(keys, orm.RequireBound())`. Fehlt noch etwas, meldet `Migrate` `ErrUnboundCiphertext`.
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen (Event-Payloads, Snapshots) wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
 
 **Lookup-fähige Verschlüsselung (`encrypted,lookup`, seit v1.4.0):** Felder, die als Login- oder Suchschlüssel dienen (E-Mail, Benutzername), brauchen Gleichheit trotz Verschlüsselung. Mit dem Zusatz-Tag `lookup` pflegt die Engine neben der Ciphertext-Spalte eine deterministische Index-Spalte `<spalte>_lookup` — einen Blind-Index.
@@ -421,6 +423,7 @@ ident, err := orm.Query[Identity](db, ctx).Where(orm.Eq("Email", eingabe)).First
 
 - **Mechanik:** Der Index ist HMAC-SHA-256 über den normalisierten Klartext; der Index-Schlüssel wird per HKDF-SHA-256 mit fester Ableitungs-Kennung aus dem aktuellen Hauptschlüssel abgeleitet. Die DB sieht Ciphertext plus 32-Byte-HMAC, nie den Klartext. Bewusster Trade-off eines Blind-Index: *Gleichheits-Muster* sind der DB sichtbar (gleiche Werte → gleicher Index), die Werte nicht.
 - **Normalisierung:** `strings.ToLower` + `TrimSpace` — für gespeicherte Werte wie für Query-Parameter. Gleichheit gilt also case-insensitiv und ohne Randleerraum. `lookup` gibt es nur auf `string`-Feldern.
+- **Abgleich beim Lesen:** Die Index-Spalte ist nicht an ihre Zeile gebunden. Findet eine Gleichheits-Suche eine Zeile, deren entschlüsselter Wert nicht zum gesuchten passt, liefern `First`/`All`/`Iter` einen Fehler. `Count`, `Exists`, `UpdateSet` und `Delete` lesen den Wert nicht und prüfen das nicht: Rechte nie allein auf sie stützen.
 - **Queries:** `Eq`/`Ne`/`In` (und `IsNull`/`NotNull`) übersetzt die Engine transparent auf die Index-Spalte. `Like`, Ordnungsvergleiche (`Gt` …) und `OrderBy` bleiben ausgeschlossen — der Index kennt nur Gleichheit.
 - **`unique`** wirkt auf der Index-Spalte (pro Tenant, wie jeder Unique): gleiche Klartexte in unterschiedlicher Schreibweise kollidieren. Auch Model-Uniques/-Indizes (`orm.Unique(...)`, `orm.Index(...)`), die ein `lookup`-Feld nennen, laufen über die Index-Spalte.
 - **Leere Werte** liegen als `NULL` im Index (kollidieren nie); `Eq(feld, "")` findet sie über `IS NULL`.
@@ -946,6 +949,7 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrWaitTimeout` | `WaitFor`-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne `SchemaVersion`-Erhöhung |
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh) |
+| `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl `orm.RequireBound()` gesetzt ist |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei `WriteHomeOnly` |
 
 ---

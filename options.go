@@ -19,6 +19,7 @@ type openOptions struct {
 	defaultSnapshotEach int
 	eventTypePrefix     string
 	keys                KeyProvider // orm.Encryption
+	requireBound        bool        // orm.RequireBound
 }
 
 // OpenOption konfiguriert Open.

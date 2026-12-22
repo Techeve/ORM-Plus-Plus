@@ -358,7 +358,9 @@ db, err := orm.Open(orm.Postgres(dsn),
 - `orm.Encryption(provider)` is an `Open` option; without it `Migrate` fails for models with `encrypted` fields. `orm.StaticKey([]byte)` (32 bytes) is the simplest provider; the `orm.KeyProvider` interface (current key + lookup by key ID) is rotation-ready from day one — every ciphertext carries the ID of the key used, rotation happens lazily on the next write.
 - `encrypted` applies to `string` and `[]byte` fields (also pointers) and is not combinable with `pk`/`index`/`unique`/`json`/`version`/`default`/`enum`/`ref`.
 - Encrypted fields are **not indexable, filterable or sortable** (`Where`/`OrderBy` on an `encrypted` field ⇒ query error) — the DB cannot meaningfully compare ciphertext. `UpdateSet` encrypts engine-side.
-- **Bound ciphertext:** the engine reads two formats: the existing one, and one whose checksum covers table, column, tenant and primary key. If someone copies a bound value into another row, decryption fails. This version still writes the existing format; it has to run on every instance before a later one writes bound values.
+- **Bound to its place:** the checksum of every value covers table, column, tenant and primary key. If someone with write access to the database copies a value into another row, decryption fails. Replaying an older value of the same cell is not detected. This is why `UpdateSet` on an encrypted field writes row by row.
+- **Existing data:** `Migrate` binds older values, repeating this on every start for one day (rolling upgrade). Values that cannot be decrypted are left alone and logged. If an instance that cannot read bound values is still running, `Migrate` waits about a minute and then fails — first bring every instance to a version that reads them. Afterwards you can only go back to a version that reads bound values.
+- **`orm.RequireBound()`:** only this completes the protection; without it the engine keeps accepting old values. Turn it on once existing data is converted: `orm.Encryption(keys, orm.RequireBound())`. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
 - **v1 scope:** `encrypted` works on CRUD models. On event-sourced models (event payloads, snapshots) it is currently rejected at `Migrate` and follows in a later version.
 
 ---
@@ -836,6 +838,7 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrWaitTimeout` | `WaitFor` deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a `SchemaVersion` bump |
 | `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early) |
+| `orm.ErrUnboundCiphertext` | Encrypted value without a binding although `orm.RequireBound()` is set |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under `WriteHomeOnly` |
 
 ---

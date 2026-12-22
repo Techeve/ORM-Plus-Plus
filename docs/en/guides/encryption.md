@@ -35,6 +35,39 @@ db, err := orm.Open(orm.Postgres(dsn),
 - **v1 scope:** `encrypted` works on CRUD models. On event-sourced models it is
   currently rejected at `Migrate` and follows in a later version.
 
+## Values bound to their row
+
+Every ciphertext is valid only for the table, column, tenant and row it was
+written for. If someone with write access to the database copies it elsewhere,
+reading fails. Replaying an older value of the same cell is not detected.
+
+The search index of a `lookup` field is not bound. Instead, `First`, `All` and
+`Iter` compare every hit with the value searched for and return an error if it
+does not match. `Count`, `Exists`, `UpdateSet` and `Delete` do not: never base
+permissions on them alone.
+
+Values written by older ORM++ versions do not have this binding yet. To convert
+an existing application:
+
+1. Bring every instance to a version that **reads** bound values.
+2. Bring every instance to a version that **writes** them. `Migrate` then binds
+   existing data too. From then on you can only go back as far as step 1.
+3. No earlier than one day later, turn on `orm.RequireBound()`:
+
+```go
+db, err := orm.Open(orm.Postgres(dsn),
+	orm.Encryption(keys, orm.RequireBound()),
+)
+```
+
+Only step 3 completes the protection, because the engine then stops accepting
+old values. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
+`orm.EncryptFields` no longer encrypts plain text either; such a step needs
+`RequireBound` removed once.
+
+With a single instance, step 1 can be skipped: stop the old version, start the
+new one.
+
 ## Example: key rotation
 
 `StaticKey` is fine to get started, but it's a single key with no rotation.
