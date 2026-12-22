@@ -161,6 +161,10 @@ func (pgDialect) limitAll() string { return "ALL" }
 
 func (pgDialect) forUpdate() string { return " FOR UPDATE" }
 
+func (pgDialect) like(col string) string { return fmt.Sprintf(`%q ILIKE ?`, col) }
+
+func (pgDialect) nullsLargest(bool) string { return "" } // Standard, und nur so nutzt ein Index die Sortierung
+
 // readSnapshotSQL: DEFERRABLE, weil YugabyteDB sonst mitten im Lesen mit
 // "Restart read required" abbrechen kann.
 func (pgDialect) readSnapshotSQL() string {

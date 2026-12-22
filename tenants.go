@@ -82,7 +82,7 @@ func (t *TenantRegistry) bootstrap(ctx context.Context) error {
 	_, err := t.d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_tenants (tenant_id, name, status, created_at)
 		VALUES (?, 'single', 'active', ?) ON CONFLICT (tenant_id) DO NOTHING`,
-		SingleTenant.String(), time.Now().UTC().Format(time.RFC3339Nano))
+		SingleTenant.String(), time.Now().UTC().Format(timeFormat))
 	if err != nil {
 		return fmt.Errorf("orm: SingleTenant anlegen: %w", err)
 	}
@@ -243,7 +243,7 @@ func (t *TenantRegistry) Create(ctx context.Context, info TenantInfo) (TenantInf
 	info.CreatedAt = time.Now().UTC()
 	_, err := t.d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_tenants (tenant_id, name, status, created_at) VALUES (?, ?, ?, ?)`,
-		info.ID.String(), info.Name, info.Status, info.CreatedAt.Format(time.RFC3339Nano))
+		info.ID.String(), info.Name, info.Status, info.CreatedAt.Format(timeFormat))
 	if err != nil {
 		return TenantInfo{}, fmt.Errorf("orm: Tenant anlegen: %w", err)
 	}
@@ -313,7 +313,7 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 		"type": "tenant", "data": info,
 		"schema_version": d.schemaVersion,
 		"models":         d.reg.checksum(),
-		"exported_at":    nowUTC().Format(time.RFC3339Nano),
+		"exported_at":    nowUTC().Format(timeFormat),
 	}); err != nil {
 		return err
 	}
@@ -388,12 +388,26 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 			seq, _ := rawInt(raws[len(m.fields)+1])
 			rec["id"] = aggID.String()
 			rec["aggregate_seq"] = seq
+		} else if hidden := hiddenFields(m, inst.Elem()); len(hidden) > 0 {
+			rec["hidden"] = hidden
 		}
 		if err := enc.Encode(rec); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
+}
+
+// hiddenFields sammelt die Felder mit json:"-". Der Tag steuert die
+// JSON-Ausgabe der App; eine Sicherung ohne diese Felder wäre unvollständig.
+func hiddenFields(m *model, rv reflect.Value) map[string]any {
+	hidden := map[string]any{}
+	for _, f := range m.fields {
+		if f.jsonSkip {
+			hidden[f.name] = rv.FieldByIndex(f.index).Interface()
+		}
+	}
+	return hidden
 }
 
 // exportEvents schreibt den Event-Strom (Hot + Archiv) als CloudEvents-JSON.
@@ -486,7 +500,7 @@ func (t *TenantRegistry) Purge(ctx context.Context, id ID) error {
 		if _, err := tx.q().ExecContext(ctx, `
 			INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
 			VALUES (0, 'tenant-purge', ?, ?, ?)`,
-			tid, nowUTC().Format(time.RFC3339Nano), d.instanceID.String()); err != nil {
+			tid, nowUTC().Format(timeFormat), d.instanceID.String()); err != nil {
 			return err
 		}
 		_, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_tenants WHERE tenant_id = ?`, tid)

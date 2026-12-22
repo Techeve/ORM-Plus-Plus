@@ -179,7 +179,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema stat
 
 #### Backup & restore (`Import`)
 
-`Export` is the GDPR access request; together with `Import` it is a backup. The contract:
+`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. The contract:
 
 | Topic | Guarantee |
 |---|---|
@@ -199,7 +199,7 @@ Importing into a **freshly created** tenant (cloning, staging) works the same wa
 
 **Tenant rules (not switchable off):**
 
-1. **Insert verification:** every `Insert`/`Append` checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends.
+1. **Insert verification:** every write (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends.
 2. **Write-once:** `tenant_id` is set at insert and immutable afterwards. The engine never includes the field in an `UPDATE`; there is no API to reassign a record to another tenant (tenant merging would be an explicit, audited admin operation, stage 2).
 3. **Scope in every operation — including by ID:** all queries, updates and deletes automatically filter on the context tenant; including `Get`/`Update`/`Delete` by primary key. A record of a foreign tenant addressed by ID behaves exactly as if it didn't exist (`ErrNotFound`). Non-ID filters without a tenant are impossible by construction (fail-closed context).
 
@@ -440,6 +440,13 @@ orm.Like(field, pattern)               orm.In(field, vs...)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
+
+These conditions behave the same on every backend:
+
+- `Like` is case-insensitive, for non-ASCII letters too. `%` and `_` are wildcards, a preceding `\` takes that away.
+- `Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set; `nil` inside `In` matches empty fields as well. `Ne` with a value does not match empty fields.
+- When sorting, an empty field counts as the largest value: last when ascending, first when descending.
+- The database compares times with nanosecond precision.
 
 Field names are the struct's Go field names (the engine maps them to columns). Unknown fields ⇒ error at build time, not at runtime in the DB.
 

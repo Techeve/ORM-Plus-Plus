@@ -30,10 +30,10 @@ type Cond struct {
 	children []Cond
 }
 
-// Eq: Feld = Wert.
+// Eq: Feld = Wert; mit nil: Feld ist leer.
 func Eq(field string, v any) Cond { return Cond{op: "cmp", field: field, cmp: "=", value: v} }
 
-// Ne: Feld <> Wert.
+// Ne: Feld <> Wert; mit nil: Feld ist belegt. Leere Felder trifft Ne sonst nicht.
 func Ne(field string, v any) Cond { return Cond{op: "cmp", field: field, cmp: "<>", value: v} }
 
 // Gt / Gte / Lt / Lte: Vergleiche.
@@ -42,12 +42,13 @@ func Gte(field string, v any) Cond { return Cond{op: "cmp", field: field, cmp: "
 func Lt(field string, v any) Cond  { return Cond{op: "cmp", field: field, cmp: "<", value: v} }
 func Lte(field string, v any) Cond { return Cond{op: "cmp", field: field, cmp: "<=", value: v} }
 
-// Like: Muster-Vergleich (SQL LIKE).
+// Like: Muster-Vergleich ohne Unterscheidung von Groß- und Kleinschreibung.
+// % und _ sind Platzhalter, \ hebt sie auf.
 func Like(field, pattern string) Cond {
 	return Cond{op: "like", field: field, value: pattern}
 }
 
-// In: Feld ∈ Wertemenge.
+// In: Feld ∈ Wertemenge; nil darin trifft leere Felder.
 func In(field string, vs ...any) Cond { return Cond{op: "in", field: field, values: vs} }
 
 // IsNull / NotNull.
@@ -161,6 +162,9 @@ func (q *queryBuilder[T]) build() (where string, args []any, tail string, err er
 			if o.dir == Desc {
 				dir = "DESC"
 			}
+			if !q.r.m.fieldByName(o.field).notNull {
+				dir += q.r.h.db().dial.nullsLargest(o.dir == Desc)
+			}
 			terms = append(terms, fmt.Sprintf("%q %s", col, dir))
 		}
 		fmt.Fprintf(&t, " ORDER BY %s", strings.Join(terms, ", "))
@@ -211,23 +215,27 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 			if err != nil {
 				return "", nil, err
 			}
+			if v == nil && c.cmp == "=" {
+				return fmt.Sprintf("%q IS NULL", col), nil, nil
+			}
+			if v == nil && c.cmp == "<>" {
+				return fmt.Sprintf("%q IS NOT NULL", col), nil, nil
+			}
 			return fmt.Sprintf("%q %s ?", col, c.cmp), []any{v}, nil
 		case "like":
-			return fmt.Sprintf("%q LIKE ?", col), []any{c.value}, nil
+			return q.r.h.db().dial.like(col), []any{c.value}, nil
 		case "in":
 			if len(c.values) == 0 {
 				return "1 = 0", nil, nil
 			}
-			ph := make([]string, len(c.values))
-			args := make([]any, len(c.values))
+			vals := make([]any, len(c.values))
 			for i, raw := range c.values {
-				v, err := encodeQueryValue(f, raw)
-				if err != nil {
+				if vals[i], err = encodeQueryValue(f, raw); err != nil {
 					return "", nil, err
 				}
-				ph[i], args[i] = "?", v
 			}
-			return fmt.Sprintf("%q IN (%s)", col, strings.Join(ph, ", ")), args, nil
+			expr, args := inSQL(col, vals)
+			return expr, args, nil
 		case "null":
 			return fmt.Sprintf("%q IS NULL", col), nil, nil
 		default:
@@ -263,6 +271,20 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 	}
 }
 
+// inSQL baut "Spalte ∈ Werte"; nil-Werte treffen NULL, das IN nie findet.
+func inSQL(col string, vals []any) (string, []any) {
+	args := slices.DeleteFunc(slices.Clone(vals), func(v any) bool { return v == nil })
+	null := fmt.Sprintf("%q IS NULL", col)
+	if len(args) == 0 {
+		return null, nil
+	}
+	in := fmt.Sprintf("%q IN (%s)", col, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
+	if len(args) == len(vals) {
+		return in, args
+	}
+	return "(" + in + " OR " + null + ")", args
+}
+
 // lookupCondSQL übersetzt eine Bedingung auf einem encrypted,lookup-Feld
 // auf die Index-Spalte: Eq/Ne/In hashen den Klartext-Parameter, IsNull/
 // NotNull spiegeln die Wert-Existenz. Like, Ordnungsvergleiche und OrderBy
@@ -292,32 +314,15 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		if len(c.values) == 0 {
 			return "1 = 0", nil, nil
 		}
-		ph := make([]string, 0, len(c.values))
-		args := make([]any, 0, len(c.values))
-		hasNull := false
-		for _, raw := range c.values {
+		vals := make([]any, len(c.values))
+		for i, raw := range c.values {
 			v, err := lookupQueryValue(d, q.r.m, f, raw)
 			if err != nil {
 				return "", nil, err
 			}
-			if v == nil {
-				hasNull = true
-				continue
-			}
-			ph = append(ph, "?")
-			args = append(args, v)
+			vals[i] = v
 		}
-		expr := ""
-		if len(ph) > 0 {
-			expr = fmt.Sprintf("%q IN (%s)", col, strings.Join(ph, ", "))
-		}
-		if hasNull {
-			null := fmt.Sprintf("%q IS NULL", col)
-			if expr == "" {
-				return null, nil, nil
-			}
-			return "(" + expr + " OR " + null + ")", args, nil
-		}
+		expr, args := inSQL(col, vals)
 		return expr, args, nil
 	case "null":
 		return fmt.Sprintf("%q IS NULL", col), nil, nil
@@ -341,7 +346,7 @@ func encodeQueryValue(f *field, v any) (any, error) {
 	case ID:
 		return val.String(), nil
 	case time.Time:
-		return val.UTC().Format(time.RFC3339Nano), nil
+		return val.UTC().Format(timeFormat), nil
 	case bool:
 		if val {
 			return int64(1), nil
@@ -436,7 +441,10 @@ func (q *queryBuilder[T]) bulkScope(op string) (where string, args []any, err er
 	if q.limit > 0 || q.offset > 0 {
 		return "", nil, fmt.Errorf("orm: %s auf %s: Limit und Offset gehen nur beim Lesen", op, q.r.m.name)
 	}
-	where, args, _, err = q.build()
+	if where, args, _, err = q.build(); err != nil {
+		return "", nil, err
+	}
+	_, err = q.r.writeScope(q.ctx)
 	return where, args, err
 }
 
@@ -470,7 +478,7 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 			assigns = append(assigns, fmt.Sprintf("%q = %q + 1", f.column, f.column))
 		case f.autoUpdate && !set[f]:
 			assigns = append(assigns, fmt.Sprintf("%q = ?", f.column))
-			vals = append(vals, nowUTC().Format(time.RFC3339Nano))
+			vals = append(vals, nowUTC().Format(timeFormat))
 		}
 	}
 	query := fmt.Sprintf("UPDATE %q SET %s", q.r.m.table, strings.Join(assigns, ", ")) + where

@@ -854,7 +854,7 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 	}
 	sn, aggID := esSnapsTable(m), agg.id.String()
 	cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
-	vals := []any{aggID, agg.version, geo, nowUTC().Format(time.RFC3339Nano), state}
+	vals := []any{aggID, agg.version, geo, nowUTC().Format(timeFormat), state}
 	if m.tenanted() {
 		cols = append(cols, "tenant_id")
 		vals = append(vals, tenant.String())

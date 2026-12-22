@@ -50,6 +50,16 @@ func (r *repo[T]) scope(ctx context.Context) (tenant ID, geo string, err error) 
 
 // tenantScope ist der schlanke Scope für Pfade ohne Geo-Bedarf
 // (Get/Update/Delete/Queries — Reads filtern nie auf Geo).
+// writeScope ist tenantScope für Änderungen: ein archivierter oder halb
+// importierter Tenant nimmt keine an.
+func (r *repo[T]) writeScope(ctx context.Context) (ID, error) {
+	tenant, err := r.tenantScope(ctx)
+	if err != nil || !r.m.tenanted() {
+		return tenant, err
+	}
+	return tenant, r.h.db().tenants.verify(ctx, tenant)
+}
+
 func (r *repo[T]) tenantScope(ctx context.Context) (ID, error) {
 	if r.m == nil {
 		return ID{}, fmt.Errorf("orm: Model %T ist nicht registriert", *new(T))
@@ -347,7 +357,7 @@ func (r *repo[T]) GetForUpdate(ctx context.Context, id ID) (*T, error) {
 }
 
 func (r *repo[T]) Update(ctx context.Context, e *T) error {
-	tenant, err := r.tenantScope(ctx)
+	tenant, err := r.writeScope(ctx)
 	if err != nil {
 		return err
 	}
@@ -519,7 +529,7 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id ID) error {
-	tenant, err := r.tenantScope(ctx)
+	tenant, err := r.writeScope(ctx)
 	if err != nil {
 		return err
 	}
@@ -697,6 +707,9 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		t, ok := tenantFrom(ctx)
 		if !ok {
 			return ErrNoTenant
+		}
+		if err := d.tenants.verify(ctx, t); err != nil {
+			return err
 		}
 		tenant = t
 	}

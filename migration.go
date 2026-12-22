@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"time"
 )
 
 // MigrationPlan tunt die Ausführung einer Migration (optional bei Migrate).
@@ -199,6 +198,6 @@ func (d *DB) writeProgress(ctx context.Context, q queryer, version int, step, la
 		ON CONFLICT (version, step, geo) DO UPDATE SET
 			last_key = excluded.last_key, rows_done = excluded.rows_done,
 			state = excluded.state, updated_at = excluded.updated_at`,
-		version, step, "local", lastKey, rowsDone, state, nowUTC().Format(time.RFC3339Nano))
+		version, step, "local", lastKey, rowsDone, state, nowUTC().Format(timeFormat))
 	return err
 }

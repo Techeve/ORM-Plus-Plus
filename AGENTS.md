@@ -109,7 +109,7 @@ Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Ph
 - **Implizite Spalten:** Jede Tabelle außer `TenantFree` hat `tenant_id TEXT NOT NULL`
   und `geo TEXT NOT NULL DEFAULT 'local'`. Reads filtern **immer** auf `tenant_id`.
   Auf `geo` filtern sie nur im Heimat-Kontext (`WithTenant` ≠ SingleTenant + `WithGeo`, tenant-gebundenes, nicht-Flexible/Global-Model; `DB.homeGeo`) — zur Partitionsbeschneidung, nicht als Security-Scope.
-- **Typen-Speicherung:** IDs → TEXT (UUID-String), Zeit → TEXT (RFC3339Nano),
+- **Typen-Speicherung:** IDs → TEXT (UUID-String), Zeit → TEXT (`timeFormat`: RFC3339 mit immer neun Nachkommastellen, damit Textvergleich = Zeitvergleich),
   bool → INTEGER, json-Tag → TEXT, `[]byte` → BLOB.
 - **Unique-Constraints:** Beziehen `tenant_id` automatisch ein.
 - **Fehler:** `fmt.Errorf("orm: …: %w", sentinelErr)` — immer Package-Präfix + Sentinel.
