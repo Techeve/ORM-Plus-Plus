@@ -276,7 +276,7 @@ type ProviderAccount struct {
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
 | `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4) |
 | `enum=a\|b\|c` | Wertemenge für String-Felder: CHECK-Constraint wo nativ, engine-seitig geprüft überall — ungültiger Wert ⇒ `orm.ErrInvalidValue` |
-| `default=…` | Default-Wert, wenn das Feld beim Insert den Zero-Value hat (nicht kombinierbar mit `required`) |
+| `default=…` | Default-Wert, wenn das Feld beim Insert den Zero-Value hat (String-, Zahl- und Bool-Felder; nicht kombinierbar mit `required`) |
 | `encrypted` | Feld wird verschlüsselt gespeichert (Abschnitt 5.5) |
 | `immutable` | Write-once: wird beim Insert gesetzt, danach unveränderlich — die Engine nimmt das Feld in kein `UPDATE` auf (gleiches Verhalten wie `tenant_id`) |
 | `required` | Muss beim Insert explizit gesetzt sein: Zero-Value ⇒ `orm.ErrRequiredField` |
@@ -377,7 +377,7 @@ type Repository[T any] interface {
     Get(ctx context.Context, id orm.ID) (*T, error)       // ErrNotFound
     GetForUpdate(ctx context.Context, id orm.ID) (*T, error)  // nur in Tx (sonst ErrRequiresTx)
     Update(ctx context.Context, entity *T) error          // ErrVersionConflict bei `version`-Tag
-    Upsert(ctx context.Context, entity *T) error
+    Upsert(ctx context.Context, entity *T) error          // ErrUniqueConflict, wenn die ID einem anderen Tenant gehört
     Delete(ctx context.Context, id orm.ID) error
     SetGeo(ctx context.Context, id orm.ID, home string, opts ...GeoOption) error  // nur GeoFlexible
     Query(ctx context.Context) QueryBuilder[T]
@@ -476,7 +476,9 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-**Die Einfüge-Strategie wählt der Dialekt-Adapter, nicht der Aufrufer** (Grundprinzip): Postgres nutzt Multi-Row-`INSERT ... VALUES` und schaltet ab einer Schwelle auf `COPY`; Yugabyte batcht passend zur Tablet-Verteilung; SQLite fährt Prepared Statements in einer Transaktion. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad — auch unter `COPY` (engine-seitige Validierung vor dem Schreiben). Mengenbasierte `UpdateSet`/`Delete` respektieren selbstverständlich Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus.
+**Die Einfüge-Strategie wählt die Engine, nicht der Aufrufer** (Grundprinzip). Heute ist es auf allen Backends ein Prepared Statement je Transaktion; Multi-Row-`INSERT` und `COPY` sind noch nicht umgesetzt. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad. Innerhalb einer `Tx` gehört `InsertMany` zu dieser Transaktion, auch mit `orm.Chunked`.
+
+Mengenbasierte `UpdateSet`/`Delete` respektieren Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus. `UpdateSet` erhöht das `version`-Feld und setzt `autoupdate`-Felder; das `version`-Feld selbst lässt sich nicht zuweisen. `Limit` und `Offset` gelten nur beim Lesen — mit `UpdateSet`/`Delete` sind sie ein Fehler, ebenso beide Aufrufe auf event-sourced Modellen.
 
 ### 6.4 Pessimistisches Sperren
 
@@ -506,7 +508,7 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 })
 ```
 
-Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` nutzen Savepoints. Event-Appends (Abschnitt 7) dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
+Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` gibt es nicht: ein `db.Tx` im Rückruf öffnet eine zweite, unabhängige Transaktion und wartet auf SQLite vergeblich auf die Schreibverbindung. Dasselbe gilt für jeden Schreibzugriff über `db` statt `tx`. Event-Appends (Abschnitt 7) dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
 
 **Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
 eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
@@ -567,6 +569,8 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 ```
 
 - `Append` hängt ein oder mehrere Events **atomar** an (ein Aufruf = eine Transaktion) und erwartet implizit die geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen: `orm.ErrVersionConflict`. Dann: `Refresh` + Entscheidung + erneut anhängen.
+- Rollt die umgebende `Tx` zurück, gelten auch ihre Events nicht: `Watch` meldet sie nie, `Version()` steht wieder auf dem alten Wert, und der nächste `Append` stellt den Zustand her. Bis dahin tragen die Felder des Objekts die verworfenen Events.
+- Ein Aggregat gehört dem Tenant, unter dem es geladen wurde; `Append` unter einem anderen Tenant ⇒ `orm.ErrNotFound`.
 - **Geo-Pinning:** Das Daten-Geo klebt ab dem ersten Event am Aggregat. `WithGeo` bestimmt die Heimatregion bei der **Entstehung**; Folge-Appends schreiben immer in die Heimat-Partition, unabhängig vom Context-Geo. Umzug ist eine explizite Operation (`SetGeo`, GeoFlexible).
 - Rückgabe `pos orm.Position` ist die Event-Position (Konsistenz-Token für `WaitFor`).
 - „Löschen" ist ein Event (`ZoneDeleted{}`) — die Historie bleibt. Physisches Löschen (z. B. DSGVO) ist eine explizite Verwaltungsoperation (Stufe 2).
@@ -632,9 +636,9 @@ orm.OnEvent[DNSZone](db, "zone.*",
 )
 ```
 
-Handler müssen **idempotent** sein (at-least-once). Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet.
+Handler müssen **idempotent** sein (at-least-once). Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet. Zwei Konsumenten mit demselben Namen lehnt `StartWorkers` ab.
 
-**`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes:
+**`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes. `Watch` meldet nur Events, die **diese Instanz** geschrieben hat, und nicht unbedingt in der Reihenfolge ihrer Sequenz:
 
 ```go
 for ce := range orm.Watch[DNSZone](ctx, db, orm.From(pos)) {
@@ -648,6 +652,8 @@ for ce := range orm.Watch[DNSZone](ctx, db, orm.From(pos)) {
 err := orm.RebuildProjection[DNSZone](ctx, db)
 err  = orm.RebuildView(ctx, db, "zone-dashboard")     // benannter OnEvent-Konsument
 ```
+
+`RebuildProjection` faltet jedes Aggregat ab dem ersten Event und ersetzt auch seine Snapshots — der Weg nach einer Änderung an `Apply`. Beide laufen neben Workern und Appends; die Read-Model-Zeilen bleiben dabei lesbar.
 
 ### 7.6 Event-Schema-Versionen: Upcaster
 
@@ -705,7 +711,7 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 )
 ```
 
-- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff.
+- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`. Der Drift-Schutz bemerkt eine reine Index-Änderung nicht: ohne neue Version entsteht der Index nicht. Indizes auf bestehenden Tabellen baut die Migration nach dem Backfill; stehen dann noch Dubletten unter einem neuen `unique`, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).
 - **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`/`enum`-Constraints des Ziel-Models gelten auch im Backfill. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).

@@ -70,9 +70,9 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-The **insert strategy is chosen by the dialect adapter**, not the caller:
-Postgres uses multi-row `INSERT` and switches to `COPY` past a threshold,
-Yugabyte batches per tablet, SQLite runs prepared statements in one Tx.
+The **insert strategy is chosen by the engine**, not the caller — today one
+prepared statement per transaction on every backend. `Limit` and `Offset` apply
+to reads only; with `UpdateSet`/`Delete` they are an error.
 Tenant, reference, `enum` and `required` checks apply in every path.
 
 ## Pessimistic locking & transactions
@@ -88,7 +88,8 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 
 `SELECT ... FOR UPDATE` on Postgres/Yugabyte; SQLite emulates via the
 serialised write connection — behaviourally identical. Rollback on error
-return or panic; nested `Tx` use savepoints. Event appends may sit in the same
+return or panic; there is no nested `Tx` — always write through
+`tx`, not `db`, inside the callback. Event appends may sit in the same
 transaction as CRUD writes.
 
 **Conflicts are retried:** If the database aborts a transaction because of a

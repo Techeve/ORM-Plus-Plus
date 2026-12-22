@@ -70,10 +70,9 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-Die **Einfüge-Strategie wählt der Dialekt-Adapter**, nicht der Aufrufer:
-Postgres nutzt Multi-Row-`INSERT` und schaltet ab einer Schwelle auf `COPY`,
-Yugabyte batcht tablet-gerecht, SQLite fährt Prepared Statements in einer Tx.
-Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad.
+Die **Einfüge-Strategie wählt die Engine**, nicht der Aufrufer — heute ein
+Prepared Statement je Transaktion auf allen Backends. `Limit` und `Offset`
+gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind sie ein Fehler. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad.
 
 ## Pessimistisches Sperren & Transaktionen
 
@@ -88,7 +87,8 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 
 `SELECT ... FOR UPDATE` auf Postgres/Yugabyte; SQLite emuliert über die
 serialisierte Schreib-Connection — verhaltensgleich. Rollback bei
-Fehler-Rückgabe oder Panic; verschachtelte `Tx` nutzen Savepoints.
+Fehler-Rückgabe oder Panic; verschachtelte `Tx` gibt es nicht —
+im Rückruf immer `tx` statt `db` zum Schreiben verwenden.
 Event-Appends dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
 
 **Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
