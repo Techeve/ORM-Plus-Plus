@@ -109,3 +109,29 @@ func TestVeralteterCacheLaedtVorDerAntwortNeu(t *testing.T) {
 		t.Fatalf("Schreiben auf B mit veraltetem Cache: %v", err)
 	}
 }
+
+// Insert in einer Transaktion: Registerlesen darf nicht auf die
+// Schreibverbindung warten, die die Transaktion selbst hält (SQLite: genau
+// eine). Fremder Tenant (Nachschlagen) und veralteter Cache (Neuladen).
+func TestInsertInTxMitFremdemOderVeraltetemTenant(t *testing.T) {
+	t.Parallel()
+	a, b := zweiInstanzen(t)
+	insertInTx := func(tenant ID) error {
+		ctx, cancel := context.WithTimeout(WithTenant(context.Background(), tenant), 3*time.Second)
+		defer cancel()
+		return a.Tx(ctx, func(tx Tx) error { return Repo[Note](tx).Insert(ctx, &Note{Text: "y"}) })
+	}
+	fremd, _ := b.Tenants().Create(context.Background(), TenantInfo{Name: "fremd"})
+	if err := insertInTx(fremd.ID); err != nil {
+		t.Fatalf("fremder Tenant: %v", err)
+	}
+	if a.Tenants().lookups.Load() == 0 {
+		t.Fatal("fremder Tenant ohne Nachschlagen")
+	}
+	alt, _ := a.Tenants().Create(context.Background(), TenantInfo{Name: "alt"})
+	a.Tenants().refreshAfter, a.Tenants().maxAge = time.Hour, 50*time.Millisecond
+	time.Sleep(80 * time.Millisecond)
+	if err := insertInTx(alt.ID); err != nil {
+		t.Fatalf("veralteter Cache: %v", err)
+	}
+}

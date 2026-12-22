@@ -99,7 +99,9 @@ func (t *TenantRegistry) reload(ctx context.Context) error {
 	t.mu.RLock()
 	gen := t.gen
 	t.mu.RUnlock()
-	rows, err := t.d.q().QueryContext(ctx, `SELECT t.tenant_id,
+	// Lese-Pool, auch mitten in einer Transaktion: die hält unter SQLite die
+	// einzige Schreibverbindung. Das Register gilt im festgeschriebenen Stand.
+	rows, err := t.d.qr().QueryContext(ctx, `SELECT t.tenant_id,
 			CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`)
 	if err != nil {
@@ -186,6 +188,7 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 // einmal in der Datenbank nach: ein auf einer anderen Instanz angelegter
 // oder fertig importierter Tenant ist sofort nutzbar. Die Drosselung hält
 // Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt der Cache.
+// Gelesen wird wie in reload über den Lese-Pool.
 func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (string, error) {
 	if !t.takeLookupToken() {
 		return cached, nil
@@ -202,7 +205,7 @@ func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (
 	}
 	t.lookups.Add(1)
 	var status string
-	err := t.d.q().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
+	err := t.d.qr().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id
 		WHERE t.tenant_id = ?`, tenant.String()).Scan(&status)
 	switch err {
