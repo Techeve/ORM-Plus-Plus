@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -236,13 +237,25 @@ func TestImportAbbruch(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := WithTenant(bg, mandant.ID)
-	for _, name := range []string{"a", "b", "c"} {
-		if err := Repo[Vault](db).Insert(ctx, &Vault{Name: name, APIKey: "k-" + name}); err != nil {
-			t.Fatal(err)
-		}
+	// Mehr als zwei Stapel: der halbe Strom hat dann schon Zeilen festgeschrieben.
+	const zeilenzahl = 2*importBatch + 100
+	var vaults []*Vault
+	for i := range zeilenzahl {
+		vaults = append(vaults, &Vault{Name: fmt.Sprint(i), APIKey: "k"})
+	}
+	if err := Repo[Vault](db).InsertMany(ctx, vaults); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "Vorfall"}); err != nil {
 		t.Fatal(err)
+	}
+	countVaults := func() (n int) {
+		t.Helper()
+		if err := db.q().QueryRowContext(bg,
+			`SELECT COUNT(*) FROM vault WHERE tenant_id = ?`, mandant.ID.String()).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
 	var strom bytes.Buffer
 	if err := db.Tenants().Export(bg, mandant.ID, &strom); err != nil {
@@ -263,6 +276,10 @@ func TestImportAbbruch(t *testing.T) {
 		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
 	}
 
+	if n := countVaults(); n == 0 || n == zeilenzahl {
+		t.Fatalf("%d Zeilen nach dem Abbruch, erwartet einen Teilstand", n)
+	}
+
 	// Erkennbar unvollständig — und kein Schreibzugriff kommt durch.
 	info, err := db.Tenants().Get(bg, mandant.ID)
 	if err != nil {
@@ -279,13 +296,8 @@ func TestImportAbbruch(t *testing.T) {
 	if err := db.Tenants().Import(bg, mandant.ID, bytes.NewReader(strom.Bytes())); err != nil {
 		t.Fatalf("Wiederholung: %v", err)
 	}
-	var n int
-	if err := db.q().QueryRowContext(bg,
-		`SELECT COUNT(*) FROM vault WHERE tenant_id = ?`, mandant.ID.String()).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("%d Vault-Zeilen nach der Wiederholung, erwartet 3", n)
+	if n := countVaults(); n != zeilenzahl {
+		t.Fatalf("%d Vault-Zeilen nach der Wiederholung, erwartet %d", n, zeilenzahl)
 	}
 	if err := Repo[Vault](db).Insert(ctx, &Vault{Name: "d", APIKey: "k-d"}); err != nil {
 		t.Fatalf("Schreibzugriff nach erfolgreichem Import: %v", err)

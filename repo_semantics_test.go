@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -532,3 +534,50 @@ func TestRegistrierungAblehnen(t *testing.T) {
 }
 
 func registerGlobalPosten(db *DB) { Register[Posten](db, CRUD()) }
+
+// Optionen, die sonst kein Test einschaltet.
+func TestModelOptionen(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	ctx := WithTenant(bg, SingleTenant)
+	db, err := Open(newTestStore(t)(), EventTypePrefix("de.beispiel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	Register[Note](db, CRUD(), Index("Text"))
+	Register[Ticket](db, EventSourced(), ticketEvents(), SnapshotEvery(1), SnapshotDisabled())
+	if err := db.Migrate(bg); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // Index ist kein Unique
+		if err := Repo[Note](db).Insert(ctx, &Note{Text: "gleich"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tk := New[Ticket](db)
+	if _, err := tk.Append(ctx, TicketOpened{Title: "x"}, NoteAdded{Note: "n"}); err != nil {
+		t.Fatal(err)
+	}
+	for ce, err := range Stream[Ticket](ctx, db) {
+		if err != nil || !strings.HasPrefix(ce.Type, "de.beispiel.") {
+			t.Errorf("Typ %q, %v", ce.Type, err)
+		}
+	}
+	m := db.reg.byName["Ticket"]
+	if err := db.maybeSnapshot(bg, m); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.q().QueryRowContext(bg, fmt.Sprintf("SELECT COUNT(*) FROM %q", esSnapsTable(m))).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d Snapshots trotz SnapshotDisabled (%v)", n, err)
+	}
+	b, err := db.Tenants().Create(bg, TenantInfo{Name: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := db.Tenants().List(bg)
+	if err != nil || !slices.ContainsFunc(list, func(ti TenantInfo) bool { return ti.ID == b.ID && ti.Name == "B" }) {
+		t.Errorf("List: %+v, %v", list, err)
+	}
+}

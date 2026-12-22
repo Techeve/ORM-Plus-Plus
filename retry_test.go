@@ -151,8 +151,13 @@ func TestTxEchterSchreibkonflikt(t *testing.T) {
 			return err
 		})
 	}()
-	<-gelesen
+	select {
+	case <-gelesen:
+	case err := <-done:
+		t.Fatalf("Tx endete vor dem Konflikt: %v", err)
+	}
 	if _, err := db.q().ExecContext(ctx, `UPDATE sys_config SET value = 'A' WHERE id = ?`, cfg.ID.String()); err != nil {
+		close(weiter)
 		t.Fatal(err)
 	}
 	close(weiter)
