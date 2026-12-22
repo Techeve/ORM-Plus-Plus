@@ -87,9 +87,9 @@ test-yugabyte:
   # hinterlassen. Schlaegt stattdessen der Runner zu, endet der Job
   # wortlos — genau ohne die Diagnose, die man dann braucht.
   timeout: 28m
-  # Zwei Haelften auf zwei Runnern: am Stueck dauerte die Suite 17 bis 22
-  # Minuten und lief bei ausgelastetem Runner in den Timeout.
-  parallel: 2
+  # Drei Teile auf drei Runnern: am Stueck dauert die Suite rund 25 Minuten,
+  # und die Runner schwanken bis zum 2,5-Fachen.
+  parallel: 3
   <<: *go-cache
   services:
     - name: yugabytedb/yugabyte:2025.2.4.0-b122
