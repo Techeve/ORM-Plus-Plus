@@ -87,6 +87,9 @@ test-yugabyte:
   # hinterlassen. Schlaegt stattdessen der Runner zu, endet der Job
   # wortlos — genau ohne die Diagnose, die man dann braucht.
   timeout: 28m
+  # Zwei Haelften auf zwei Runnern: am Stueck dauerte die Suite 17 bis 22
+  # Minuten und lief bei ausgelastetem Runner in den Timeout.
+  parallel: 2
   <<: *go-cache
   services:
     - name: yugabytedb/yugabyte:2025.2.4.0-b122
@@ -111,7 +114,10 @@ test-yugabyte:
     #     missing", MISMATCHED_SCHEMA), die kein Retry sauber abfaengt.
     # Ein echter Mehr-Knoten-Cluster hat beide Grenzen nicht — der
     # Testcontainer ist hier der begrenzende Faktor, nicht die Bibliothek.
-    - go test -race -timeout 22m -parallel 1 ./...
+    - go test -race -c -o yb.test .
+    - TESTS=$(./yb.test -test.list '^Test' | awk -v n="$CI_NODE_TOTAL" -v i="$CI_NODE_INDEX" 'NR % n == i % n' | paste -sd'|' -)
+    - test -n "$TESTS"
+    - ./yb.test -test.timeout 22m -test.parallel 1 -test.run "^($TESTS)\$"
   rules:
     - *skip-on-issue-sync
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"

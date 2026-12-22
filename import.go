@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"time"
 )
 
@@ -157,6 +158,16 @@ type pending struct {
 	rows   []pendingRow
 	events []pendingEvent
 	snaps  []pendingSnap
+	links  []selfLink // bis zum Ende des Imports
+}
+
+// selfLink ist eine Referenz auf das eigene Model. Ihr Ziel kann später im
+// Strom stehen, darum wird sie erst nach allen Zeilen gesetzt.
+type selfLink struct {
+	m      *model
+	column string
+	pk     any
+	target any
 }
 
 type pendingRow struct {
@@ -238,6 +249,7 @@ func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas str
 			if err != nil {
 				return err
 			}
+			p.links = append(p.links, pr.detachSelfLinks()...)
 			p.rows = append(p.rows, pr)
 		case "event":
 			pe, err := d.importEvent(m, rec.Data)
@@ -271,6 +283,11 @@ func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas str
 	}
 	if err := d.flushImport(ctx, &p, id, geo); err != nil {
 		return err
+	}
+	for part := range slices.Chunk(p.links, importBatch) {
+		if err := d.Tx(ctx, func(tx Tx) error { return restoreSelfLinks(ctx, tx.q(), part) }); err != nil {
+			return err
+		}
 	}
 
 	// Read-Models aus den importierten Events aufbauen.
@@ -341,6 +358,31 @@ func (d *DB) importRow(m *model, raw json.RawMessage, tenant ID, geo, replicas s
 	return pendingRow{m: m, cols: cols, vals: vals}, nil
 }
 
+// detachSelfLinks nimmt gesetzte Selbstreferenzen aus der Zeile heraus.
+func (p *pendingRow) detachSelfLinks() []selfLink {
+	var links []selfLink
+	for i, f := range p.m.fields { // cols beginnt mit den Feldern in dieser Reihenfolge
+		if f.ref == p.m && f.nullable && p.vals[i] != nil {
+			links = append(links, selfLink{m: p.m, column: f.column, target: p.vals[i]})
+			p.vals[i] = nil
+		}
+	}
+	for i := range links {
+		links[i].pk = p.vals[slices.Index(p.cols, p.m.pk.column)]
+	}
+	return links
+}
+
+func restoreSelfLinks(ctx context.Context, q queryer, links []selfLink) error {
+	for _, l := range links {
+		if _, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET %q = ? WHERE %q = ?`,
+			l.m.table, l.column, l.m.pk.column), l.target, l.pk); err != nil {
+			return fmt.Errorf("orm: Import: %s.%s setzen: %w", l.m.name, l.column, err)
+		}
+	}
+	return nil
+}
+
 func (d *DB) importEvent(m *model, raw json.RawMessage) (pendingEvent, error) {
 	var ev importEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
@@ -379,6 +421,9 @@ func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string)
 		for _, e := range p.events {
 			top, ok := tops[e.m]
 			if !ok {
+				if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(e.m), geo); err != nil {
+					return err
+				}
 				if err := q.QueryRowContext(ctx, e.m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
 					return err
 				}
@@ -546,6 +591,13 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 		if _, err := tx.q().ExecContext(ctx,
 			fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
 			return fmt.Errorf("orm: %s leeren: %w", tbl, err)
+		}
+	}
+	for _, m := range d.reg.ordered {
+		if m.kind == kindEventSourced && m.tenanted() {
+			if err := d.capCheckpoints(ctx, tx.q(), m); err != nil {
+				return err
+			}
 		}
 	}
 	d.dwMu.Lock()

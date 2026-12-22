@@ -276,7 +276,7 @@ type ProviderAccount struct {
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |
 | `ref=Model[,ondelete=…]` | Reference to another model (Section 5.4) |
 | `enum=a\|b\|c` | Value set for string fields: native CHECK constraint where supported, engine-checked everywhere — invalid value ⇒ `orm.ErrInvalidValue` |
-| `default=…` | Default value when the field holds the zero value at insert (not combinable with `required`) |
+| `default=…` | Default value when the field holds the zero value at insert (string, number and bool fields; not combinable with `required`) |
 | `encrypted` | Field is stored encrypted (Section 5.5) |
 | `immutable` | Write-once: set at insert, immutable afterwards — the engine never includes the field in an `UPDATE` (same behaviour as `tenant_id`) |
 | `required` | Must be explicitly set at insert: zero value ⇒ `orm.ErrRequiredField` |
@@ -377,7 +377,7 @@ type Repository[T any] interface {
     Get(ctx context.Context, id orm.ID) (*T, error)       // ErrNotFound
     GetForUpdate(ctx context.Context, id orm.ID) (*T, error)  // Tx only (else ErrRequiresTx)
     Update(ctx context.Context, entity *T) error          // ErrVersionConflict with `version` tag
-    Upsert(ctx context.Context, entity *T) error
+    Upsert(ctx context.Context, entity *T) error          // ErrUniqueConflict if the ID belongs to another tenant
     Delete(ctx context.Context, id orm.ID) error
     SetGeo(ctx context.Context, id orm.ID, home string, opts ...GeoOption) error  // GeoFlexible only
     Query(ctx context.Context) QueryBuilder[T]
@@ -476,7 +476,9 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-**The insert strategy is chosen by the dialect adapter, not the caller** (core principle): Postgres uses multi-row `INSERT ... VALUES` and switches to `COPY` past a threshold; Yugabyte batches to match tablet distribution; SQLite runs prepared statements in one transaction. Tenant, reference, `enum` and `required` checks apply in every path — even under `COPY` (engine-side validation before writing). Set-based `UpdateSet`/`Delete` naturally respect tenant/geo scope and trigger `ondelete` rules.
+**The insert strategy is chosen by the engine, not the caller** (core principle). Today every backend runs one prepared statement per transaction; multi-row `INSERT` and `COPY` are not implemented yet. Tenant, reference, `enum` and `required` checks apply in every path. Inside a `Tx`, `InsertMany` belongs to that transaction, even with `orm.Chunked`.
+
+Set-based `UpdateSet`/`Delete` respect tenant/geo scope and trigger `ondelete` rules. `UpdateSet` increments the `version` field and sets `autoupdate` fields; the `version` field itself cannot be assigned. `Limit` and `Offset` apply to reads only — with `UpdateSet`/`Delete` they are an error, as are both calls on event-sourced models.
 
 ### 6.4 Pessimistic locking
 
@@ -506,7 +508,7 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 })
 ```
 
-Rollback on error return or panic. Nested `Tx` use savepoints. Event appends (Section 7) may sit in the same transaction as CRUD writes.
+Rollback on error return or panic. There is no nested `Tx`: a `db.Tx` inside the callback opens a second, independent transaction and waits in vain for the write connection on SQLite. The same goes for any write through `db` instead of `tx`. Event appends (Section 7) may sit in the same transaction as CRUD writes.
 
 ---
 
@@ -557,6 +559,8 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 ```
 
 - `Append` appends one or more events **atomically** (one call = one transaction) and implicitly expects the loaded aggregate version — if someone came in between: `orm.ErrVersionConflict`. Then: `Refresh` + decide + append again.
+- If the surrounding `Tx` rolls back, its events do not count either: `Watch` never reports them, `Version()` returns to the old value, and the next `Append` restores the state. Until then the object's fields still carry the discarded events.
+- An aggregate belongs to the tenant it was loaded under; `Append` under another tenant ⇒ `orm.ErrNotFound`.
 - **Geo pinning:** the data geo sticks to the aggregate from its first event. `WithGeo` sets the home region at **creation**; subsequent appends always write to the home partition, regardless of the context geo. Moving is an explicit operation (`SetGeo`, GeoFlexible).
 - The return value `pos orm.Position` is the event position (consistency token for `WaitFor`).
 - "Deletion" is an event (`ZoneDeleted{}`) — the history stays. Physical deletion (e.g. for GDPR) is an explicit admin operation (stage 2).
@@ -622,9 +626,9 @@ orm.OnEvent[DNSZone](db, "zone.*",
 )
 ```
 
-Handlers must be **idempotent** (at-least-once). Pattern: write the event ID into the target view and ignore duplicates. `orm.Named` gives the consumer a stable name (checkpoint key, `RebuildView` reference); without it, model name + pattern is used.
+Handlers must be **idempotent** (at-least-once). Pattern: write the event ID into the target view and ignore duplicates. `orm.Named` gives the consumer a stable name (checkpoint key, `RebuildView` reference); without it, model name + pattern is used. `StartWorkers` rejects two consumers with the same name.
 
-**`Watch` — the fast path.** Ephemeral live notification to connected clients (SSE/WebSocket); whoever isn't listening misses nothing permanent:
+**`Watch` — the fast path.** Ephemeral live notification to connected clients (SSE/WebSocket); whoever isn't listening misses nothing permanent. `Watch` reports only events written by **this instance**, and not necessarily in sequence order:
 
 ```go
 for ce := range orm.Watch[DNSZone](ctx, db, orm.From(pos)) {
@@ -638,6 +642,8 @@ for ce := range orm.Watch[DNSZone](ctx, db, orm.From(pos)) {
 err := orm.RebuildProjection[DNSZone](ctx, db)
 err  = orm.RebuildView(ctx, db, "zone-dashboard")     // named OnEvent consumer
 ```
+
+`RebuildProjection` folds every aggregate from its first event and replaces its snapshots too — the way to go after a change to `Apply`. Both run alongside workers and appends; read-model rows stay readable throughout.
 
 ### 7.6 Event schema versions: upcasters
 
@@ -695,7 +701,7 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 )
 ```
 
-- **Additive changes** (new column/index/model) need no step — auto-diff.
+- **Additive changes** (new column/index/model) need no step — auto-diff when `SchemaVersion` is raised. Drift protection does not notice an index-only change: without a new version the index is not created. Indexes on existing tables are built after the backfill; if a new `unique` still finds duplicates, `Migrate` ends with `ErrUniqueConflict` and can be continued once they are cleaned up.
 - **Dropped fields** are marked `deprecated`, never deleted automatically. The column is dropped by `FinalizeMigration` of the version in which the field was also removed from the struct.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum comparison).
 - **`ReplaceModel` conventions:** the Go name of the old struct is the former model name plus a version suffix — `ZoneV2` reads the table of the former model `Zone` (the `V<n>` suffix is stripped for table derivation). Tenant, geo and — unless the transform sets its own — the ID survive the rebuild. `required`/`enum` constraints of the target model apply during backfill too. The target must be a CRUD model (ES rebuilds go via events/upcasters).

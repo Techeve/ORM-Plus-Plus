@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,10 @@ type DB struct {
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
 	pausedUntil   map[string]time.Time        // pausierte Worker-Aufgaben (nur Worker-Goroutine)
+	leaseRetry    map[string]time.Time        // nächster Versuch bei fremder Lease (nur Worker-Goroutine)
+	maintained    map[*model]time.Time        // letzter Snapshot-/Archivlauf (nur Worker-Goroutine)
+	projected     map[*model]bool             // seitdem neue Events projiziert (nur Worker-Goroutine)
+	drainMu       sync.Mutex                  // ein Dual-Write-Nachlauf je Instanz
 	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
 	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
 
@@ -96,8 +101,27 @@ type Tx interface {
 }
 
 type txHandle struct {
-	parent *DB
-	tx     *sql.Tx
+	parent     *DB
+	tx         *sql.Tx
+	onCommit   []func()
+	onRollback []func()
+}
+
+// afterCommit führt fn nach dem Commit aus, außerhalb einer Tx sofort.
+func afterCommit(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onCommit = append(t.onCommit, fn)
+		return
+	}
+	fn()
+}
+
+// afterRollback nimmt Änderungen an Objekten im Speicher zurück, wenn die Tx
+// scheitert oder wiederholt wird.
+func afterRollback(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onRollback = append(t.onRollback, fn)
+	}
 }
 
 func (t *txHandle) db() *DB    { return t.parent }
@@ -142,6 +166,9 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		migrations:    map[int][]MigrationStep{},
 		leaseUntil:    map[string]time.Time{},
 		pausedUntil:   map[string]time.Time{},
+		leaseRetry:    map[string]time.Time{},
+		maintained:    map[*model]time.Time{},
+		projected:     map[*model]bool{},
 		reconciled:    map[*model]bool{},
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
@@ -327,6 +354,9 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	if d.workerCancel != nil {
 		return nil
 	}
+	if err := d.checkReactors(); err != nil {
+		return err
+	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
 	d.workerWG.Add(2)
@@ -368,17 +398,54 @@ func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 		return err
 	}
 	th := &txHandle{parent: d, tx: stx}
-	defer func() {
-		if p := recover(); p != nil {
-			_ = stx.Rollback()
-			panic(p)
+	committed := false
+	defer func() { // greift auch bei Panic und runtime.Goexit
+		if committed {
+			return
+		}
+		_ = stx.Rollback()
+		for _, undo := range slices.Backward(th.onRollback) {
+			undo()
 		}
 	}()
 	if err := fn(th); err != nil {
-		_ = stx.Rollback()
 		return err
 	}
-	return stx.Commit()
+	if err := stx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	for _, done := range th.onCommit {
+		done()
+	}
+	return nil
+}
+
+// readSnapshot öffnet eine Lese-Tx, in der alle Abfragen denselben Stand sehen.
+func (d *DB) readSnapshot(ctx context.Context) (q queryer, done func(), err error) {
+	pool := d.sql
+	if d.sqlRead != nil {
+		pool = d.sqlRead
+	}
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	if stmt := d.dial.readSnapshotSQL(); stmt != "" {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			return nil, nil, err
+		}
+	}
+	return (&txHandle{parent: d, tx: tx}).q(), func() { _ = tx.Rollback() }, nil
+}
+
+// inTransaction nutzt die laufende Transaktion des Handles oder öffnet eine.
+func inTransaction(ctx context.Context, h Handle, fn func(h Handle) error) error {
+	if h.inTx() {
+		return fn(h)
+	}
+	return h.db().Tx(ctx, func(tx Tx) error { return fn(tx) })
 }
 
 // Migrate validiert die Registry, bootstrapt Systemtabellen, registriert die
@@ -430,6 +497,26 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	sum := d.reg.checksum()
+
+	if st.current == 0 {
+		// Mehrere Instanzen starten gleichzeitig auf einer leeren Datenbank:
+		// eine legt an, die anderen warten und finden den fertigen Stand vor.
+		ok, err := d.awaitLease(ctx, migrationLease, migrationLeaseTTL, func() (bool, error) {
+			st, err = d.readSchemaState(ctx)
+			return st.current > 0, err
+		})
+		if err != nil {
+			return err
+		}
+		if ok {
+			held, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
+			defer release()
+			ctx = held
+			if st, err = d.readSchemaState(ctx); err != nil {
+				return err
+			}
+		}
+	}
 
 	switch {
 	case st.current == 0:
@@ -516,8 +603,7 @@ func (d *DB) execDDL(ctx context.Context, stmt string) error {
 		// Versuch (oder eine andere Instanz) trifft dann auf das fertige
 		// Objekt. applySchema legt ohnehin nur an, was es zuvor als
 		// fehlend gelesen hat.
-		if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") &&
-			strings.Contains(err.Error(), "already exists") {
+		if alreadyApplied(stmt, err) {
 			return nil
 		}
 		if !isTransientConflict(err) {
@@ -532,14 +618,39 @@ func (d *DB) execDDL(ctx context.Context, stmt string) error {
 	return err
 }
 
+// alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
+// ausgeführt hat.
+func alreadyApplied(stmt string, err error) bool {
+	msg := err.Error()
+	if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") {
+		return strings.Contains(msg, "already exists")
+	}
+	return strings.Contains(stmt, " ADD COLUMN ") &&
+		(strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate column"))
+}
+
+// isTransientConflict erkennt DDL-Fehler, nach denen eine Wiederholung hilft.
+// Zwei gleichzeitige CREATE derselben Tabelle melden auf PostgreSQL keinen
+// Konflikt, sondern verletzen einen Unique-Index des Katalogs.
 func isTransientConflict(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isRetryable(err) {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "40001") ||
-		strings.Contains(msg, "Restart read required") ||
-		strings.Contains(msg, "could not serialize access")
+	for _, sign := range []string{
+		"40001", "Restart read required", "could not serialize access", "tuple concurrently updated",
+		"pg_type_typname_nsp_index", "pg_class_relname_nsp_index",
+		"deleted while still in use", // YugabyteDB: gleichzeitiges CREATE derselben Tabelle
+		"(SQLITE_BUSY)",              // Wechsel in den WAL-Modus beachtet busy_timeout nicht
+	} {
+		if strings.Contains(msg, sign) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DB) bootstrapSystemTables(ctx context.Context) error {
@@ -620,7 +731,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_checkpoints (
 			consumer TEXT NOT NULL,
 			geo TEXT NOT NULL,
-			seq %s NOT NULL,
+			seq %[1]s NOT NULL,
+			epoch %[1]s NOT NULL DEFAULT 0,
+			model TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (consumer, geo)
 		)`, d.dial.columnType(kInt)),
 		`CREATE TABLE IF NOT EXISTS ormpp_geo_regions (
@@ -636,23 +749,22 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 		}
 	}
-	// Bestands-DBs aus Phase 1/2: neue Zustandsspalten additiv ergänzen.
-	cols, err := d.dial.tableColumns(d.q(), "ormpp_schema_state")
-	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for _, c := range cols {
-		have[c] = true
-	}
-	for col, ddl := range map[string]string{
-		"target_version": `ALTER TABLE ormpp_schema_state ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0`,
-		"phase":          `ALTER TABLE ormpp_schema_state ADD COLUMN phase TEXT NOT NULL DEFAULT 'idle'`,
+	// Bestands-DBs: später dazugekommene Spalten additiv ergänzen.
+	for _, c := range []struct{ table, column, ddl string }{
+		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
+		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if !have[col] {
-			if err := d.execDDL(ctx, ddl); err != nil {
-				return fmt.Errorf("orm: ormpp_schema_state erweitern: %w", err)
-			}
+		cols, err := d.dial.tableColumns(d.q(), c.table)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(cols, c.column) {
+			continue
+		}
+		if err := d.execDDL(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
+			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}
 	return nil

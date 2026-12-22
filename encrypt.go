@@ -3,8 +3,10 @@ package orm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -38,6 +40,9 @@ type encryptFieldsStep struct {
 }
 
 func (*encryptFieldsStep) migrationStep() {}
+
+// errRowChanged: eine Zeile änderte sich zwischen Lesen und Schreiben.
+var errRowChanged = errors.New("orm: Zeile wurde inzwischen geändert")
 
 // compiledEncrypt ist ein ausführbarer EncryptFields-Schritt.
 type compiledEncrypt struct {
@@ -131,6 +136,9 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 			pk   string
 			sets []string
 			args []any
+			// Bedingung auf den gelesenen Wert: die Anwendung schreibt weiter.
+			conds []string
+			olds  []any
 		}
 		var updates []rowUpdate
 		var batchLast string
@@ -172,9 +180,16 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						rows.Close()
 						return fmt.Errorf("orm: EncryptFields: %s.%s: unerwarteter Typ %T", m.name, f.name, raw)
 					}
+					before := len(u.sets)
 					plain, already := blob, false
-					if pt, err := decryptValue(keys, blob); err == nil {
-						plain, already = pt, true
+					if looksEncrypted(blob) {
+						// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
+						// Als Klartext behandelt würde der Wert doppelt verschlüsselt.
+						if plain, err = decryptValue(keys, blob); err != nil {
+							rows.Close()
+							return fmt.Errorf("orm: EncryptFields: %s.%s (%s): %w", m.name, f.name, pk, err)
+						}
+						already = true
 					}
 					if !already {
 						enc, err := encryptValue(keys, plain)
@@ -197,6 +212,10 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 							u.args = append(u.args, lk)
 						}
 					}
+					if len(u.sets) > before {
+						u.conds = append(u.conds, fmt.Sprintf(" AND %q = ?", f.column))
+						u.olds = append(u.olds, raw)
+					}
 				}
 				if len(u.sets) > 0 {
 					updates = append(updates, u)
@@ -214,13 +233,22 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 		err = d.Tx(ctx, func(tx Tx) error {
 			for _, u := range updates {
 				stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
-					m.table, strings.Join(u.sets, ", "), m.pk.column)
-				if _, err := tx.q().ExecContext(ctx, stmt, append(u.args, u.pk)...); err != nil {
+					m.table, strings.Join(u.sets, ", "), m.pk.column) + strings.Join(u.conds, "")
+				res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
+				if err != nil {
 					return err
+				}
+				if n, err := res.RowsAffected(); err != nil {
+					return err
+				} else if n == 0 {
+					return errRowChanged
 				}
 			}
 			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done+int64(n), "running")
 		})
+		if errors.Is(err, errRowChanged) {
+			continue // Stapel mit dem neuen Stand noch einmal lesen
+		}
 		if err != nil {
 			return fmt.Errorf("orm: EncryptFields %s: %w", ce.name, err)
 		}

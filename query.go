@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -330,6 +331,12 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).
 func encodeQueryValue(f *field, v any) (any, error) {
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, nil
+		}
+		v = rv.Elem().Interface()
+	}
 	switch val := v.(type) {
 	case ID:
 		return val.String(), nil
@@ -351,7 +358,7 @@ func (q *queryBuilder[T]) All() ([]*T, error) {
 		return nil, err
 	}
 	query := fmt.Sprintf("SELECT %s FROM %q", selectList(q.r.m), q.r.m.table) + where + tail
-	rows, err := q.r.h.q().QueryContext(q.ctx, query, args...)
+	rows, err := readQ(q.r.h).QueryContext(q.ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +373,7 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 			return
 		}
 		query := fmt.Sprintf("SELECT %s FROM %q", selectList(q.r.m), q.r.m.table) + where + tail
-		rows, err := q.r.h.q().QueryContext(q.ctx, query, args...)
+		rows, err := readQ(q.r.h).QueryContext(q.ctx, query, args...)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -385,8 +392,9 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 }
 
 func (q *queryBuilder[T]) First() (*T, error) {
-	q.limit = 1
-	list, err := q.All()
+	one := *q
+	one.limit = 1
+	list, err := one.All()
 	if err != nil {
 		return nil, err
 	}
@@ -403,91 +411,175 @@ func (q *queryBuilder[T]) Count() (int64, error) {
 	}
 	var n int64
 	query := fmt.Sprintf("SELECT COUNT(*) FROM %q", q.r.m.table) + where
-	err = q.r.h.q().QueryRowContext(q.ctx, query, args...).Scan(&n)
+	err = readQ(q.r.h).QueryRowContext(q.ctx, query, args...).Scan(&n)
 	return n, err
 }
 
 func (q *queryBuilder[T]) Exists() (bool, error) {
-	n, err := q.Count()
-	return n > 0, err
+	where, args, _, err := q.build()
+	if err != nil {
+		return false, err
+	}
+	var found bool
+	query := fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %q", q.r.m.table) + where + ")"
+	err = readQ(q.r.h).QueryRowContext(q.ctx, query, args...).Scan(&found)
+	return found, err
+}
+
+// bulkScope prüft, ob die Abfrage als Massenänderung taugt, und liefert ihr
+// WHERE. Limit und Offset würden still ignoriert — dann träfe die Änderung
+// mehr Zeilen als gemeint.
+func (q *queryBuilder[T]) bulkScope(op string) (where string, args []any, err error) {
+	if q.r.m != nil && q.r.m.kind == kindEventSourced {
+		return "", nil, fmt.Errorf("orm: %s auf %s: event-sourced — das Read-Model ändert nur Append", op, q.r.m.name)
+	}
+	if q.limit > 0 || q.offset > 0 {
+		return "", nil, fmt.Errorf("orm: %s auf %s: Limit und Offset gehen nur beim Lesen", op, q.r.m.name)
+	}
+	where, args, _, err = q.build()
+	return where, args, err
 }
 
 func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 	if len(sets) == 0 {
 		return 0, fmt.Errorf("orm: UpdateSet ohne Zuweisungen")
 	}
-	where, args, _, err := q.build()
+	where, args, err := q.bulkScope("UpdateSet")
 	if err != nil {
 		return 0, err
 	}
 	var assigns []string
 	var vals []any
+	set := map[*field]bool{}
 	for _, s := range sets {
 		f := q.r.m.fieldByName(s.field)
 		if f == nil {
 			return 0, fmt.Errorf("orm: %s: unbekanntes Feld %q in UpdateSet", q.r.m.name, s.field)
 		}
-		if f.pk || f.immutable {
-			return 0, fmt.Errorf("orm: %s.%s ist unveränderlich", q.r.m.name, s.field)
-		}
-		if f.encrypted {
-			// Wert engine-seitig verschlüsseln — mengenbasiert erlaubt,
-			// nur der WHERE-Teil darf keine encrypted-Felder nennen.
-			sv := reflect.ValueOf(s.value)
-			v, err := encodeField(q.r.h.db(), f, sv)
-			if err != nil {
-				return 0, err
-			}
-			assigns = append(assigns, fmt.Sprintf("%q = ?", f.column))
-			vals = append(vals, v)
-			if f.lookup {
-				lv, err := encodeLookup(q.r.h.db(), f, sv)
-				if err != nil {
-					return 0, err
-				}
-				assigns = append(assigns, fmt.Sprintf("%q = ?", f.lookupColumn()))
-				vals = append(vals, lv)
-			}
-			continue
-		}
-		if len(f.enum) > 0 {
-			if sv, ok := s.value.(string); ok {
-				ok := false
-				for _, allowed := range f.enum {
-					if sv == allowed {
-						ok = true
-						break
-					}
-				}
-				if !ok {
-					return 0, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, sv)
-				}
-			}
-		}
-		v, err := encodeQueryValue(f, s.value)
+		cols, vs, err := q.assignment(f, s.value)
 		if err != nil {
 			return 0, err
 		}
-		assigns = append(assigns, fmt.Sprintf("%q = ?", f.column))
-		vals = append(vals, v)
+		assigns, vals = append(assigns, cols...), append(vals, vs...)
+		set[f] = true
+	}
+	for _, f := range q.r.m.updateFields {
+		switch {
+		case f.version:
+			// Sonst überschriebe ein Update mit altem Stand diese Änderung.
+			assigns = append(assigns, fmt.Sprintf("%q = %q + 1", f.column, f.column))
+		case f.autoUpdate && !set[f]:
+			assigns = append(assigns, fmt.Sprintf("%q = ?", f.column))
+			vals = append(vals, nowUTC().Format(time.RFC3339Nano))
+		}
 	}
 	query := fmt.Sprintf("UPDATE %q SET %s", q.r.m.table, strings.Join(assigns, ", ")) + where
 	res, err := q.r.h.q().ExecContext(q.ctx, query, append(vals, args...)...)
 	if err != nil {
-		return 0, err
+		return 0, constraintErr(err, ErrInvalidReference)
 	}
 	return res.RowsAffected()
 }
 
+// assignment prüft und kodiert eine Zuweisung von UpdateSet.
+func (q *queryBuilder[T]) assignment(f *field, value any) (cols []string, vals []any, err error) {
+	d := q.r.h.db()
+	if f.pk || f.immutable {
+		return nil, nil, fmt.Errorf("orm: %s.%s ist unveränderlich", q.r.m.name, f.name)
+	}
+	if f.version {
+		return nil, nil, fmt.Errorf("orm: %s.%s pflegt die Engine", q.r.m.name, f.name)
+	}
+	col := fmt.Sprintf("%q = ?", f.column)
+	rv := reflect.ValueOf(value)
+	isNil := !rv.IsValid() || rv.Kind() == reflect.Pointer && rv.IsNil()
+	switch {
+	case f.encrypted:
+		var v, lv any
+		if !isNil {
+			if v, err = encodeField(d, f, rv); err != nil {
+				return nil, nil, err
+			}
+		}
+		if !f.lookup {
+			return []string{col}, []any{v}, nil
+		}
+		if !isNil {
+			if lv, err = encodeLookup(d, f, rv); err != nil {
+				return nil, nil, err
+			}
+		}
+		return []string{col, fmt.Sprintf("%q = ?", f.lookupColumn())}, []any{v, lv}, nil
+	case isNil:
+		return []string{col}, []any{nil}, nil
+	case f.json && rv.Type().AssignableTo(f.goType):
+		v, err := encodeField(d, f, rv)
+		return []string{col}, []any{v}, err
+	}
+	if rv.Kind() == reflect.Pointer {
+		rv = rv.Elem()
+	}
+	if len(f.enum) > 0 && rv.Kind() == reflect.String && !slices.Contains(f.enum, rv.String()) {
+		return nil, nil, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, rv.String())
+	}
+	if f.ref != nil && rv.Type() == idType {
+		tenant, _ := tenantFrom(q.ctx)
+		if err := q.r.checkRef(q.ctx, f, rv, tenant); err != nil {
+			return nil, nil, err
+		}
+		if rv.IsZero() {
+			return []string{col}, []any{nil}, nil
+		}
+	}
+	v, err := encodeQueryValue(f, rv.Interface())
+	return []string{col}, []any{v}, err
+}
+
 func (q *queryBuilder[T]) Delete() (int64, error) {
-	where, args, _, err := q.build()
+	where, args, err := q.bulkScope("Delete")
 	if err != nil {
 		return 0, err
 	}
-	query := fmt.Sprintf("DELETE FROM %q", q.r.m.table) + where
-	res, err := q.r.h.q().ExecContext(q.ctx, query, args...)
+	d, m := q.r.h.db(), q.r.m
+	if d.geoEngine(m) && len(m.referencedBy) > 0 {
+		return q.deleteWithRefs(where, args)
+	}
+	res, err := q.r.h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q", m.table)+where, args...)
 	if err != nil {
-		return 0, err
+		return 0, constraintErr(err, ErrReferenceInUse)
 	}
 	return res.RowsAffected()
+}
+
+// deleteWithRefs löscht wie Repository.Delete mit den ondelete-Regeln, die
+// auf Geo-Modellen kein nativer Fremdschlüssel durchsetzt.
+func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int64, err error) {
+	d, m := q.r.h.db(), q.r.m
+	tenant, err := q.r.tenantScope(q.ctx)
+	if err != nil {
+		return 0, err
+	}
+	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
+		deleted = 0 // die Tx kann wiederholt werden
+		ids, err := queryStrings(q.ctx, h.q(), fmt.Sprintf("SELECT %q FROM %q", m.pk.column, m.table)+where, args)
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		if err := d.checkRestrict(q.ctx, h, m, ids, tenant); err != nil {
+			return err
+		}
+		for in, idArgs := range inIDs(ids) {
+			res, err := h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q WHERE %q", m.table, m.pk.column)+in, idArgs...)
+			if err != nil {
+				return constraintErr(err, ErrReferenceInUse)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			deleted += n
+		}
+		return d.emulateOnDelete(q.ctx, h, m, ids, tenant)
+	})
+	return deleted, err
 }

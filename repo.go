@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -86,7 +88,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			fv.Set(now)
 		}
 		if f.hasDefault && fv.IsZero() && !f.nullable {
-			fv.SetString(f.defaultVal)
+			fv.Set(f.defaultGo)
 		}
 		if f.required && fv.IsZero() {
 			return nil, fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
@@ -144,7 +146,7 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	}
 	target := v.Interface().(ID)
 	if target.IsZero() {
-		if f.required {
+		if f.required || f.notNull {
 			return fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
 		}
 		return nil
@@ -155,7 +157,7 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	}
 	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
 	var one int
-	if err := r.h.q().QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
+	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("%w: %s.%s → %s(%s)", ErrInvalidReference, r.m.name, f.name, f.refModel, target)
 		}
@@ -177,7 +179,7 @@ func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 		return err
 	}
 	_, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
-	return err
+	return constraintErr(err, ErrInvalidReference)
 }
 
 // checkUniques prüft Unique-Constraints engine-seitig über ALLE Regionen.
@@ -241,7 +243,7 @@ check:
 		query, args := d.scopeToHome(ctx, r.m, fmt.Sprintf(
 			"SELECT 1 FROM %q WHERE %s", r.m.table, strings.Join(conds, " AND ")), args)
 		var one int
-		err := r.h.q().QueryRowContext(ctx, query, args...).Scan(&one)
+		err := readQ(r.h).QueryRowContext(ctx, query, args...).Scan(&one)
 		switch err {
 		case sql.ErrNoRows:
 		case nil:
@@ -273,18 +275,17 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	for start := 0; start < len(entities); start += bo.chunk {
 		end := min(start+bo.chunk, len(entities))
 		chunk := entities[start:end]
-		err := d.Tx(ctx, func(tx Tx) error {
+		err := inTransaction(ctx, r.h, func(h Handle) error {
 			// Das Insert-Statement EINMAL pro Chunk-Transaktion präparieren
 			// und wiederverwenden — pgx cached ohnehin, SQLite spart das
 			// Parse/Prepare pro Zeile. Alle Integritätsprüfungen (required,
 			// enum, ref, Tenant) laufen unverändert pro Entität.
-			th := tx.(*txHandle)
-			stmt, err := th.tx.PrepareContext(ctx, d.dial.rebind(r.m.sqlc.insert))
+			stmt, err := h.(*txHandle).tx.PrepareContext(ctx, d.dial.rebind(r.m.sqlc.insert))
 			if err != nil {
 				return err
 			}
 			defer func() { _ = stmt.Close() }()
-			cr := &repo[T]{h: tx, m: r.m}
+			cr := &repo[T]{h: h, m: r.m}
 			for _, e := range chunk {
 				vals, err := cr.prepareWrite(ctx, e, tenant, geo)
 				if err != nil {
@@ -294,7 +295,7 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 					return err
 				}
 				if _, err := stmt.ExecContext(ctx, vals...); err != nil {
-					return err
+					return constraintErr(err, ErrInvalidReference)
 				}
 			}
 			return nil
@@ -320,7 +321,7 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	if lock {
 		query += r.h.db().dial.forUpdate()
 	}
-	rows, err := r.h.q().QueryContext(ctx, query, args...)
+	rows, err := readQ(r.h).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -364,8 +365,10 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 			fv.Set(nowValue())
 		}
 		if f.version {
+			// Das Objekt bekommt die neue Version erst nach Erfolg.
 			oldVersion = fv.Int()
-			fv.SetInt(oldVersion + 1)
+			vals = append(vals, oldVersion+1)
+			continue
 		}
 		if err := checkEnum(r.m, f, fv); err != nil {
 			return err
@@ -401,7 +404,7 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	update, vals := r.h.db().scopeToHome(ctx, r.m, r.m.sqlc.update, vals)
 	res, err := r.h.q().ExecContext(ctx, update, vals...)
 	if err != nil {
-		return err
+		return constraintErr(err, ErrInvalidReference)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -410,14 +413,47 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if n == 0 {
 		// Existenz entscheidet: Versionskonflikt oder nicht gefunden.
 		if r.m.version != nil {
-			if _, gerr := r.get(ctx, pk, false); gerr == nil {
-				rv.FieldByIndex(r.m.version.index).SetInt(oldVersion) // zurückrollen
-				return ErrVersionConflict
+			if _, err := r.get(ctx, pk, false); err != nil {
+				return err
 			}
+			return ErrVersionConflict
 		}
 		return ErrNotFound
 	}
+	if r.m.version != nil {
+		setVersion(r.h, rv.FieldByIndex(r.m.version.index), oldVersion+1)
+	}
 	return nil
+}
+
+// setVersion trägt die neue Version ins Objekt ein; scheitert die Tx noch,
+// gilt wieder die alte — sonst meldete jeder weitere Versuch einen Konflikt.
+func setVersion(h Handle, fv reflect.Value, v int64) {
+	old := fv.Int()
+	fv.SetInt(v)
+	afterRollback(h, func() { fv.SetInt(old) })
+}
+
+// upsertRow führt einen Upsert-Schritt aus und meldet, ob er eine Zeile traf.
+func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, query string, vals []any) (bool, error) {
+	if r.m.version == nil {
+		res, err := h.q().ExecContext(ctx, query, vals...)
+		if err != nil {
+			return false, constraintErr(err, ErrInvalidReference)
+		}
+		n, err := res.RowsAffected()
+		return n > 0, err
+	}
+	var v int64
+	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(&v)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, constraintErr(err, ErrInvalidReference)
+	}
+	setVersion(h, rv.FieldByIndex(r.m.version.index), v)
+	return true, nil
 }
 
 func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
@@ -433,17 +469,29 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 		return err
 	}
 	d := r.h.db()
+	rv := reflect.ValueOf(e).Elem()
 	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
-		_, err = r.h.q().ExecContext(ctx, r.m.sqlc.upsert, vals...)
-		return err
+		upsert := func() error {
+			hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, vals)
+			if err == nil && !hit {
+				return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
+			}
+			return err
+		}
+		if r.h.inTx() {
+			return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
+		}
+		return retryConflicts(ctx, upsert)
 	}
 	// Geo-Modelle: erst UPDATE nach pk (findet den Datensatz in JEDER
 	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
 	// umgezogenen Datensatz doppelt an), bei 0 Zeilen INSERT.
-	upsert := func(h Handle) error {
-		rv := reflect.ValueOf(e).Elem()
+	return inTransaction(ctx, r.h, func(h Handle) error {
 		uvals := make([]any, 0, len(r.m.updateFields)+2)
 		for _, f := range r.m.updateFields {
+			if f.version {
+				continue // zählt die Datenbank
+			}
 			v, err := encodeField(d, f, rv.FieldByIndex(f.index))
 			if err != nil {
 				return err
@@ -462,20 +510,12 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 			uvals = append(uvals, tenant.String())
 		}
 		upd, uvals := d.scopeToHome(ctx, r.m, r.m.sqlc.upsertUpdate, uvals)
-		res, err := h.q().ExecContext(ctx, upd, uvals...)
-		if err != nil {
+		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			return nil
-		}
 		_, err = h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
-		return err
-	}
-	if r.h.inTx() {
-		return upsert(r.h)
-	}
-	return d.Tx(ctx, func(tx Tx) error { return upsert(tx) })
+		return constraintErr(err, ErrInvalidReference)
+	})
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id ID) error {
@@ -484,142 +524,104 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return err
 	}
 	d := r.h.db()
-	// restrict-Vorprüfung für sprechende Fehler (der FK würde es auch verhindern).
-	for _, by := range r.m.referencedBy {
-		for _, f := range by.fields {
-			if f.ref == r.m && f.refOn == odRestrict {
-				used, err := d.referenced(ctx, r.h, by, f, id.String())
-				if err != nil {
-					return err
-				}
-				if used {
-					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
-				}
-			}
-		}
-	}
 	args := []any{id.String()}
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
 	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
-	// Auf Geo-Modellen ist kein FK auf diese Tabelle darstellbar
-	// (partitioniertes Ziel) — setnull/cascade übernimmt die Engine.
-	// Wo ein nativer FK existiert (SQLite, kollabierte Backends), hat er
-	// die Kinder schon behandelt und die Emulation findet nichts mehr vor.
-	emulate := false
-	if d.geoEngine(r.m) {
-		for _, by := range r.m.referencedBy {
-			for _, f := range by.fields {
-				if f.ref == r.m && f.refOn != odRestrict {
-					emulate = true
-				}
-			}
-		}
-	}
 	del := func(h Handle) error {
+		ids := []string{id.String()}
+		// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
+		if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+			return err
+		}
 		res, err := h.q().ExecContext(ctx, deleteSQL, args...)
 		if err != nil {
-			return err
+			return constraintErr(err, ErrReferenceInUse)
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		if emulate {
-			return d.emulateOnDelete(ctx, h, r.m, []string{id.String()})
-		}
-		return nil
+		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
-	if emulate && !r.h.inTx() {
-		return d.Tx(ctx, func(tx Tx) error { return del(tx) })
+	if d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
+		return inTransaction(ctx, r.h, del)
 	}
 	return del(r.h)
 }
 
-// referenced meldet, ob eine Zeile von by.f auf id zeigt (restrict-Vorprüfung).
-func (d *DB) referenced(ctx context.Context, h Handle, by *model, f *field, id string) (bool, error) {
-	query, args := d.scopeToHome(ctx, by, f.restrictSQL, []any{id})
-	var one int
-	err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
-	switch err {
-	case nil:
-		return true, nil
-	case sql.ErrNoRows:
-		return false, nil
-	default:
-		return false, err
+// idChunk begrenzt die Platzhalter je Anweisung (SQLite 32766, PG 65535).
+const idChunk = 500
+
+// inIDs liefert "IN (?, …)" samt Argumenten, in Stapeln von idChunk IDs.
+func inIDs(ids []string) iter.Seq2[string, []any] {
+	return func(yield func(string, []any) bool) {
+		for part := range slices.Chunk(ids, idChunk) {
+			args := make([]any, len(part))
+			for i, id := range part {
+				args[i] = id
+			}
+			ph := strings.TrimSuffix(strings.Repeat("?, ", len(part)), ", ")
+			if !yield(" IN ("+ph+")", args) {
+				return
+			}
+		}
 	}
 }
 
-// emulateOnDelete zieht die ondelete-Semantik der Referenzen nach, die auf
-// partitionierten Zieltabellen kein natives Pendant haben: setnull leert
-// die Referenzspalte, cascade löscht rekursiv — mit restrict-Schutz auf
-// jeder Ebene, wie es der native FK täte.
-func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string) error {
-	if len(ids) == 0 {
-		return nil
+// checkRestrict scheitert, wenn eine Zeile mit ondelete=restrict auf eine der
+// IDs zeigt. Referenzen anderer Tenants zählen nicht: sonst verriete der
+// Fehler, dass eine fremde ID existiert. Ohne Tenant (TenantFree-Model als
+// Ausgangspunkt) zählen alle.
+func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
+	for _, by := range m.referencedBy {
+		for _, f := range by.fields {
+			if f.ref != m || f.refOn != odRestrict {
+				continue
+			}
+			for in, args := range inIDs(ids) {
+				query := f.restrictSQL + in
+				if !tenant.IsZero() && by.tenanted() {
+					query += ` AND "tenant_id" = ?`
+					args = append(args, tenant.String())
+				}
+				query, args = d.scopeToHome(ctx, by, query, args)
+				var one int
+				err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
+				if err == nil {
+					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
+				}
+				if err != sql.ErrNoRows {
+					return err
+				}
+			}
+		}
 	}
-	ph := strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")
-	idArgs := make([]any, len(ids))
-	for i, id := range ids {
-		idArgs[i] = id
+	return nil
+}
+
+// emulateOnDelete zieht setnull und cascade für Referenzen nach, die auf
+// partitionierten Zieltabellen keinen nativen FK haben. Wo es ihn doch gibt
+// (SQLite, kollabierte Backends), sind die Kinder schon behandelt und die
+// Emulation findet nichts mehr vor.
+func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
+	if !d.geoEngine(m) {
+		return nil
 	}
 	for _, by := range m.referencedBy {
 		for _, f := range by.fields {
-			if f.ref != m {
+			if f.ref != m || f.refOn == odRestrict {
 				continue
 			}
-			switch f.refOn {
-			case odSetNull:
-				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q IN (%s)", by.table, f.column, f.column, ph), idArgs)
-				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
-					return err
-				}
-			case odCascade:
-				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
-					"SELECT %q FROM %q WHERE %q IN (%s)", by.pkColumn(), by.table, f.column, ph), idArgs)
-				rows, err := h.q().QueryContext(ctx, query, args...)
-				if err != nil {
-					return err
-				}
-				var children []string
-				for rows.Next() {
-					var c string
-					if err := rows.Scan(&c); err != nil {
-						rows.Close()
+			for in, args := range inIDs(ids) {
+				if f.refOn == odCascade {
+					if err := d.cascadeChildren(ctx, h, by, f, in, args, tenant); err != nil {
 						return err
 					}
-					children = append(children, c)
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return err
-				}
-				if len(children) == 0 {
 					continue
 				}
-				// restrict eine Ebene tiefer blockiert die Kaskade — wie nativ.
-				for _, gby := range by.referencedBy {
-					for _, gf := range gby.fields {
-						if gf.ref == by && gf.refOn == odRestrict {
-							for _, c := range children {
-								used, err := d.referenced(ctx, h, gby, gf, c)
-								if err != nil {
-									return err
-								}
-								if used {
-									return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, gby.name, gf.name)
-								}
-							}
-						}
-					}
-				}
-				if err := d.emulateOnDelete(ctx, h, by, children); err != nil {
-					return err
-				}
-				query, args = d.scopeToHome(ctx, by, fmt.Sprintf(
-					"DELETE FROM %q WHERE %q IN (%s)", by.table, f.column, ph), idArgs)
+				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
+					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args)
 				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
 					return err
 				}
@@ -627,6 +629,42 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 		}
 	}
 	return nil
+}
+
+// cascadeChildren löscht die Kinder der gelöschten Zeilen samt deren
+// Abhängigen; restrict eine Ebene tiefer hält die Kaskade auf, wie nativ.
+func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
+	query, scoped := d.scopeToHome(ctx, by, fmt.Sprintf(
+		"SELECT %q FROM %q WHERE %q", by.pkColumn(), by.table, f.column)+in, args)
+	children, err := queryStrings(ctx, h.q(), query, scoped)
+	if err != nil || len(children) == 0 {
+		return err
+	}
+	if err := d.checkRestrict(ctx, h, by, children, tenant); err != nil {
+		return err
+	}
+	query, scoped = d.scopeToHome(ctx, by, fmt.Sprintf("DELETE FROM %q WHERE %q", by.table, f.column)+in, args)
+	if _, err := h.q().ExecContext(ctx, query, scoped...); err != nil {
+		return constraintErr(err, ErrReferenceInUse)
+	}
+	return d.emulateOnDelete(ctx, h, by, children, tenant)
+}
+
+func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 // SetGeo verlegt einen einzelnen Datensatz in eine andere Region
@@ -707,6 +745,9 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 			return ErrNotFound
 		}
 		if err := d.moveEvents(ctx, r.h, esEventsTable(r.m), ef, home); err != nil {
+			return err
+		}
+		if err := d.capCheckpoints(ctx, r.h.q(), r.m); err != nil {
 			return err
 		}
 		for _, t := range []string{esArchiveTable(r.m), esSnapsTable(r.m)} {

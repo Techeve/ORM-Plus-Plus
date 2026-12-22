@@ -18,6 +18,7 @@ type Aggregate struct {
 	id        ID
 	version   int64 // Aggregat-Sequenz des zuletzt angewandten Events
 	updatedAt time.Time
+	stale     bool // Zustand trägt Events, die nie committet wurden
 	rt        *esRuntime
 	self      any // *T des umgebenden Structs
 }
@@ -125,10 +126,6 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 // die Aufrufer aus der Anwendung übergeben d.homeGeo, Worker und Import
 // lesen bewusst über alle Partitionen.
 func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
-	if d.esTypes == nil {
-		return fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
-	}
-
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
 	if upToTime == nil && !m.opts.snapshotDisabled {
 		query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?`, esSnapsTable(m))
@@ -159,7 +156,14 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 			return err
 		}
 	}
+	return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
+}
 
+// foldEvents faltet die Events ab agg.version in agg.self.
+func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	if d.esTypes == nil {
+		return fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
+	}
 	// Normalfall (Snapshot + Rest) liest nur den Hot-Log; Zeitreisen unter
 	// die Archiv-Grenze lesen transparent Hot + Archiv.
 	query := fmt.Sprintf(`SELECT aggregate_seq, occurred_at, type_id, data FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
@@ -235,8 +239,9 @@ func marshalSnapshot(self any) ([]byte, error) {
 
 // Append hängt ein oder mehrere Events atomar an und erwartet implizit die
 // geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen:
-// ErrVersionConflict. Apply-Fehler rollen die Events zurück; der In-Memory-
-// Zustand ist dann stale und muss per Refresh neu geladen werden.
+// ErrVersionConflict. Scheitert Append oder die umgebende Transaktion, stellt
+// der nächste Append den Zustand der geladenen Version wieder her; bis dahin
+// tragen die Felder die verworfenen Events.
 func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, error) {
 	if a.rt == nil {
 		return Position{}, fmt.Errorf("orm: Aggregat nicht initialisiert — mit orm.New oder orm.Load erzeugen")
@@ -261,6 +266,12 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	geo, err := d.dataGeo(ctx)
 	if err != nil {
 		return Position{}, err
+	}
+
+	if a.stale {
+		if err := a.restore(ctx, tenant); err != nil {
+			return Position{}, err
+		}
 	}
 
 	type staged struct {
@@ -301,13 +312,18 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		// (kleiner darf sie sein — Events vor dem Snapshot archiviert;
 		// Duplikate verhindert der PK). Geo-Pinning: das Daten-Geo klebt ab
 		// dem ersten Event am Aggregat, unabhängig vom Context-Geo.
-		cur, homeGeo, geoSeq, found, err := a.logTop(ctx, q)
+		top, found, err := a.logTop(ctx, q)
 		if err != nil {
 			return err
 		}
 		if found {
-			geo = homeGeo
+			// Der Context kann inzwischen einem anderen Tenant gehören.
+			if m.tenanted() && top.tenant != tenant.String() {
+				return ErrNotFound
+			}
+			geo = top.geo
 		}
+		cur, geoSeq := top.version, top.geoSeq
 		if cur > a.version {
 			return ErrVersionConflict
 		}
@@ -383,21 +399,25 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		}
 	}
 	if err != nil {
+		a.stale = a.stale || applied
 		return Position{}, err
 	}
 
+	before := a.version
+	afterRollback(a.rt.h, func() { a.version, a.stale = before, true })
 	firstAggSeq := a.version + 1
 	a.version += int64(len(sts))
 	a.updatedAt = now
 
 	// Trigger-Kette: Watcher benachrichtigen (nur wenn jemand zuhört —
-	// der Envelope-Bau lohnt sonst nicht), Worker wecken.
+	// der Envelope-Bau lohnt sonst nicht), Worker wecken. In einer Tx erst
+	// nach dem Commit, sonst meldete Watch auch zurückgerollte Events.
 	base := lastSeq - int64(len(sts))
 	for i, st := range sts {
 		if !d.hasWatchers(m) {
 			break
 		}
-		d.publish(m, CloudEvent{
+		ce := CloudEvent{
 			SpecVersion:     "1.0",
 			ID:              st.eventID,
 			Source:          "/orm/" + m.table,
@@ -410,10 +430,41 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 			Geo:             geo,
 			Sequence:        base + int64(i) + 1,
 			AggregateSeq:    firstAggSeq + int64(i),
-		})
+		}
+		afterCommit(a.rt.h, func() { d.publish(m, ce) })
 	}
-	d.wakeWorker()
+	afterCommit(a.rt.h, d.wakeWorker)
 	return Position{seqs: map[string]int64{geo: lastSeq}, projected: true}, nil
+}
+
+// restore setzt den Zustand auf die zuletzt committete Version zurück.
+func (a *Aggregate) restore(ctx context.Context, tenant ID) error {
+	d, m := a.rt.h.db(), a.rt.m
+	fresh := reflect.New(m.goType)
+	agg := wireAggregate(m, fresh.Interface(), a.rt.h, a.id)
+	if a.version > 0 {
+		// Ohne Geo: das Aggregat kann in einer anderen Region liegen als der Context.
+		if err := d.foldInto(ctx, readQ(a.rt.h), m, agg, tenant, "", a.version, nil); err != nil {
+			return err
+		}
+		if agg.version == 0 {
+			return ErrNotFound
+		}
+	}
+	a.adopt(fresh)
+	return nil
+}
+
+// adopt übernimmt den Zustand von fresh in das bestehende Objekt.
+func (a *Aggregate) adopt(fresh reflect.Value) {
+	self, rt := a.self, a.rt
+	reflect.ValueOf(self).Elem().Set(fresh.Elem())
+	a.self, a.rt = self, rt
+}
+
+type logPos struct {
+	version, geoSeq int64
+	geo, tenant     string
 }
 
 // logTop liest Log-Spitze, Heimat-Geo und Geo-Sequenz des Aggregats. Im
@@ -421,24 +472,23 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 // den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
 // es in allen Regionen gesucht: sonst legte der Append es in der falschen
 // Region neu an und das Geo-Pinning risse.
-func (a *Aggregate) logTop(ctx context.Context, q queryer) (cur int64, geo string, geoSeq int64, found bool, err error) {
+func (a *Aggregate) logTop(ctx context.Context, q queryer) (top logPos, found bool, err error) {
 	m := a.rt.m
 	query, args := m.es.sqlTopAndSeq, []any{a.id.String()}
 	if home, ok := a.rt.h.db().homeGeo(ctx, m); ok {
 		query, args = m.es.sqlTopAndSeqHome, append(args, home)
 	}
-	err = q.QueryRowContext(ctx, query, args...).Scan(&cur, &geo, &geoSeq)
+	read := func(query string, args ...any) error {
+		return q.QueryRowContext(ctx, query, args...).Scan(&top.version, &top.geo, &top.tenant, &top.geoSeq)
+	}
+	err = read(query, args...)
 	if err == sql.ErrNoRows && a.version > 0 && len(args) > 1 {
-		err = q.QueryRowContext(ctx, m.es.sqlTopAndSeq, a.id.String()).Scan(&cur, &geo, &geoSeq)
+		err = read(m.es.sqlTopAndSeq, a.id.String())
 	}
-	switch err {
-	case nil:
-		return cur, geo, geoSeq, true, nil
-	case sql.ErrNoRows:
-		return 0, "", 0, false, nil // neues Aggregat, Geo bleibt das aus dem Context
-	default:
-		return 0, "", 0, false, err
+	if err == sql.ErrNoRows {
+		return top, false, nil // neues Aggregat, Geo bleibt das aus dem Context
 	}
+	return top, err == nil, err
 }
 
 // --- Nachladen & Zeitreisen ---
@@ -471,13 +521,7 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	if freshAgg.version == 0 {
 		return ErrNotFound
 	}
-	// Zustand in das bestehende Objekt kopieren, Verdrahtung erhalten.
-	self := a.self
-	rt := a.rt
-	reflect.ValueOf(self).Elem().Set(fresh.Elem())
-	na := aggOf(m, self)
-	na.self = self
-	na.rt = rt
+	a.adopt(fresh)
 	return nil
 }
 

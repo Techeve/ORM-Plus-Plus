@@ -182,10 +182,11 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 				if home != "" && ce.Geo != home {
 					continue
 				}
+				// Nur gegen die Wiedergabe abgleichen: gleichzeitige Appends
+				// melden sich nicht unbedingt in der Reihenfolge ihrer Sequenz.
 				if ce.Sequence <= delivered[ce.Geo] {
 					continue
 				}
-				delivered[ce.Geo] = ce.Sequence
 				select {
 				case out <- ce:
 				case <-ctx.Done():

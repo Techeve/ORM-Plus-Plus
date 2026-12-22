@@ -191,20 +191,23 @@ func TestProjectionTenantIsolation(t *testing.T) {
 	t.Parallel()
 	db, ctx := esTestDB(t)
 
-	other, _ := db.Tenants().Create(ctx, TenantInfo{Name: "B"})
+	other, err := db.Tenants().Create(ctx, TenantInfo{Name: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctxB := WithTenant(context.Background(), other.ID)
 
-	ta := New[Ticket](db)
-	pa, _ := ta.Append(ctx, TicketOpened{Title: "von A"})
-	tb := New[Ticket](db)
-	pb, _ := tb.Append(ctxB, TicketOpened{Title: "von B"})
+	if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "von A"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New[Ticket](db).Append(ctxB, TicketOpened{Title: "von B"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Synchron projizieren (ohne Worker).
 	if err := db.processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
-	_ = pa
-	_ = pb
 
 	seen, err := Query[Ticket](db, ctx).All()
 	if err != nil {
@@ -734,6 +737,7 @@ func TestWorkerLeaseCoordination(t *testing.T) {
 	}
 	// Lease frei ⇒ Instanz 2 übernimmt.
 	db1.releaseLease(bg, "worker:es:ticket")
+	clear(db2.leaseRetry) // die Wartezeit nach dem Fehlversuch überspringen
 	db2.processOnce(bg)
 	cp, err = getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 1 {

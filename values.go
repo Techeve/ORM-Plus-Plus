@@ -63,6 +63,9 @@ func decKindOf(f *field) decKind {
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
 func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
+		if v.Kind() == reflect.Pointer && v.IsNil() {
+			return nil, nil // SQL-NULL statt JSON-null, damit IsNull greift
+		}
 		b, err := json.Marshal(v.Interface())
 		if err != nil {
 			return nil, fmt.Errorf("orm: %s als JSON: %w", f.name, err)
@@ -86,13 +89,13 @@ func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 		return encryptValue(d.opts.keys, plain)
 	case dID:
 		id := v.Interface().(ID)
-		if id.IsZero() {
+		if id.IsZero() && !f.notNull {
 			return nil, nil
 		}
 		return id.String(), nil
 	case dTime:
 		t := v.Interface().(time.Time)
-		if t.IsZero() {
+		if t.IsZero() && !f.notNull {
 			return nil, nil
 		}
 		return t.UTC().Format(time.RFC3339Nano), nil
