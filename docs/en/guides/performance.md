@@ -39,8 +39,8 @@ machines get proportionally more. WAL compression, `io_uring` and other sync
 methods made no measurable difference.
 
 - **Same machine:** connect through the Unix socket
-  (`host=/var/run/postgresql`). That saves network and TLS; TLS alone cost a fifth
-  of the read throughput. Across a network, keep TLS on.
+  (`host=/var/run/postgresql`). It needs no TLS, which cost a third of the read
+  throughput here. Across a network, keep TLS on; there it was a fifth.
 - **`synchronous_commit = off`** almost doubles write throughput. After a crash up
   to a second of confirmed changes is missing, the database itself stays intact.
   Turn it on only if that is acceptable.

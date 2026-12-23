@@ -39,8 +39,9 @@ Größere Rechner bekommen im selben Verhältnis mehr. WAL-Kompression, `io_urin
 und andere Sync-Methoden änderten nichts Messbares.
 
 - **Gleicher Rechner:** über den Unix-Socket verbinden
-  (`host=/var/run/postgresql`). Das spart Netz und TLS; TLS allein kostete beim
-  Lesen ein Fünftel des Durchsatzes. Übers Netz bleibt TLS an.
+  (`host=/var/run/postgresql`). Er braucht kein TLS, und das kostete hier beim
+  Lesen ein Drittel des Durchsatzes. Übers Netz bleibt TLS an, dort war es ein
+  Fünftel.
 - **`synchronous_commit = off`** verdoppelt das Schreiben fast. Bei einem Absturz
   fehlt dann bis zu einer Sekunde bestätigter Änderungen, die Datenbank bleibt
   heil. Nur einschalten, wenn das vertretbar ist.
