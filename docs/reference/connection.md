@@ -41,6 +41,7 @@ orm.Yugabyte("postgres://user@host:5433/db?connect_timeout=3&statement_timeout=8
 | `orm.DefaultSnapshotEvery(n int)` | Globaler Snapshot-Default für ES-Modelle. | `100` |
 | `orm.EventTypePrefix(p string)` | Präfix für CloudEvents-Typen. | modulpfad-basiert |
 | `orm.Encryption(p KeyProvider)` | Feld-Verschlüsselung aktivieren. | — |
+| `orm.Integrity(p KeyProvider)` | Eigener Schlüssel für `orm.Verified()`. | aus `Encryption` abgeleitet |
 
 ```go
 db, err := orm.Open(orm.Yugabyte(dsnUSEast),

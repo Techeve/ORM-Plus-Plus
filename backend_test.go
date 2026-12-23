@@ -25,7 +25,7 @@ import (
 //
 // Auf Postgres/Yugabyte bekommt jeder Test ein eigenes Schema (search_path)
 // und räumt es am Ende weg — die Verhaltenssuite ist backend-identisch.
-func newTestStore(t *testing.T) func() Driver {
+func newTestStore(t testing.TB) func() Driver {
 	t.Helper()
 	backend := os.Getenv("ORMPP_TEST_BACKEND")
 	switch backend {

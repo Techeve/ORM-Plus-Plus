@@ -367,6 +367,15 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		cols = append(cols, "geo_replicas")
 		vals = append(vals, replicas)
 	}
+	// Vor detachSelfLinks: nach restoreSelfLinks stimmt der Hash.
+	if m.opts.verified {
+		mac, err := d.sealValues(m, cell, vals)
+		if err != nil {
+			return pendingRow{}, err
+		}
+		cols = append(cols, rowMACColumn)
+		vals = append(vals, mac)
+	}
 	return pendingRow{m: m, cols: cols, vals: vals}, nil
 }
 

@@ -62,6 +62,8 @@ type DB struct {
 	watchers  map[*watcher]struct{}
 	wake      chan struct{} // weckt den Worker nach Append
 
+	macKeys sync.Map // Hauptschlüssel → *macKeys (Verified)
+
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
 	faultHook      func(ctx context.Context, geo string) error
 	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
@@ -504,7 +506,14 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			}
 		}
 	}
+	if err := d.checkIntegrityKey(); err != nil {
+		return err
+	}
 	if err := d.bootstrapSystemTables(ctx); err != nil {
+		return err
+	}
+	// Vor jeder Änderung am Schema der Anwendung.
+	if err := d.checkSealed(ctx); err != nil {
 		return err
 	}
 	if err := d.awaitBoundReaders(ctx); err != nil {
@@ -545,6 +554,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 				return err
 			}
 		}
+	}
+
+	// Vor dem Upgrade: auch eines, das auf halbem Weg scheitert, kann schon
+	// Zeilen ohne Hash geschrieben haben.
+	if err := d.dropSealedMarks(ctx, st); err != nil {
+		return err
 	}
 
 	switch {

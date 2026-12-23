@@ -21,6 +21,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 			return fmt.Errorf("orm: Schema von %s lesen: %w", m.table, err)
 		}
 		if len(existing) == 0 {
+			if m.opts.verified {
+				// Vor dem Anlegen: eine neue Tabelle hat keine unversiegelten Zeilen.
+				if err := d.markSealed(ctx, m); err != nil {
+					return err
+				}
+			}
 			for _, stmt := range createTableSQL(d, m) {
 				if err := d.execDDL(ctx, stmt); err != nil {
 					return fmt.Errorf("orm: %s anlegen: %w (%s)", m.table, err, stmt)
@@ -41,6 +47,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 					if err := d.execDDL(ctx, stmt); err != nil {
 						return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, f.column, err)
 					}
+				}
+			}
+			if m.opts.verified && !have[rowMACColumn] {
+				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, rowMACColumn, d.dial.columnType(kBlob))
+				if err := d.execDDL(ctx, stmt); err != nil {
+					return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, rowMACColumn, err)
 				}
 			}
 			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
@@ -170,6 +182,9 @@ func createTableSQL(d *DB, m *model) []string {
 			// Blind-Index-Spalte (nullable: leerer Klartext → NULL).
 			cols = append(cols, fmt.Sprintf("%q %s", f.lookupColumn(), dial.columnType(kBlob)))
 		}
+	}
+	if m.opts.verified {
+		cols = append(cols, fmt.Sprintf("%q %s", rowMACColumn, dial.columnType(kBlob)))
 	}
 	if m.tenanted() {
 		// FK von partitionierter Tabelle auf normale Tabelle ist erlaubt —

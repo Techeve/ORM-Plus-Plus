@@ -2,7 +2,7 @@
 title: Worker & Clusterbetrieb
 description: StartWorkers, Deployment-Muster, Verhalten im Fehlerfall.
 sidebar:
-  order: 8
+  order: 9
 ---
 
 ## Worker starten

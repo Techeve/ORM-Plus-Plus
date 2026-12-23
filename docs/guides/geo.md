@@ -2,7 +2,7 @@
 title: Geo-Partitionierung
 description: Topologie, Geo-Modi, Replikate, lokal-bevorzugtes Lesen.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 Die Topologie beschreibt, **welche Regionen der Cluster hat**. Sie ist

@@ -29,4 +29,5 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrSchemaDrift` | Modelle geändert ohne SchemaVersion-Erhöhung |
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl RequireBound gesetzt ist |
+| `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei WriteHomeOnly |

@@ -556,7 +556,7 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 	tenant, _ := tenantFrom(q.ctx)
 	parts := make([]setPart, len(sets))
 	for i, f := range fields {
-		if parts[i].cols, parts[i].vals, err = q.assignment(f, q.r.m.cell(tenant, NewID().String()), sets[i].value); err != nil {
+		if parts[i], err = q.assignment(f, q.r.m.cell(tenant, NewID().String()), sets[i].value); err != nil {
 			return 0, err
 		}
 	}
@@ -564,10 +564,13 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 		switch {
 		case f.version:
 			// Sonst überschriebe ein Update mit altem Stand diese Änderung.
-			parts = append(parts, setPart{cols: []string{fmt.Sprintf("%q = %q + 1", f.column, f.column)}})
+			parts = append(parts, setPart{columns: []string{f.column}, increment: true})
 		case f.autoUpdate && !slices.Contains(fields, f):
-			parts = append(parts, setPart{cols: []string{fmt.Sprintf("%q = ?", f.column)}, vals: []any{nowUTC().Format(timeFormat)}})
+			parts = append(parts, setPart{columns: []string{f.column}, values: []any{nowUTC().Format(timeFormat)}})
 		}
+	}
+	if q.r.m.opts.verified {
+		return q.updateSealed(parts, fields, sets, where, args)
 	}
 	if !encrypted {
 		return q.execSet(q.r.h, parts, where, args)
@@ -585,13 +588,8 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 				return err
 			}
 			for _, id := range rows {
-				for i, f := range fields {
-					if !f.encrypted {
-						continue
-					}
-					if parts[i].cols, parts[i].vals, err = q.assignment(f, q.r.m.cell(tenant, id), sets[i].value); err != nil {
-						return err
-					}
+				if err := q.encryptFor(parts, fields, sets, q.r.m.cell(tenant, id)); err != nil {
+					return err
 				}
 				n, err := q.execSet(h, parts, fmt.Sprintf(" WHERE %q = ?", pk), []any{id})
 				if err != nil {
@@ -610,15 +608,42 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 
 // setPart ist eine kodierte Zuweisung; mit Suchindex sind es zwei Spalten.
 type setPart struct {
-	cols []string
-	vals []any
+	columns   []string
+	values    []any // je Spalte; leer bei increment
+	increment bool  // Spalte zählt selbst um eins hoch (Version)
+	keys      []any // gesetzt: values hält je Spalte Paare aus Primärschlüssel und Wert
+}
+
+// encryptFor kodiert die verschlüsselten Zuweisungen für eine Zeile neu.
+func (q *queryBuilder[T]) encryptFor(parts []setPart, fields []*field, sets []Assignment, cell cellRef) (err error) {
+	for i, f := range fields {
+		if !f.encrypted {
+			continue
+		}
+		if parts[i], err = q.assignment(f, cell, sets[i].value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (q *queryBuilder[T]) execSet(h Handle, parts []setPart, where string, args []any) (int64, error) {
 	var cols []string
 	var vals []any
 	for _, p := range parts {
-		cols, vals = append(cols, p.cols...), append(vals, p.vals...)
+		for _, c := range p.columns {
+			switch {
+			case p.increment:
+				cols = append(cols, fmt.Sprintf("%q = %q + 1", c, c))
+			case p.keys != nil:
+				// ELSE gibt PostgreSQL den Typ der Platzhalter vor.
+				cols = append(cols, fmt.Sprintf("%q = CASE %q%s ELSE %q END", c, q.r.m.pk.column,
+					strings.Repeat(" WHEN ? THEN ?", len(p.keys)), c))
+			default:
+				cols = append(cols, fmt.Sprintf("%q = ?", c))
+			}
+		}
+		vals = append(vals, p.values...)
 	}
 	res, err := h.q().ExecContext(q.ctx,
 		fmt.Sprintf("UPDATE %q SET %s", q.r.m.table, strings.Join(cols, ", "))+where, append(vals, args...)...)
@@ -629,57 +654,58 @@ func (q *queryBuilder[T]) execSet(h Handle, parts []setPart, where string, args 
 }
 
 // assignment prüft und kodiert eine Zuweisung von UpdateSet.
-func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (cols []string, vals []any, err error) {
+func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart, error) {
 	d := q.r.h.db()
 	if f.pk || f.immutable {
-		return nil, nil, fmt.Errorf("orm: %s.%s ist unveränderlich", q.r.m.name, f.name)
+		return setPart{}, fmt.Errorf("orm: %s.%s ist unveränderlich", q.r.m.name, f.name)
 	}
 	if f.version {
-		return nil, nil, fmt.Errorf("orm: %s.%s pflegt die Engine", q.r.m.name, f.name)
+		return setPart{}, fmt.Errorf("orm: %s.%s pflegt die Engine", q.r.m.name, f.name)
 	}
-	col := fmt.Sprintf("%q = ?", f.column)
+	one := func(v any, err error) (setPart, error) {
+		return setPart{columns: []string{f.column}, values: []any{v}}, err
+	}
 	rv := reflect.ValueOf(value)
 	isNil := !rv.IsValid() || rv.Kind() == reflect.Pointer && rv.IsNil()
 	switch {
 	case f.encrypted:
 		var v, lv any
+		var err error
 		if !isNil {
 			if v, err = encodeField(d, f, cell, rv); err != nil {
-				return nil, nil, err
+				return setPart{}, err
 			}
 		}
 		if !f.lookup {
-			return []string{col}, []any{v}, nil
+			return one(v, nil)
 		}
 		if !isNil {
 			if lv, err = encodeLookup(d, f, rv); err != nil {
-				return nil, nil, err
+				return setPart{}, err
 			}
 		}
-		return []string{col, fmt.Sprintf("%q = ?", f.lookupColumn())}, []any{v, lv}, nil
+		return setPart{columns: []string{f.column, f.lookupColumn()}, values: []any{v, lv}}, nil
 	case isNil:
-		return []string{col}, []any{nil}, nil
+		return one(nil, nil)
 	case f.json && rv.Type().AssignableTo(f.goType):
-		v, err := encodeField(d, f, cell, rv)
-		return []string{col}, []any{v}, err
+		return one(encodeField(d, f, cell, rv))
 	}
 	if rv.Kind() == reflect.Pointer {
 		rv = rv.Elem()
 	}
 	if len(f.enum) > 0 && rv.Kind() == reflect.String && !slices.Contains(f.enum, rv.String()) {
-		return nil, nil, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, rv.String())
+		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, rv.String())
 	}
 	if f.ref != nil && rv.Type() == idType {
 		tenant, _ := tenantFrom(q.ctx)
 		if err := q.r.checkRef(q.ctx, f, rv, tenant); err != nil {
-			return nil, nil, err
+			return setPart{}, err
 		}
 		if rv.IsZero() {
-			return []string{col}, []any{nil}, nil
+			return one(nil, nil)
 		}
 	}
-	v, err := encodeQueryValue(f, rv.Interface())
-	return []string{col}, []any{v}, err
+	return one(encodeQueryValue(f, rv.Interface()))
 }
 
 func (q *queryBuilder[T]) Delete() (int64, error) {
@@ -688,7 +714,7 @@ func (q *queryBuilder[T]) Delete() (int64, error) {
 		return 0, err
 	}
 	d, m := q.r.h.db(), q.r.m
-	if d.geoEngine(m) && len(m.referencedBy) > 0 {
+	if m.sealedRefs || d.geoEngine(m) && len(m.referencedBy) > 0 {
 		return q.deleteWithRefs(where, args)
 	}
 	res, err := q.r.h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q", m.table)+where, args...)
@@ -699,21 +725,33 @@ func (q *queryBuilder[T]) Delete() (int64, error) {
 }
 
 // deleteWithRefs löscht wie Repository.Delete mit den ondelete-Regeln, die
-// auf Geo-Modellen kein nativer Fremdschlüssel durchsetzt.
+// kein nativer Fremdschlüssel durchsetzt: auf Geo-Modellen und bei setnull auf
+// Verified-Zeilen.
 func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int64, err error) {
 	d, m := q.r.h.db(), q.r.m
 	tenant, err := q.r.tenantScope(q.ctx)
 	if err != nil {
 		return 0, err
 	}
-	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
+	err = deleteTx(q.ctx, q.r.h, m, func(h Handle) error {
 		deleted = 0 // die Tx kann wiederholt werden
-		ids, err := queryStrings(q.ctx, h.q(), fmt.Sprintf("SELECT %q FROM %q", m.pk.column, m.table)+where, args)
+		var ids []string
+		var err error
+		if m.sealedRefs {
+			ids, err = d.lockRows(q.ctx, h, m, where, args)
+		} else {
+			ids, err = queryStrings(q.ctx, h.q(), fmt.Sprintf("SELECT %q FROM %q", m.pk.column, m.table)+where, args)
+		}
 		if err != nil || len(ids) == 0 {
 			return err
 		}
 		if err := d.checkRestrict(q.ctx, h, m, ids, tenant); err != nil {
 			return err
+		}
+		if m.sealedRefs {
+			if err := d.releaseSealedRefs(q.ctx, h, m, ids, tenant); err != nil {
+				return err
+			}
 		}
 		for in, idArgs := range inIDs(ids) {
 			res, err := h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q WHERE %q", m.table, m.pk.column)+in, idArgs...)

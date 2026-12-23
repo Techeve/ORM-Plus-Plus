@@ -110,9 +110,43 @@ type model struct {
 	// updateLookups: davon die in Updates beschreibbaren (Feld nicht immutable).
 	lookups       []*field
 	updateLookups []*field
+
+	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
+	// sealedRefs: Löschen leert über setnull Verweise in Verified-Zeilen.
+	sealedRefs bool
 }
 
 func (m *model) tenanted() bool { return !m.opts.tenantFree }
+
+// checksReads: gelesene Zeilen werden geprüft.
+func (m *model) checksReads() bool { return m.opts.verified && !m.opts.sealOnly }
+
+// readColumns sind die Spalten, die eine gelesene Zeile braucht: die Felder,
+// bei Verified auch die Suchindex-Spalten und row_mac.
+func (m *model) readColumns() []string {
+	var cols []string
+	if !m.opts.verified {
+		for _, f := range m.fields {
+			cols = append(cols, f.column)
+		}
+		return cols
+	}
+	for _, c := range m.macCols {
+		cols = append(cols, c.name)
+	}
+	return append(cols, rowMACColumn)
+}
+
+// selectWidth ist die Spaltenzahl von selectList.
+func (m *model) selectWidth() int {
+	switch {
+	case m.kind == kindEventSourced:
+		return len(m.fields) + 2 // id, aggregate_seq
+	case m.opts.verified:
+		return len(m.macCols) + 1 // row_mac
+	}
+	return len(m.fields)
+}
 
 // pkColumn liefert die Primärschlüssel-Spalte — bei ES-Modellen die
 // implizite "id" des Read-Models.
@@ -242,9 +276,23 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		}
 	}
 
+	if mo.verified {
+		r.checkVerifiable(m)
+		m.macCols = compileMACCols(m.fields)
+	}
+
 	r.models[t] = m
 	r.byName[m.name] = m
 	r.ordered = append(r.ordered, m)
+}
+
+func (r *registry) checkVerifiable(m *model) {
+	if m.kind == kindEventSourced {
+		r.errf("%s: orm.Verified geht nur auf CRUD-Modellen", m.name)
+	}
+	if m.fieldByColumn(rowMACColumn) != nil {
+		r.errf("%s: die Spalte %q gehört bei orm.Verified der Engine", m.name, rowMACColumn)
+	}
 }
 
 var (
@@ -509,17 +557,38 @@ func (r *registry) resolve() error {
 	if len(errs) > 0 {
 		return joinErrs(errs)
 	}
+	r.markSealedRefs()
 	for _, m := range r.ordered {
 		m.buildSQL()
 	}
 	return nil
 }
 
+// markSealedRefs: bei welchen Modellen trifft das Löschen über setnull —
+// direkt oder über Kaskaden — ein Verified-Model?
+func (r *registry) markSealedRefs() {
+	for _, m := range r.ordered {
+		m.sealedRefs = false
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, m := range r.ordered {
+			for _, f := range m.fields {
+				nulls := f.refOn == odSetNull && m.opts.verified
+				cascades := f.refOn == odCascade && m.sealedRefs
+				if f.ref != nil && !f.ref.sealedRefs && (nulls || cascades) {
+					f.ref.sealedRefs, changed = true, true
+				}
+			}
+		}
+	}
+}
+
 // buildSQL baut die SQL-Gerüste eines Models genau einmal (bei resolve).
 // Spalten- und Werte-Reihenfolge sind der Vertrag zwischen diesem Cache
 // und prepareWrite: Felder in Deklarationsreihenfolge, dann die
 // Lookup-Index-Spalten, dann tenant_id (falls tenant-gebunden), geo,
-// geo_replicas (falls GeoFlexible).
+// geo_replicas (falls GeoFlexible), zuletzt row_mac (falls Verified).
 func (m *model) buildSQL() {
 	cols := make([]string, len(m.fields))
 	for i, f := range m.fields {
@@ -539,7 +608,7 @@ func (m *model) buildSQL() {
 		m.sqlc.selectList = quoteAll(cols...) + `, "id", "aggregate_seq"`
 		return
 	}
-	m.sqlc.selectList = quoteAll(cols...)
+	m.sqlc.selectList = quoteAll(m.readColumns()...)
 
 	insCols := append([]string{}, cols...)
 	for _, f := range m.lookups {
@@ -551,6 +620,9 @@ func (m *model) buildSQL() {
 	insCols = append(insCols, "geo")
 	if m.opts.geoMode == geoFlexible {
 		insCols = append(insCols, "geo_replicas")
+	}
+	if m.opts.verified {
+		insCols = append(insCols, rowMACColumn)
 	}
 	m.sqlc.insert = insertSQL(m.table, insCols)
 
@@ -583,6 +655,13 @@ func (m *model) buildSQL() {
 		sets = append(sets, fmt.Sprintf("%q = ?", lc))
 		upsertSets = append(upsertSets, fmt.Sprintf("%q = ?", lc))
 		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", lc, lc))
+	}
+	if m.opts.verified {
+		set := fmt.Sprintf("%q = ?", rowMACColumn)
+		sets = append(sets, set)
+		if len(upsertSets) > 0 {
+			upsertSets = append(upsertSets, set)
+		}
 	}
 	u := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(sets, ", "), m.pk.column)
 	if m.tenanted() {
@@ -677,6 +756,10 @@ func (r *registry) checksum() string {
 				// bestehender Modelle ohne lookup bleiben unverändert.
 				b.WriteString(":lookup")
 			}
+		}
+		if m.opts.verified {
+			// Wie bei lookup nur gesetzt; SealOnly ändert die Checksumme nicht.
+			b.WriteString("|verified")
 		}
 		lines = append(lines, b.String())
 	}

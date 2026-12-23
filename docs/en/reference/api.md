@@ -55,6 +55,7 @@ orm.Yugabyte(dsn string)     // distributed; DSN should include the regionally c
 | `orm.AppVersion(v string)` | Application version, recorded in the instance registry (ops view). | `""` |
 | `orm.DefaultSnapshotEvery(n int)` | Global snapshot default for all ES models. | `100` |
 | `orm.EventTypePrefix(p string)` | Prefix for CloudEvents types, e.g. `"de.techeve.dns"`. | module-path based |
+| `orm.Integrity(p KeyProvider)` | Separate key for `orm.Verified()`. | derived from `Encryption` |
 
 **Example — smallest sensible app (SQLite, no geo, no multi-tenant operation):**
 
@@ -223,6 +224,7 @@ Registration happens at startup, before `Migrate`. The registry validates the st
 | Option | Meaning |
 |---|---|
 | `orm.TenantFree()` | Model without a tenant column and without a tenant filter — for **technical tables holding no user data** (configuration, lookup values, job state). Operations work even with a context that has no tenant. Tenant-scoped models remain the default; this option is the documented exception. |
+| `orm.Verified()` | Check value per row: changes made without ORM++ are detected on read (Section 5.6). |
 
 **Composite indexes & constraints** (model options; field names are Go field names):
 
@@ -362,6 +364,36 @@ db, err := orm.Open(orm.Postgres(dsn),
 - **Existing data:** `Migrate` binds older values, repeating this on every start for one day (rolling upgrade). Values that cannot be decrypted are left alone and logged. If an instance that cannot read bound values is still running, `Migrate` waits about a minute and then fails — first bring every instance to a version that reads them. Afterwards you can only go back to a version that reads bound values.
 - **`orm.RequireBound()`:** only this completes the protection; without it the engine keeps accepting old values. Turn it on once existing data is converted: `orm.Encryption(keys, orm.RequireBound())`. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
 - **v1 scope:** `encrypted` works on CRUD models. On event-sourced models (event payloads, snapshots) it is currently rejected at `Migrate` and follows in a later version.
+
+### 5.6 Check value per row (`orm.Verified`)
+
+```go
+orm.Verified(opts ...VerifiedOption) ModelOption
+orm.SealOnly() VerifiedOption        // write the check value, do not require it on read yet
+orm.Integrity(p KeyProvider) OpenOption  // separate key, otherwise derived from orm.Encryption
+
+func (db *DB) SealExisting(ctx context.Context) (int64, error)
+func (db *DB) VerifyIntegrity(ctx context.Context) ([]IntegrityFinding, error)
+
+type IntegrityFinding struct {
+    Model, Tenant, ID string
+    Err               error
+}
+```
+
+Every row of the model carries an HMAC-SHA-256 over table, tenant, primary key and all fields in `row_mac`. A change made without ORM++ makes reading fail with `ErrIntegrity`.
+
+- **Key:** `Integrity`, otherwise derived from the `Encryption` key (HKDF-SHA-256). With neither, `Migrate` fails. At least 32 bytes. The check value carries the key ID; after a rotation old rows stay valid as long as `Key(id)` returns the old key. Switching between derived and separate key invalidates all existing check values.
+- **Reading:** `Get`, `First`, `All`, `Iter` and `Export` check every row. `Count` and `Exists` do not. A copy of the same row in another region (only possible with a topology on PostgreSQL/YugabyteDB) is reported by `Get`, by writes and by `VerifyIntegrity`, but not by `First`, `All` and `Iter`.
+- **Writing:** `Update`, `Upsert` and `UpdateSet` read the existing row with a lock and check it before writing a new check value. `UpdateSet` checks every row and writes in batches. `Delete` does not check the deleted row, but it does check rows whose reference it sets to `NULL`.
+- **Added and removed fields:** rows from before stay valid. In them, a field added later is only valid with the value `Migrate` fills in (`default`, otherwise `NULL` or empty). `FinalizeMigration` then brings the check values of all valid rows to the current set of fields and the current key; invalid rows stay invalid.
+- **Values:** duplicate keys in `json` fields are an error. `UpdateSet` does not accept floating-point values for integer fields.
+- **Not detected:** deleted rows, an older state of the same row put back, changes to `geo`, changes made with knowledge of the key. The database evaluates conditions (`Where`, `OrderBy`) on unchecked values: a row can therefore be missing from a result, but it cannot appear in it with changed content.
+- **Introducing it on an existing table:** `Verified(SealOnly())` with a higher `SchemaVersion` → update all instances, `FinalizeMigration` → `SealExisting` → remove `SealOnly`. Without `SealExisting`, `Migrate` stops before the first change.
+- **`SealExisting`** gives every row without a valid check value a new one and thereby declares its content genuine. Only for models with `SealOnly`, only after a completed migration (otherwise `ErrMigrationPending`), never automatically.
+- **`VerifyIntegrity`** checks all `Verified` tables across all tenants and returns every affected row.
+- **`Import`** computes the check values anew.
+- **Scope:** CRUD models only; rejected on event-sourced models.
 
 ---
 
@@ -839,6 +871,7 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrSchemaDrift` | Models changed without a `SchemaVersion` bump |
 | `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early) |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although `orm.RequireBound()` is set |
+| `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under `WriteHomeOnly` |
 
 ---
