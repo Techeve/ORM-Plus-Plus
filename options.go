@@ -20,6 +20,7 @@ type openOptions struct {
 	eventTypePrefix     string
 	keys                KeyProvider // orm.Encryption
 	requireBound        bool        // orm.RequireBound
+	integrity           KeyProvider // orm.Integrity
 }
 
 // OpenOption konfiguriert Open.
@@ -50,6 +51,12 @@ func EventTypePrefix(p string) OpenOption {
 	return func(o *openOptions) { o.eventTypePrefix = p }
 }
 
+// Integrity setzt einen eigenen Schlüssel für den Verifizierungshash
+// (orm.Verified). Ohne ihn wird er aus orm.Encryption abgeleitet.
+func Integrity(p KeyProvider) OpenOption {
+	return func(o *openOptions) { o.integrity = p }
+}
+
 // --- Model-Modus & -Optionen ---
 
 type modelKind int
@@ -78,6 +85,8 @@ const (
 
 type modelOptions struct {
 	tenantFree   bool
+	verified     bool // orm.Verified
+	sealOnly     bool // orm.SealOnly
 	geoMode      geoMode
 	writeForward bool
 	uniques      [][]string
@@ -97,6 +106,27 @@ type ModelOption func(*modelOptions)
 // für technische Tabellen ohne Nutzerdaten.
 func TenantFree() ModelOption {
 	return func(m *modelOptions) { m.tenantFree = true }
+}
+
+// VerifiedOption konfiguriert Verified.
+type VerifiedOption func(*modelOptions)
+
+// Verified sichert jede Zeile eines CRUD-Models mit einem Verifizierungshash
+// (Spalte row_mac). Fehlt er oder passt er nicht, scheitert das Lesen mit
+// ErrIntegrity. Count und Exists prüfen nicht.
+func Verified(opts ...VerifiedOption) ModelOption {
+	return func(m *modelOptions) {
+		m.verified = true
+		for _, o := range opts {
+			o(m)
+		}
+	}
+}
+
+// SealOnly schreibt den Hash, prüft beim Lesen aber noch nicht: die
+// Einführungsphase, bis SealExisting den Bestand versiegelt hat.
+func SealOnly() VerifiedOption {
+	return func(m *modelOptions) { m.sealOnly = true }
 }
 
 // GeoScoped: genau eine Region pro Datensatz (Default).

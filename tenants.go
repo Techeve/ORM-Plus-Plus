@@ -359,11 +359,8 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 		return err
 	}
 	defer rows.Close()
-	n := len(m.fields)
+	n := m.selectWidth()
 	es := m.kind == kindEventSourced
-	if es {
-		n += 2 // id, aggregate_seq (selectList)
-	}
 	for rows.Next() {
 		raws := make([]any, n)
 		ptrs := make([]any, n)
@@ -371,6 +368,9 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 			ptrs[i] = &raws[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if err := d.checkRead(m, tenant, raws); err != nil {
 			return err
 		}
 		inst := reflect.New(m.goType)

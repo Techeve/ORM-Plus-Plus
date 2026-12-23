@@ -55,6 +55,7 @@ orm.Yugabyte(dsn string)     // verteilt; DSN sollte die regional nahen Endpunkt
 | `orm.AppVersion(v string)` | Version der Anwendung, landet im Instanzregister (Betriebs-Sicht). | `""` |
 | `orm.DefaultSnapshotEvery(n int)` | Globaler Snapshot-Default für alle ES-Modelle. | `100` |
 | `orm.EventTypePrefix(p string)` | Präfix für CloudEvents-Typen, z. B. `"de.techeve.dns"`. | Modulpfad-basiert |
+| `orm.Integrity(p KeyProvider)` | Eigener Schlüssel für `orm.Verified()`. | aus `Encryption` abgeleitet |
 
 **Beispiel — kleinste sinnvolle App (SQLite, kein Geo, kein Tenant-Multibetrieb):**
 
@@ -223,6 +224,7 @@ Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Str
 | Option | Bedeutung |
 |---|---|
 | `orm.TenantFree()` | Model ohne Tenant-Spalte und ohne Tenant-Filter — für **technische Tabellen ohne Nutzerdaten** (Konfiguration, Lookup-Werte, Job-Zustände). Operationen funktionieren auch mit Context ohne Tenant. Tenant-gebundene Modelle bleiben der Default; die Option ist die dokumentierte Ausnahme. |
+| `orm.Verified()` | Prüfwert je Zeile: Änderungen an ORM++ vorbei fallen beim Lesen auf (Abschnitt 5.6). |
 
 **Zusammengesetzte Indizes & Constraints** (Model-Optionen; Feldnamen sind Go-Feldnamen):
 
@@ -362,6 +364,36 @@ db, err := orm.Open(orm.Postgres(dsn),
 - **Bestand:** `Migrate` bindet ältere Werte nachträglich, einen Tag lang bei jedem Start erneut (rollendes Upgrade). Nicht entschlüsselbare Werte bleiben liegen und stehen im Log. Läuft noch eine Instanz, die gebundene Werte nicht lesen kann, wartet `Migrate` rund eine Minute und bricht dann ab — zuerst alle Instanzen auf eine Version bringen, die sie liest. Zurück geht es danach nur noch auf eine Version, die gebundene Werte liest.
 - **`orm.RequireBound()`:** Erst damit ist der Schutz vollständig, sonst nimmt die Engine alte Werte weiterhin an. Einschalten, sobald der Bestand umgestellt ist: `orm.Encryption(keys, orm.RequireBound())`. Fehlt noch etwas, meldet `Migrate` `ErrUnboundCiphertext`.
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen (Event-Payloads, Snapshots) wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
+
+### 5.6 Prüfwert je Zeile (`orm.Verified`)
+
+```go
+orm.Verified(opts ...VerifiedOption) ModelOption
+orm.SealOnly() VerifiedOption        // Prüfwert schreiben, beim Lesen noch nicht verlangen
+orm.Integrity(p KeyProvider) OpenOption  // eigener Schlüssel, sonst aus orm.Encryption abgeleitet
+
+func (db *DB) SealExisting(ctx context.Context) (int64, error)
+func (db *DB) VerifyIntegrity(ctx context.Context) ([]IntegrityFinding, error)
+
+type IntegrityFinding struct {
+    Model, Tenant, ID string
+    Err               error
+}
+```
+
+Jede Zeile des Models trägt in `row_mac` einen HMAC-SHA-256 über Tabelle, Tenant, Primärschlüssel und alle Felder. Eine Änderung an ORM++ vorbei führt beim Lesen zu `ErrIntegrity`.
+
+- **Schlüssel:** `Integrity`, sonst aus dem Schlüssel von `Encryption` abgeleitet (HKDF-SHA-256). Fehlt beides, schlägt `Migrate` fehl. Mindestens 32 Bytes. Der Prüfwert trägt die Key-ID, alte Zeilen bleiben nach einer Rotation gültig, solange `Key(id)` den alten Schlüssel liefert. Ein Wechsel zwischen abgeleitetem und eigenem Schlüssel macht alle vorhandenen Prüfwerte ungültig.
+- **Lesen:** `Get`, `First`, `All`, `Iter` und `Export` prüfen jede Zeile. `Count` und `Exists` prüfen nicht. Eine Kopie derselben Zeile in einer anderen Region (nur mit Topologie auf PostgreSQL/YugabyteDB möglich) melden `Get`, das Schreiben und `VerifyIntegrity`, nicht aber `First`, `All` und `Iter`.
+- **Schreiben:** `Update`, `Upsert` und `UpdateSet` lesen die vorhandene Zeile gesperrt und prüfen sie, bevor sie einen neuen Prüfwert schreiben. `UpdateSet` prüft dabei jede Zeile und schreibt in Stapeln. `Delete` prüft die gelöschte Zeile nicht, wohl aber Zeilen, deren Verweis es auf `NULL` setzt.
+- **Neue und entfernte Felder:** Zeilen aus der Zeit davor bleiben gültig. Ein nachträglich ergänztes Feld gilt in ihnen nur mit dem Wert, den `Migrate` einträgt (`default`, sonst `NULL` oder leer). `FinalizeMigration` bringt danach die Prüfwerte aller gültigen Zeilen auf den aktuellen Feldsatz und Schlüssel; ungültige bleiben ungültig.
+- **Werte:** In `json`-Feldern sind doppelte Schlüssel ein Fehler. `UpdateSet` nimmt für Ganzzahlfelder keine Fließzahlen an.
+- **Nicht erkannt:** gelöschte Zeilen, ein zurückgespielter älterer Stand derselben Zeile, Änderungen an `geo`, Eingriffe mit Kenntnis des Schlüssels. Bedingungen (`Where`, `OrderBy`) wertet die Datenbank auf ungeprüften Werten aus: Eine Zeile kann dadurch in einem Ergebnis fehlen, aber nicht verändert darin stehen.
+- **Einführung bei bestehender Tabelle:** `Verified(SealOnly())` mit höherer `SchemaVersion` → alle Instanzen aktualisieren, `FinalizeMigration` → `SealExisting` → `SealOnly` entfernen. Ohne `SealExisting` bricht `Migrate` vor der ersten Änderung ab.
+- **`SealExisting`** versieht alle Zeilen ohne gültigen Prüfwert mit einem neuen und erklärt damit ihren Inhalt für echt. Nur für Modelle mit `SealOnly`, nur nach abgeschlossener Migration (sonst `ErrMigrationPending`), nie automatisch.
+- **`VerifyIntegrity`** prüft alle `Verified`-Tabellen über alle Tenants und liefert jede betroffene Zeile.
+- **`Import`** berechnet die Prüfwerte neu.
+- **Umfang:** nur CRUD-Modelle; auf EventSourced-Modellen abgelehnt.
 
 ---
 
@@ -849,6 +881,7 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrSchemaDrift` | Modelle geändert ohne `SchemaVersion`-Erhöhung |
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh) |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl `orm.RequireBound()` gesetzt ist |
+| `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei `WriteHomeOnly` |
 
 ---

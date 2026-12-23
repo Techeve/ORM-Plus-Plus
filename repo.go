@@ -90,7 +90,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 	}
 	cell := r.m.cell(tenant, pk.Interface().(ID).String())
 
-	vals := make([]any, 0, len(r.m.fields)+3)
+	vals := make([]any, 0, len(r.m.fields)+len(r.m.lookups)+4)
 	for _, f := range r.m.fields {
 		fv := rv.FieldByIndex(f.index)
 
@@ -140,6 +140,13 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			return nil, err
 		}
 		vals = append(vals, reps)
+	}
+	if r.m.opts.verified {
+		mac, err := d.sealValues(r.m, cell, vals)
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, mac)
 	}
 	return vals, nil
 }
@@ -345,6 +352,10 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	if len(list) == 0 {
 		return nil, ErrNotFound
 	}
+	// Mehrere Geo-Partitionen: welche Zeile gälte, wäre Zufall.
+	if len(list) > 1 && r.m.checksReads() {
+		return nil, integrityError(r.m, id.String(), "Primärschlüssel kommt mehrfach vor")
+	}
 	return list[0], nil
 }
 
@@ -404,16 +415,18 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 		vals = append(vals, v)
 	}
 
+	if err := r.checkUniques(ctx, e, tenant); err != nil {
+		return err
+	}
+	if r.m.opts.verified {
+		return r.updateSealed(ctx, rv, tenant, vals, oldVersion)
+	}
 	vals = append(vals, pk.String())
 	if r.m.tenanted() {
 		vals = append(vals, tenant.String())
 	}
 	if r.m.version != nil {
 		vals = append(vals, oldVersion)
-	}
-
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
-		return err
 	}
 	update, vals := r.h.db().scopeToHome(ctx, r.m, r.m.sqlc.update, vals)
 	res, err := r.h.q().ExecContext(ctx, update, vals...)
@@ -484,6 +497,9 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	}
 	d := r.h.db()
 	rv := reflect.ValueOf(e).Elem()
+	if r.m.opts.verified {
+		return r.upsertSealed(ctx, rv, tenant, vals)
+	}
 	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
 		upsert := func() error {
 			hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, vals)
@@ -547,9 +563,25 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
 	del := func(h Handle) error {
 		ids := []string{id.String()}
+		if r.m.sealedRefs {
+			// Nur was der Aufruf wirklich löscht, darf Verweise verlieren.
+			where, whereArgs := d.pkScope(ctx, r.m, id.String(), tenant)
+			locked, err := d.lockRows(ctx, h, r.m, where, whereArgs)
+			if err != nil {
+				return err
+			}
+			if len(locked) == 0 {
+				return ErrNotFound
+			}
+		}
 		// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
 		if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
 			return err
+		}
+		if r.m.sealedRefs {
+			if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
+				return err
+			}
 		}
 		res, err := h.q().ExecContext(ctx, deleteSQL, args...)
 		if err != nil {
@@ -560,8 +592,8 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		}
 		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
-	if d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
-		return inTransaction(ctx, r.h, del)
+	if r.m.sealedRefs || d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
+		return deleteTx(ctx, r.h, r.m, del)
 	}
 	return del(r.h)
 }
@@ -628,6 +660,13 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 		for _, f := range by.fields {
 			if f.ref != m || f.refOn == odRestrict {
 				continue
+			}
+			// Vor dem Löschen ist schon geprüft; hier folgen neu dazugekommene
+			// Zeilen. Ungültige leert die Anweisung darunter ohne neuen Hash.
+			if f.refOn == odSetNull && by.opts.verified {
+				if err := d.nullSealed(ctx, h, by, f, ids, func(*sealedRow) bool { return true }); err != nil {
+					return err
+				}
 			}
 			for in, args := range inIDs(ids) {
 				if f.refOn == odCascade {

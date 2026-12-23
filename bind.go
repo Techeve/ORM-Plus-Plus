@@ -124,14 +124,14 @@ func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, er
 		if next == "" {
 			break
 		}
-		changed, err := d.applyRowUpdates(ctx, m, updates, nil)
+		changed, unsealed, err := d.applyRowUpdates(ctx, m, updates, nil)
 		if err != nil {
 			return false, err
 		}
 		if changed {
 			continue // Stapel mit dem neuen Stand noch einmal lesen
 		}
-		broken += skipped
+		broken += skipped + unsealed
 		last = next
 	}
 	if broken > 0 {
@@ -179,7 +179,7 @@ func (d *DB) readUnbound(ctx context.Context, m *model, fields []*field, query s
 			u.set(f.column, bound)
 			u.expect(f.column, blobs[i])
 		}
-		if len(u.sets) > 0 {
+		if len(u.cols) > 0 {
 			updates = append(updates, u)
 		}
 	}

@@ -2,6 +2,7 @@ package orm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -48,14 +49,14 @@ var errRowChanged = errors.New("orm: Zeile wurde inzwischen geändert")
 // Anwendung schreibt während einer Umstellung weiter.
 type rowUpdate struct {
 	pk    string
-	sets  []string
+	cols  []string // neu zu schreibende Spalten, je mit args
 	args  []any
 	conds []string
 	olds  []any
 }
 
 func (u *rowUpdate) set(column string, v any) {
-	u.sets, u.args = append(u.sets, fmt.Sprintf("%q = ?", column)), append(u.args, v)
+	u.cols, u.args = append(u.cols, column), append(u.args, v)
 }
 
 func (u *rowUpdate) expect(column string, old any) {
@@ -64,30 +65,57 @@ func (u *rowUpdate) expect(column string, old any) {
 
 // applyRowUpdates schreibt einen Stapel samt also in einer Transaktion.
 // changed: eine Zeile hat sich inzwischen geändert, geschrieben ist nichts.
-func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate, also func(Tx) error) (changed bool, err error) {
+// skipped: Verified-Zeilen, deren Hash-Schlüssel fehlt; cause nennt die erste.
+func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate, also func(tx Tx, cause error) error) (changed bool, skipped int, err error) {
+	var cause error
 	err = d.Tx(ctx, func(tx Tx) error {
+		skipped, cause = 0, nil // die Tx kann wiederholt werden
 		for _, u := range updates {
-			stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
-				m.table, strings.Join(u.sets, ", "), m.pk.column) + strings.Join(u.conds, "")
-			res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
-			if err != nil {
-				return err
+			if m.opts.verified {
+				err := d.resealUpdate(ctx, tx, m, &u)
+				if errors.Is(err, errNoMACKey) {
+					skipped, cause = skipped+1, cmp.Or(cause, err)
+					continue
+				}
+				if err != nil {
+					return err
+				}
 			}
-			if n, err := res.RowsAffected(); err != nil {
+			if err := u.exec(ctx, tx, m); err != nil {
 				return err
-			} else if n == 0 {
-				return errRowChanged
 			}
 		}
 		if also == nil {
 			return nil
 		}
-		return also(tx)
+		return also(tx, cause)
 	})
 	if errors.Is(err, errRowChanged) {
-		return true, nil
+		return true, 0, nil
 	}
-	return false, err
+	if err == nil {
+		warnSkipped(m, skipped, cause)
+	}
+	return false, skipped, err
+}
+
+func (u rowUpdate) exec(ctx context.Context, tx Tx, m *model) error {
+	sets := make([]string, len(u.cols))
+	for i, c := range u.cols {
+		sets[i] = fmt.Sprintf("%q = ?", c)
+	}
+	stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
+		m.table, strings.Join(sets, ", "), m.pk.column) + strings.Join(u.conds, "")
+	res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errRowChanged
+	}
+	return nil
 }
 
 // compiledEncrypt ist ein ausführbarer EncryptFields-Schritt.
@@ -230,7 +258,7 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						rows.Close()
 						return fmt.Errorf("orm: EncryptFields: %s.%s: unerwarteter Typ %T", m.name, f.name, raw)
 					}
-					before := len(u.sets)
+					before := len(u.cols)
 					plain, already := blob, false
 					if looksEncrypted(blob) {
 						// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
@@ -266,11 +294,11 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 							u.set(f.lookupColumn(), lk)
 						}
 					}
-					if len(u.sets) > before {
+					if len(u.cols) > before {
 						u.expect(f.column, raw)
 					}
 				}
-				if len(u.sets) > 0 {
+				if len(u.cols) > 0 {
 					updates = append(updates, u)
 				}
 			}
@@ -283,7 +311,10 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 			break
 		}
 		started := nowUTC()
-		changed, err := d.applyRowUpdates(ctx, m, updates, func(tx Tx) error {
+		changed, _, err := d.applyRowUpdates(ctx, m, updates, func(tx Tx, cause error) error {
+			if cause != nil {
+				return cause // sonst bliebe Klartext zurück
+			}
 			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done+int64(n), "running")
 		})
 		if changed {

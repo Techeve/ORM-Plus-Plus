@@ -108,11 +108,15 @@ func (d *DB) compileReplace(rs *replaceStep) (*compiledReplace, error) {
 	// TenantFree-Models hat keine tenant_id-Spalte — sie tenant-gebunden zu
 	// lesen würde den Backfill brechen.
 	tmp := newRegistry()
-	if newM.tenanted() {
-		register(tmp, rs.oldType, CRUD())
-	} else {
-		register(tmp, rs.oldType, CRUD(), TenantFree())
+	var opts []ModelOption
+	if !newM.tenanted() {
+		opts = append(opts, TenantFree())
 	}
+	// Ein prüfendes Ziel nimmt nur aus einer geprüften Quelle.
+	if newM.checksReads() {
+		opts = append(opts, Verified())
+	}
+	register(tmp, rs.oldType, CRUD(), opts...)
 	if len(tmp.errs) > 0 {
 		return nil, fmt.Errorf("orm: ReplaceModel: Alt-Struct %s: %w", rs.oldType.Name(), joinErrs(tmp.errs))
 	}

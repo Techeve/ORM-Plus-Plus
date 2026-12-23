@@ -292,14 +292,21 @@ func (m *model) rawCell(tenant ID, raws []any) cellRef {
 	return m.cell(tenant, pk)
 }
 
+// checkRead prüft eine gelesene Zeile vor dem Entschlüsseln und Dekodieren.
+func (d *DB) checkRead(m *model, tenant ID, raws []any) error {
+	if !m.checksReads() {
+		return nil
+	}
+	pk, _ := rawString(raws[m.pkPos])
+	_, err := d.verifyRow(m, m.cell(tenant, pk), raws)
+	return err
+}
+
 // scanModelRows liest alle Zeilen eines *sql.Rows in Model-Instanzen.
 // Die Scan-Puffer werden über die Zeilen hinweg wiederverwendet.
 func scanModelRows[T any](h Handle, m *model, tenant ID, rows *sql.Rows) ([]*T, error) {
 	defer rows.Close()
-	n := len(m.fields)
-	if m.kind == kindEventSourced {
-		n += 2 // id, aggregate_seq (siehe selectList)
-	}
+	n := m.selectWidth()
 	raws := make([]any, n)
 	ptrs := make([]any, n)
 	for i := range raws {
@@ -317,10 +324,7 @@ func scanModelRows[T any](h Handle, m *model, tenant ID, rows *sql.Rows) ([]*T, 
 }
 
 func scanModelRow[T any](h Handle, m *model, tenant ID, rows *sql.Rows) (*T, error) {
-	n := len(m.fields)
-	if m.kind == kindEventSourced {
-		n += 2
-	}
+	n := m.selectWidth()
 	raws := make([]any, n)
 	ptrs := make([]any, n)
 	for i := range raws {
@@ -331,6 +335,9 @@ func scanModelRow[T any](h Handle, m *model, tenant ID, rows *sql.Rows) (*T, err
 
 func scanModelRowInto[T any](h Handle, m *model, tenant ID, rows *sql.Rows, raws, ptrs []any) (*T, error) {
 	if err := rows.Scan(ptrs...); err != nil {
+		return nil, err
+	}
+	if err := h.db().checkRead(m, tenant, raws); err != nil {
 		return nil, err
 	}
 	e := new(T)

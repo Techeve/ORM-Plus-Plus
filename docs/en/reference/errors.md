@@ -29,4 +29,5 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrSchemaDrift` | Models changed without a SchemaVersion bump |
 | `orm.ErrMigrationPending` | Operation requires a completed migration |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although RequireBound is set |
+| `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under WriteHomeOnly |

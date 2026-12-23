@@ -2,7 +2,7 @@
 title: Workers & cluster operation
 description: StartWorkers, deployment patterns, failure behaviour.
 sidebar:
-  order: 8
+  order: 9
 ---
 
 ## Start workers

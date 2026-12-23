@@ -273,23 +273,26 @@ type oldRow struct {
 	geo    string
 }
 
-// rawScopedCell: wie rawCell, wenn tenant_id hinter den Feldern mitgelesen ist.
+// rawScopedCell liefert die Stelle einer Zeile, wenn tenant_id hinter den
+// gelesenen Spalten mitgelesen ist.
 func (m *model) rawScopedCell(raws []any) (cellRef, error) {
 	var tenant ID
 	if m.tenanted() {
-		if err := tenant.Scan(raws[len(m.fields)]); err != nil {
+		if err := tenant.Scan(raws[m.selectWidth()]); err != nil {
 			return cellRef{}, err
 		}
 	}
-	return m.rawCell(tenant, raws), nil
+	pk, _ := rawString(raws[m.pkPos])
+	c := m.cell(tenant, pk)
+	if m.opts.verified && m.tenanted() {
+		c.tenant, _ = rawString(raws[m.selectWidth()]) // wie versiegelt, nicht normalisiert
+	}
+	return c, nil
 }
 
 // queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert).
 func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int) ([]oldRow, error) {
-	sel := make([]string, 0, len(m.fields)+2)
-	for _, f := range m.fields {
-		sel = append(sel, f.column)
-	}
+	sel := m.readColumns()
 	if m.tenanted() {
 		sel = append(sel, "tenant_id")
 	}
@@ -318,13 +321,20 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		if err != nil {
 			return nil, err
 		}
+		// Alt-Struct einer Verified-Quelle: ungeprüft bekäme ein veränderter
+		// Wert in der neuen Tabelle einen gültigen Hash.
+		if m.opts.verified {
+			if _, err := d.verifyRow(m, cell, raws); err != nil {
+				return nil, err
+			}
+		}
 		for i, f := range m.fields {
 			if err := decodeField(d, f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
 				return nil, err
 			}
 		}
 		r := oldRow{ptr: inst.Interface(), pk: rv.FieldByIndex(m.pk.index).Interface().(ID).String()}
-		i := len(m.fields)
+		i := m.selectWidth()
 		if m.tenanted() {
 			r.tenant, _ = rawString(raws[i])
 			i++
@@ -392,6 +402,14 @@ func (d *DB) transformAndUpsert(ctx context.Context, q queryer, cr *compiledRepl
 	}
 	cols = append(cols, "geo")
 	vals = append(vals, r.geo)
+	if m.opts.verified {
+		mac, err := d.sealValues(m, cell, vals)
+		if err != nil {
+			return err
+		}
+		cols = append(cols, rowMACColumn)
+		vals = append(vals, mac)
+	}
 
 	var updates []string
 	for _, c := range cols {
@@ -555,9 +573,7 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool) error {
 
 func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string) error {
 	if op == "delete" {
-		_, err := d.q().ExecContext(ctx,
-			fmt.Sprintf("DELETE FROM %q WHERE %q = ?", cr.newM.table, cr.newM.pk.column), pk)
-		return err
+		return d.deleteReplaced(ctx, cr.newM, pk)
 	}
 	cond := fmt.Sprintf("WHERE %q = ?", cr.oldM.pk.column)
 	rows, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, []any{pk}, 1)
@@ -566,9 +582,7 @@ func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string
 	}
 	if len(rows) == 0 {
 		// Zeile inzwischen gelöscht — Delete nachziehen.
-		_, err := d.q().ExecContext(ctx,
-			fmt.Sprintf("DELETE FROM %q WHERE %q = ?", cr.newM.table, cr.newM.pk.column), pk)
-		return err
+		return d.deleteReplaced(ctx, cr.newM, pk)
 	}
 	return d.transformAndUpsert(ctx, d.q(), cr, rows[0])
 }
@@ -623,6 +637,9 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 		return err
 	}
 	if err := d.dropRemovedDeprecated(ctx); err != nil {
+		return err
+	}
+	if err := d.refreshSeals(ctx); err != nil {
 		return err
 	}
 

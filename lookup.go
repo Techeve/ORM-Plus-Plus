@@ -33,10 +33,19 @@ func (f *field) lookupColumn() string { return f.column + lookupSuffix }
 // Gleichheit gilt case-insensitiv und ohne Randleerraum.
 func normalizeLookup(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
+// deriveKey: HKDF-SHA-256 (RFC 5869, ein Block) mit leerem Salt —
+// Extract: PRK = HMAC(0^32, key), Expand: OKM = HMAC(PRK, info || 0x01).
+func deriveKey(key []byte, info string) []byte {
+	extract := hmac.New(sha256.New, make([]byte, sha256.Size))
+	extract.Write(key)
+	expand := hmac.New(sha256.New, extract.Sum(nil))
+	expand.Write([]byte(info))
+	expand.Write([]byte{0x01})
+	return expand.Sum(nil)
+}
+
 // lookupIndexKey leitet den Index-Schlüssel aus dem aktuellen
-// Hauptschlüssel ab: HKDF-SHA-256 (RFC 5869, ein Block) mit leerem Salt
-// und lookupInfo als Info — Extract: PRK = HMAC(0^32, key),
-// Expand: OKM = HMAC(PRK, info || 0x01).
+// Hauptschlüssel ab, mit lookupInfo als Ableitungs-Kennung.
 func lookupIndexKey(p KeyProvider) ([]byte, error) {
 	if p == nil {
 		return nil, fmt.Errorf("orm: lookup-Feld ohne Encryption-Provider")
@@ -45,13 +54,7 @@ func lookupIndexKey(p KeyProvider) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	extract := hmac.New(sha256.New, make([]byte, sha256.Size))
-	extract.Write(key)
-	prk := extract.Sum(nil)
-	expand := hmac.New(sha256.New, prk)
-	expand.Write([]byte(lookupInfo))
-	expand.Write([]byte{0x01})
-	return expand.Sum(nil), nil
+	return deriveKey(key, lookupInfo), nil
 }
 
 // lookupHash berechnet den Index-Wert eines Klartexts. Leere (normalisierte)

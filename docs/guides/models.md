@@ -93,3 +93,7 @@ Ziel ist `TenantFree` oder `GeoGlobal`-Stammdaten). `ondelete`:
 ## Feld-Verschlüsselung
 
 Siehe [Verschlüsselung](/guides/encryption/).
+
+## Schutz vor Veränderung
+
+Siehe [Zeilen gegen Veränderung schützen](/guides/integrity/).

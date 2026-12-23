@@ -93,3 +93,7 @@ target is `TenantFree` or `GeoGlobal` master data). `ondelete`:
 ## Field encryption
 
 See [Encryption](/en/guides/encryption/).
+
+## Protection against tampering
+
+See [Protect rows against tampering](/en/guides/integrity/).

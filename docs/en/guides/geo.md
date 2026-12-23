@@ -2,7 +2,7 @@
 title: Geo-partitioning
 description: Topology, geo modes, replicas, locality-preferred reads.
 sidebar:
-  order: 7
+  order: 8
 ---
 
 The topology describes **which regions the cluster has**. It is cluster state,
