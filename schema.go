@@ -221,7 +221,7 @@ func createTableSQL(d *DB, m *model) []string {
 	} else {
 		stmts = append(stmts, create)
 	}
-	return append(stmts, indexStmts(m, part)...)
+	return append(stmts, createIndexSQL(modelIndexes(m, part))...)
 }
 
 // addMissingIndexes legt nachträglich deklarierte Indizes auf bestehenden
@@ -233,7 +233,7 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, stmt := range indexStmts(m, part) {
+		for _, stmt := range createIndexSQL(modelIndexes(m, part)) {
 			stmt = strings.Replace(stmt, "INDEX ", "INDEX IF NOT EXISTS ", 1)
 			if err := d.execDDL(ctx, stmt); err != nil {
 				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), stmt)
@@ -241,36 +241,6 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-// indexStmts erzeugt die Index-DDL eines Models (Tags + Model-Optionen).
-// Auf partitionierten Tabellen müssen Unique-Indizes den Partitionsschlüssel
-// enthalten — physisch gilt Eindeutigkeit dann pro Geo; global prüft die
-// Engine vor dem Schreiben (checkUniques).
-func indexStmts(m *model, part bool) []string {
-	var stmts []string
-	for _, f := range m.fields {
-		switch {
-		case f.lookup:
-			// unique wie index laufen über die Blind-Index-Spalte —
-			// die Ciphertext-Spalte selbst bleibt indexfrei.
-			stmts = append(stmts, lookupIndexSQL(m, f, part))
-		case f.unique:
-			stmts = append(stmts, uniqueIndexSQL(m, []string{f.column}, part))
-		case f.indexed:
-			stmts = append(stmts, fmt.Sprintf("CREATE INDEX %q ON %q (%s)",
-				fmt.Sprintf("ix_%s_%s", m.table, f.column), m.table, quoteAll(f.column)))
-		}
-	}
-	for _, set := range m.opts.uniques {
-		stmts = append(stmts, uniqueIndexSQL(m, columnsOf(m, set), part))
-	}
-	for _, set := range m.opts.indexes {
-		cols := columnsOf(m, set)
-		stmts = append(stmts, fmt.Sprintf("CREATE INDEX %q ON %q (%s)",
-			fmt.Sprintf("ix_%s_%s", m.table, strings.Join(cols, "_")), m.table, quoteAll(cols...)))
-	}
-	return stmts
 }
 
 // esReadModelSQL erzeugt das Read-Model eines ES-Models: implizite "id" als
@@ -303,7 +273,7 @@ func esReadModelSQL(d *DB, m *model) []string {
 	} else {
 		stmts = append(stmts, create)
 	}
-	return append(stmts, indexStmts(m, part)...)
+	return append(stmts, createIndexSQL(modelIndexes(m, part))...)
 }
 
 func esColumnDDL(dial dialect, f *field) string {
@@ -338,8 +308,7 @@ func esEventsSQL(dial dialect, m *model, regions []regionPlacement) []string {
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, part)}
 	stmts = append(stmts, dial.partitionSQL(t, regions)...)
-	return append(stmts,
-		fmt.Sprintf("CREATE UNIQUE INDEX %q ON %q (%s)", "ux_"+t+"_geo_seq", t, quoteAll("geo", "seq")))
+	return append(stmts, eventIndexes(m)[0].createSQL())
 }
 
 // esArchiveSQL erzeugt die Archiv-Nebentabelle: gleiche Spalten wie der
@@ -373,8 +342,7 @@ func esArchiveSQL(d *DB, m *model) []string {
 	if d.partModel(m) {
 		stmts = append(stmts, dial.partitionSQL(t, d.regionPlacements())...)
 	}
-	return append(stmts,
-		fmt.Sprintf("CREATE INDEX %q ON %q (%s)", "ix_"+t+"_geo_seq", t, quoteAll("geo", "seq")))
+	return append(stmts, eventIndexes(m)[1].createSQL())
 }
 
 // esSnapshotsSQL erzeugt die Snapshot-Tabelle eines ES-Models. Nicht
@@ -405,55 +373,6 @@ func esSnapshotsSQL(d *DB, m *model) []string {
 		stmts = append(stmts, dial.partitionSQL(t, d.regionPlacements())...)
 	}
 	return stmts
-}
-
-// uniqueIndexSQL bezieht tenant_id automatisch ein: Eindeutigkeit gilt pro
-// Tenant. Auf partitionierten Tabellen zusätzlich geo (Pflicht des
-// Partitionsschlüssels) — die tenant-globale Eindeutigkeit sichert dort
-// checkUniques vor dem Schreiben.
-func uniqueIndexSQL(m *model, cols []string, part bool) string {
-	full := cols
-	if m.tenanted() {
-		full = append([]string{"tenant_id"}, cols...)
-	}
-	if part {
-		full = append(append([]string{}, full...), "geo")
-	}
-	return fmt.Sprintf("CREATE UNIQUE INDEX %q ON %q (%s)",
-		fmt.Sprintf("ux_%s_%s", m.table, strings.Join(cols, "_")), m.table, quoteAll(full...))
-}
-
-// lookupIndexSQL erzeugt die Index-DDL einer Blind-Index-Spalte.
-func lookupIndexSQL(m *model, f *field, part bool) string {
-	lc := f.lookupColumn()
-	if f.unique {
-		full := []string{lc}
-		if m.tenanted() {
-			full = append([]string{"tenant_id"}, full...)
-		}
-		if part {
-			full = append(full, "geo")
-		}
-		return fmt.Sprintf("CREATE UNIQUE INDEX %q ON %q (%s)",
-			fmt.Sprintf("ux_%s_%s", m.table, lc), m.table, quoteAll(full...))
-	}
-	return fmt.Sprintf("CREATE INDEX %q ON %q (%s)",
-		fmt.Sprintf("ix_%s_%s", m.table, lc), m.table, quoteAll(lc))
-}
-
-// columnsOf bildet Feldnamen auf ihre Query-Spalten ab — bei lookup-Feldern
-// die Index-Spalte (Model-Uniques/-Indizes vergleichen den Blind-Index).
-func columnsOf(m *model, fieldNames []string) []string {
-	cols := make([]string, len(fieldNames))
-	for i, fn := range fieldNames {
-		f := m.fieldByName(fn)
-		if f.lookup {
-			cols[i] = f.lookupColumn()
-		} else {
-			cols[i] = f.column
-		}
-	}
-	return cols
 }
 
 func quoteAll(cols ...string) string {

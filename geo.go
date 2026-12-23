@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -436,26 +435,13 @@ func (d *DB) setAsidePartitioned(ctx context.Context, table, old string) error {
 	return d.execDDL(ctx, fmt.Sprintf(`ALTER TABLE %q RENAME TO %q`, table, old))
 }
 
-var indexNameRE = regexp.MustCompile(`CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?"([^"]+)"`)
-
-// declaredIndexNames nennt die Indizes, die ein Model auf seiner Tabelle trägt.
-func declaredIndexNames(m *model) []string {
-	var names []string
-	for _, stmt := range indexStmts(m, false) {
-		if g := indexNameRE.FindStringSubmatch(stmt); g != nil {
-			names = append(names, g[1])
-		}
-	}
-	return names
-}
-
 // renameDeclaredIndexesAside benennt die deklarierten Indizes beiseite, auch
 // wenn tableIndexes sie nicht liefert (YugabyteDB listet die Indizes einer
 // partitionierten Tabelle nicht auf). Sonst hielte "existiert bereits" die
 // Neuanlage für erledigt, und mit der Alt-Tabelle verschwände der Index.
 func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
-	for _, ix := range declaredIndexNames(m) {
-		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix, ix+"_vorglobal")); err != nil {
+	for _, ix := range modelIndexes(m, false) {
+		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix.name, ix.name+"_vorglobal")); err != nil {
 			return err
 		}
 	}
@@ -471,10 +457,8 @@ func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
 // angelegt (höchstens zwei Minuten).
 func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 	stmts := map[string]string{}
-	for _, stmt := range indexStmts(m, false) {
-		if g := indexNameRE.FindStringSubmatch(stmt); g != nil {
-			stmts[g[1]] = stmt
-		}
+	for _, ix := range modelIndexes(m, false) {
+		stmts[ix.name] = ix.createSQL()
 	}
 	waited := map[string]int{}
 	for range 240 {

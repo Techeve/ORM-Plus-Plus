@@ -270,9 +270,9 @@ func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
 	db, _ := globalTestDB(t, newTestStore(t), true, 1)
 	m := db.reg.models[reflect.TypeFor[GeoFirma]()]
 	stmts := map[string]string{}
-	for _, stmt := range indexStmts(m, false) {
-		if g := indexNameRE.FindStringSubmatch(stmt); g != nil && strings.Contains(stmt, "UNIQUE") {
-			stmts[g[1]] = stmt
+	for _, ix := range modelIndexes(m, false) {
+		if ix.unique {
+			stmts[ix.name] = ix.createSQL()
 		}
 	}
 	if len(stmts) != 1 {
