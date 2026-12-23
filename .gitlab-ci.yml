@@ -5,6 +5,15 @@ stages:
   - release
   - maintenance
 
+# Ist zu einem Feature-Branch ein MR offen, prüft nur dessen Pipeline, sonst
+# liefe jeder Push doppelt. Der Default-Branch ist ausgenommen: Ein offener MR
+# nach main würde dort die Veröffentlichung der Doku unterdrücken.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - when: always
+
 default:
   tags:
     - docker
@@ -87,10 +96,10 @@ test-yugabyte:
   # hinterlassen. Schlaegt stattdessen der Runner zu, endet der Job
   # wortlos — genau ohne die Diagnose, die man dann braucht.
   timeout: 28m
-  # Acht Teile: am Stueck dauert die Suite rund 50 Minuten, und die Runner
+  # Zwoelf Teile: am Stueck dauert die Suite rund eine Stunde, und die Runner
   # schwanken bis zum 2,5-Fachen. Jeder Teil soll auch auf dem langsamsten
-  # deutlich unter dem Limit bleiben.
-  parallel: 8
+  # deutlich unter dem Limit bleiben; mit acht fehlte dort keine Minute.
+  parallel: 12
   <<: *go-cache
   services:
     - name: yugabytedb/yugabyte:2025.2.4.0-b122
