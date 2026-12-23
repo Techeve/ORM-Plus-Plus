@@ -395,7 +395,7 @@ func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 //
 // Bricht die Datenbank die Transaktion wegen eines Schreibkonflikts oder
 // Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
-// fünfmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
+// zehnmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
 // außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
 // gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {

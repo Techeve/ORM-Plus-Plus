@@ -16,8 +16,9 @@ import (
 // 40P01. Beides sagt "noch einmal versuchen" — das übernimmt ORM++, damit
 // die Anwendung keinen 500er daraus macht.
 const (
-	retryAttempts = 5 // Versuche insgesamt, der erste eingerechnet
-	retryBackoff  = 10 * time.Millisecond
+	retryAttempts   = 10 // Versuche insgesamt, der erste eingerechnet
+	retryBackoff    = 10 * time.Millisecond
+	retryBackoffMax = 160 * time.Millisecond
 )
 
 // isRetryable erkennt Serialisierungs- und Deadlock-Abbrüche am SQLSTATE
@@ -36,7 +37,7 @@ func retryConflicts(ctx context.Context, op func() error) error {
 		if err == nil || !isRetryable(err) || attempt >= retryAttempts {
 			return err
 		}
-		wait := retryBackoff << (attempt - 1)
+		wait := min(retryBackoff<<(attempt-1), retryBackoffMax)
 		wait = wait/2 + rand.N(wait/2+1)
 		select {
 		case <-ctx.Done():

@@ -647,7 +647,7 @@ Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` gibt es nicht: ein
 
 **Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
 eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
-Commit), führt `Tx` den Rückruf bis zu fünfmal mit wachsender Wartezeit und
+Commit), führt `Tx` den Rückruf bis zu zehnmal mit wachsender Wartezeit und
 Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
 deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
 gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb

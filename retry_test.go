@@ -47,14 +47,14 @@ func TestTxWiederholtBeiSerialisierungsfehler(t *testing.T) {
 	}
 }
 
-func TestTxGibtNachFuenfVersuchenAuf(t *testing.T) {
+func TestTxGibtNachZehnVersuchenAuf(t *testing.T) {
 	t.Parallel()
 	db, ctx := testDB(t)
 	var calls int
 	err := db.Tx(ctx, func(Tx) error { calls++; return pgFehler("40001") })
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || calls != 5 {
-		t.Fatalf("Tx: err=%v, Aufrufe=%d, erwartet 5 und den Konfliktfehler", err, calls)
+	if !errors.As(err, &pgErr) || calls != 10 {
+		t.Fatalf("Tx: err=%v, Aufrufe=%d, erwartet 10 und den Konfliktfehler", err, calls)
 	}
 }
 

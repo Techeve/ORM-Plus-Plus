@@ -32,7 +32,7 @@ func TestSiegelGleichzeitigesUpdate(t *testing.T) {
 	x := neuesSiegel("x")
 	x.Zahl = 0
 	mussEinfuegen(t, db, ctx, x)
-	const clients, each = 4, 5
+	const clients, each = 8, 5
 	gleichzeitig(t, clients, func() error {
 		for done := 0; done < each; {
 			y, err := Repo[Siegel](db).Get(ctx, x.ID)
@@ -81,7 +81,7 @@ func TestSiegelGleichzeitigesUpsertSnapshot(t *testing.T) {
 func upsertGleichzeitig(t *testing.T, db *DB, ctx context.Context) {
 	t.Helper()
 	id := NewID()
-	const clients, each = 4, 5
+	const clients, each = 8, 5
 	gleichzeitig(t, clients, func() error {
 		for range each {
 			x := neuesSiegel("x")

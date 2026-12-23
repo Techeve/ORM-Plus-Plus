@@ -94,7 +94,7 @@ transaction as CRUD writes.
 
 **Conflicts are retried:** If the database aborts a transaction because of a
 write conflict or deadlock (SQLSTATE `40001`/`40P01`, also at commit), `Tx`
-runs the callback again, up to five attempts with growing back-off and jitter;
+runs the callback again, up to ten attempts with growing back-off and jitter;
 a cancelled context stops immediately. **The callback must therefore be
 idempotent** — mails, external calls or in-memory counters belong after the
 `Tx`, not inside it. Single write statements outside a transaction (`Insert`,
