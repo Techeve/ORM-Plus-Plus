@@ -56,6 +56,9 @@ type dialect interface {
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
 	blobColumnSQL(q queryer, table, col string) ([]string, error)
+	// batchesInserts: mehrere Zeilen je INSERT sparen Wege zur Datenbank. SQLite
+	// läuft im eigenen Prozess, dort ist eine vorbereitete Anweisung schneller.
+	batchesInserts() bool
 	// partitionClause ist die PARTITION-BY-Klausel der Event-Tabellen
 	// ("" = Backend partitioniert nicht; SQLite kollabiert).
 	partitionClause() string

@@ -3,12 +3,19 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"hash/fnv"
+	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib" // PostgreSQL-Treiber (pgx, database/sql)
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // Vorgaben des Verbindungspools. Zu wenige offene Verbindungen machen aus
@@ -17,9 +24,9 @@ import (
 // Neustart des Servers nicht ewig am alten Knoten kleben.
 const (
 	poolMaxOpen      = 30
-	poolMaxIdle      = 10
 	poolConnLifetime = 10 * time.Minute
 	poolIdleTime     = 5 * time.Minute
+	poolCloseWait    = 5 * time.Second
 )
 
 type pgDriver struct {
@@ -31,7 +38,8 @@ type pgDriver struct {
 func Postgres(dsn string) Driver { return pgDriver{dsn: dsn} }
 
 // Yugabyte verbindet mit YugabyteDB (YSQL, PG-Wire-Protokoll). Die DSN
-// sollte die regional nahen Endpunkte enthalten.
+// sollte die regional nahen Endpunkte enthalten; Verbindungen verteilen sich
+// reihum auf alle.
 func Yugabyte(dsn string) Driver { return pgDriver{dsn: dsn, yb: true} }
 
 func (p pgDriver) connect() (*sql.DB, dialect, error) {
@@ -39,14 +47,10 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	if p.yb {
 		which = "YugabyteDB"
 	}
-	sdb, err := sql.Open("pgx", p.dsn)
+	sdb, err := p.open()
 	if err != nil {
 		return nil, nil, fmt.Errorf("orm: %s öffnen: %w", which, err)
 	}
-	sdb.SetMaxOpenConns(poolMaxOpen)
-	sdb.SetMaxIdleConns(poolMaxIdle)
-	sdb.SetConnMaxLifetime(poolConnLifetime)
-	sdb.SetConnMaxIdleTime(poolIdleTime)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := sdb.PingContext(ctx); err != nil {
@@ -60,6 +64,106 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 		d.n = "postgres"
 	}
 	return sdb, d, nil
+}
+
+// poolConfig ergänzt die DSN um die Vorgaben, soweit sie nichts anderes sagt.
+func (p pgDriver) poolConfig() (*pgxpool.Config, error) {
+	cfg, err := pgxpool.ParseConfig(p.dsn)
+	if err != nil {
+		return nil, err
+	}
+	given := func(param string) bool { return strings.Contains(p.dsn, param+"=") }
+	if !given("pool_max_conns") {
+		cfg.MaxConns = poolMaxOpen
+	}
+	if !given("pool_max_conn_lifetime") {
+		cfg.MaxConnLifetime = poolConnLifetime
+	}
+	if !given("pool_max_conn_lifetime_jitter") {
+		cfg.MaxConnLifetimeJitter = cfg.MaxConnLifetime / 5 // nicht alle zugleich ersetzen
+	}
+	if !given("pool_max_conn_idle_time") {
+		cfg.MaxConnIdleTime = poolIdleTime
+	}
+	if p.yb {
+		cfg.BeforeConnect = spreadServers()
+	}
+	return cfg, nil
+}
+
+// open nimmt den Pool von pgx unter database/sql: Er bedient Wartende der Reihe
+// nach, database/sql zieht sie zufällig, und unter Last warteten einzelne
+// Aufrufe ein Vielfaches des Mittels.
+func (p pgDriver) open() (*sql.DB, error) {
+	cfg, err := p.poolConfig()
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	sdb := sql.OpenDB(poolConnector{Connector: stdlib.GetPoolConnector(pool), pool: pool})
+	sdb.SetMaxIdleConns(0) // im Leerlauf hält sie der Pool
+	return sdb, nil
+}
+
+// poolConnector schließt mit der sql.DB auch den Pool darunter.
+type poolConnector struct {
+	driver.Connector
+	pool *pgxpool.Pool
+}
+
+// Close wartet nur kurz auf belegte Verbindungen: Eine hängende Region soll das
+// Beenden nicht aufhalten.
+func (c poolConnector) Close() error {
+	closed := make(chan struct{})
+	go func() {
+		c.pool.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(poolCloseWait):
+	}
+	return nil
+}
+
+// spreadServers verteilt neue Verbindungen reihum auf die Server der DSN. pgx
+// nimmt sonst immer den ersten erreichbaren, und ein Knoten bediente allein
+// den ganzen Cluster. Die übrigen Server folgen gemischt als Ersatz, damit die
+// Last eines ausgefallenen nicht geschlossen auf seinen Nachbarn fällt.
+func spreadServers() func(context.Context, *pgx.ConnConfig) error {
+	var turn atomic.Uint64
+	turn.Store(rand.Uint64N(1 << 32)) // Instanzen beginnen nicht alle beim selben
+	return func(_ context.Context, c *pgx.ConnConfig) error {
+		servers := serversOf(c)
+		first := int(turn.Add(1) % uint64(len(servers)))
+		servers[0], servers[first] = servers[first], servers[0]
+		rest := servers[1:]
+		rand.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
+
+		order := slices.Concat(servers...)
+		c.Host, c.Port, c.TLSConfig = order[0].Host, order[0].Port, order[0].TLSConfig
+		c.Fallbacks = order[1:]
+		return nil
+	}
+}
+
+// serversOf liefert je Server seine Verbindungsarten in der Reihenfolge von
+// pgx: Bei sslmode=prefer steht TLS vor unverschlüsselt, und so muss es bleiben.
+func serversOf(c *pgx.ConnConfig) [][]*pgconn.FallbackConfig {
+	first := &pgconn.FallbackConfig{Host: c.Host, Port: c.Port, TLSConfig: c.TLSConfig}
+	servers := [][]*pgconn.FallbackConfig{{first}}
+	for _, f := range c.Fallbacks {
+		last := servers[len(servers)-1]
+		if f.Host == last[0].Host && f.Port == last[0].Port {
+			servers[len(servers)-1] = append(last, f)
+			continue
+		}
+		servers = append(servers, []*pgconn.FallbackConfig{f})
+	}
+	return servers
 }
 
 // advisoryLocksAvailable prüft einmal beim Verbinden, ob das Backend
@@ -158,6 +262,8 @@ func (pgDialect) zeroLiteral(k colKind) string {
 func (pgDialect) autoPK() string { return "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY" }
 
 func (pgDialect) limitAll() string { return "ALL" }
+
+func (pgDialect) batchesInserts() bool { return true }
 
 func (pgDialect) forUpdate() string { return " FOR UPDATE" }
 

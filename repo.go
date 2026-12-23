@@ -31,8 +31,9 @@ func Repo[T any](h Handle) Repository[T] {
 }
 
 type repo[T any] struct {
-	h Handle
-	m *model
+	h    Handle
+	m    *model
+	refs *refBatch // gesetzt: Verweise sammeln statt einzeln prüfen (InsertMany)
 }
 
 // scope löst Tenant und Geo aus dem Context auf (fail-closed).
@@ -171,6 +172,10 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 		}
 		return nil
 	}
+	if r.refs != nil {
+		r.refs.add(r.m, f, target.String())
+		return nil
+	}
 	args := []any{target.String()}
 	if f.ref.tenanted() {
 		args = append(args, tenant.String())
@@ -179,7 +184,7 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	var one int
 	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
-			return fmt.Errorf("%w: %s.%s → %s(%s)", ErrInvalidReference, r.m.name, f.name, f.refModel, target)
+			return refError(r.m, f, target.String())
 		}
 		return err
 	}
@@ -274,54 +279,6 @@ check:
 			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, strings.Join(names, ", "))
 		default:
 			return err
-		}
-	}
-	return nil
-}
-
-func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOption) error {
-	bo := batchOptions{}
-	for _, o := range opts {
-		o(&bo)
-	}
-	if bo.chunk <= 0 {
-		bo.chunk = len(entities)
-	}
-	tenant, geo, err := r.scope(ctx)
-	if err != nil {
-		return err
-	}
-	d := r.h.db()
-	for start := 0; start < len(entities); start += bo.chunk {
-		end := min(start+bo.chunk, len(entities))
-		chunk := entities[start:end]
-		err := inTransaction(ctx, r.h, func(h Handle) error {
-			// Das Insert-Statement EINMAL pro Chunk-Transaktion präparieren
-			// und wiederverwenden — pgx cached ohnehin, SQLite spart das
-			// Parse/Prepare pro Zeile. Alle Integritätsprüfungen (required,
-			// enum, ref, Tenant) laufen unverändert pro Entität.
-			stmt, err := h.(*txHandle).tx.PrepareContext(ctx, d.dial.rebind(r.m.sqlc.insert))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = stmt.Close() }()
-			cr := &repo[T]{h: h, m: r.m}
-			for _, e := range chunk {
-				vals, err := cr.prepareWrite(ctx, e, tenant, geo)
-				if err != nil {
-					return err
-				}
-				if err := cr.checkUniques(ctx, e, tenant); err != nil {
-					return err
-				}
-				if _, err := stmt.ExecContext(ctx, vals...); err != nil {
-					return constraintErr(err, ErrInvalidReference)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("orm: InsertMany nach %d Zeilen: %w", start, err)
 		}
 	}
 	return nil

@@ -424,6 +424,22 @@ func (d *DB) importEvent(m *model, raw json.RawMessage) (pendingEvent, error) {
 	}, nil
 }
 
+// insertPending schreibt Zeilen in ihrer Reihenfolge; aufeinander folgende
+// desselben Models gehen zusammen.
+func insertPending(ctx context.Context, h Handle, rows []pendingRow) error {
+	for len(rows) > 0 {
+		first := rows[0]
+		var vals [][]any
+		for len(rows) > 0 && rows[0].m == first.m {
+			vals, rows = append(vals, rows[0].vals), rows[1:]
+		}
+		if err := insertRows(ctx, h, insertSQL(first.m.table, first.cols), vals); err != nil {
+			return fmt.Errorf("orm: Import: %s einfügen: %w", first.m.name, err)
+		}
+	}
+	return nil
+}
+
 // flushImport schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
 // der Events wird erst hier vergeben — am Ende der Zielregion, wie beim
 // Umzug (siehe moveEvents).
@@ -433,10 +449,8 @@ func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string)
 	}
 	err := d.Tx(ctx, func(tx Tx) error {
 		q := tx.q()
-		for _, r := range p.rows {
-			if _, err := q.ExecContext(ctx, insertSQL(r.m.table, r.cols), r.vals...); err != nil {
-				return fmt.Errorf("orm: Import: %s einfügen: %w", r.m.name, err)
-			}
+		if err := insertPending(ctx, tx, p.rows); err != nil {
+			return err
 		}
 		tops := map[*model]int64{}
 		for _, e := range p.events {
