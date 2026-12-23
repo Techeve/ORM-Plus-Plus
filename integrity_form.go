@@ -55,7 +55,7 @@ func appendForm(out []byte, kind decKind, raw any) ([]byte, error) {
 	}
 }
 
-// zeroForm ist die Normalform von zeroLiteral.
+// zeroForm ist die Normalform von zeroDefault.
 func zeroForm(kind decKind) []byte {
 	switch kind {
 	case dBool, dInt, dUint:
@@ -63,7 +63,7 @@ func zeroForm(kind decKind) []byte {
 	case dFloat:
 		return append([]byte{formFloat}, make([]byte, 8)...)
 	case dString, dID, dTime:
-		return []byte{formBytes}
+		return append([]byte{formBytes}, zeroStored(kind)...)
 	}
 	return []byte{formEmpty}
 }

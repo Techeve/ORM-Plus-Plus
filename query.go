@@ -422,6 +422,11 @@ func encodeQueryValue(f *field, v any) (any, error) {
 			return int64(1), nil
 		}
 		return int64(0), nil
+	case []byte:
+		if val == nil && f.notNull {
+			return []byte{}, nil // wie encodeField
+		}
+		return v, nil
 	default:
 		return v, nil
 	}
