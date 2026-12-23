@@ -77,7 +77,7 @@ func TestEncryptionRoundtripAndOpacity(t *testing.T) {
 	if bytes.Contains(raw, []byte("geheim-123")) {
 		t.Fatal("Klartext in der Spalte")
 	}
-	if len(raw) == 0 || raw[0] != cipherUnbound {
+	if len(raw) == 0 || raw[0] != cipherBound {
 		t.Fatalf("Ciphertext-Format: %x", raw[:2])
 	}
 
@@ -468,7 +468,7 @@ func TestDecodeEncryptedHealsEmptyBlob(t *testing.T) {
 	}
 
 	// Echter Ciphertext dekodiert weiterhin.
-	blob, err := encryptValue(d.opts.keys, []byte("wert"), nil)
+	blob, err := sealValue(d.opts.keys, []byte("wert"), cipherUnbound, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,4 +28,5 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrWaitTimeout` | WaitFor deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a SchemaVersion bump |
 | `orm.ErrMigrationPending` | Operation requires a completed migration |
+| `orm.ErrUnboundCiphertext` | Encrypted value without a binding although RequireBound is set |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under WriteHomeOnly |

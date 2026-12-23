@@ -44,6 +44,52 @@ func (*encryptFieldsStep) migrationStep() {}
 // errRowChanged: eine Zeile änderte sich zwischen Lesen und Schreiben.
 var errRowChanged = errors.New("orm: Zeile wurde inzwischen geändert")
 
+// rowUpdate ändert eine Zeile, sofern sie noch die gelesenen Werte trägt: die
+// Anwendung schreibt während einer Umstellung weiter.
+type rowUpdate struct {
+	pk    string
+	sets  []string
+	args  []any
+	conds []string
+	olds  []any
+}
+
+func (u *rowUpdate) set(column string, v any) {
+	u.sets, u.args = append(u.sets, fmt.Sprintf("%q = ?", column)), append(u.args, v)
+}
+
+func (u *rowUpdate) expect(column string, old any) {
+	u.conds, u.olds = append(u.conds, fmt.Sprintf(" AND %q = ?", column)), append(u.olds, old)
+}
+
+// applyRowUpdates schreibt einen Stapel samt also in einer Transaktion.
+// changed: eine Zeile hat sich inzwischen geändert, geschrieben ist nichts.
+func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate, also func(Tx) error) (changed bool, err error) {
+	err = d.Tx(ctx, func(tx Tx) error {
+		for _, u := range updates {
+			stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
+				m.table, strings.Join(u.sets, ", "), m.pk.column) + strings.Join(u.conds, "")
+			res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 {
+				return errRowChanged
+			}
+		}
+		if also == nil {
+			return nil
+		}
+		return also(tx)
+	})
+	if errors.Is(err, errRowChanged) {
+		return true, nil
+	}
+	return false, err
+}
+
 // compiledEncrypt ist ein ausführbarer EncryptFields-Schritt.
 type compiledEncrypt struct {
 	step   *encryptFieldsStep
@@ -135,14 +181,6 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 		query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d",
 			quoteAll(sel...), m.table, cond, m.pk.column, plan.BatchSize)
 
-		type rowUpdate struct {
-			pk   string
-			sets []string
-			args []any
-			// Bedingung auf den gelesenen Wert: die Anwendung schreibt weiter.
-			conds []string
-			olds  []any
-		}
 		var updates []rowUpdate
 		var batchLast string
 		n := 0
@@ -203,14 +241,19 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						}
 						already = true
 					}
+					// Auch Klartext nicht: wer die Schema-Version zurücksetzt, ließe
+					// sich sonst einen eigenen Wert verschlüsseln und binden.
+					if d.opts.requireBound && len(blob) > 0 && (!already || blob[0] == cipherUnbound) {
+						rows.Close()
+						return fmt.Errorf("%w: %s.%s (%s)", ErrUnboundCiphertext, m.name, f.name, pk)
+					}
 					if !already {
-						enc, err := encryptValue(keys, plain, nil)
+						enc, err := encryptValue(keys, plain, cell, f.column)
 						if err != nil {
 							rows.Close()
 							return err
 						}
-						u.sets = append(u.sets, fmt.Sprintf("%q = ?", f.column))
-						u.args = append(u.args, enc)
+						u.set(f.column, enc)
 					}
 					if hasLookup {
 						lk, err := lookupHash(keys, string(plain))
@@ -220,13 +263,11 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 						}
 						lkBytes, _ := lk.([]byte)
 						if !bytes.Equal(lkBytes, storedLookup) {
-							u.sets = append(u.sets, fmt.Sprintf("%q = ?", f.lookupColumn()))
-							u.args = append(u.args, lk)
+							u.set(f.lookupColumn(), lk)
 						}
 					}
 					if len(u.sets) > before {
-						u.conds = append(u.conds, fmt.Sprintf(" AND %q = ?", f.column))
-						u.olds = append(u.olds, raw)
+						u.expect(f.column, raw)
 					}
 				}
 				if len(u.sets) > 0 {
@@ -242,23 +283,10 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 			break
 		}
 		started := nowUTC()
-		err = d.Tx(ctx, func(tx Tx) error {
-			for _, u := range updates {
-				stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
-					m.table, strings.Join(u.sets, ", "), m.pk.column) + strings.Join(u.conds, "")
-				res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
-				if err != nil {
-					return err
-				}
-				if n, err := res.RowsAffected(); err != nil {
-					return err
-				} else if n == 0 {
-					return errRowChanged
-				}
-			}
+		changed, err := d.applyRowUpdates(ctx, m, updates, func(tx Tx) error {
 			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done+int64(n), "running")
 		})
-		if errors.Is(err, errRowChanged) {
+		if changed {
 			continue // Stapel mit dem neuen Stand noch einmal lesen
 		}
 		if err != nil {

@@ -334,6 +334,76 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 	}
 }
 
+// checkLookups gleicht einen Treffer mit den gesuchten Werten ab: der
+// Suchindex ist nicht an seine Zeile gebunden, der entschlüsselte Wert schon.
+func (q *queryBuilder[T]) checkLookups(e *T) error {
+	if len(q.r.m.lookups) == 0 {
+		return nil
+	}
+	rv := reflect.ValueOf(e).Elem()
+	for _, c := range q.conds {
+		if q.lookupMatch(c, rv) == matchNo {
+			return fmt.Errorf("orm: %s (%s): Suchindex passt nicht zum verschlüsselten Wert — Zeile wurde außerhalb von ORM++ verändert",
+				q.r.m.name, rv.FieldByIndex(q.r.m.pk.index).Interface())
+		}
+	}
+	return nil
+}
+
+type match int
+
+const (
+	matchUnknown match = iota
+	matchYes
+	matchNo
+)
+
+// lookupMatch wertet nur aus, was sich sicher sagen lässt: positive
+// Gleichheit. Ne und IsNull treffen nach einer Schlüsselrotation auch Zeilen,
+// deren Index noch der alte ist.
+func (q *queryBuilder[T]) lookupMatch(c Cond, rv reflect.Value) match {
+	switch c.op {
+	case "and", "or":
+		stop, result := matchNo, matchYes
+		if c.op == "or" {
+			stop, result = matchYes, matchNo
+		}
+		for _, ch := range c.children {
+			switch q.lookupMatch(ch, rv) {
+			case stop:
+				return stop
+			case matchUnknown:
+				result = matchUnknown
+			}
+		}
+		if len(c.children) == 0 {
+			return matchUnknown
+		}
+		return result
+	case "cmp", "in":
+		f := q.r.m.fieldByName(c.field)
+		if f == nil || !f.lookup || c.op == "cmp" && c.cmp != "=" {
+			return matchUnknown
+		}
+		wanted := c.values
+		if c.op == "cmp" {
+			wanted = []any{c.value}
+		}
+		have := reflect.Indirect(rv.FieldByIndex(f.index))
+		for _, w := range wanted {
+			s, _ := w.(string)
+			if normalizeLookup(s) == "" {
+				return matchUnknown // sucht leere Felder über IS NULL
+			}
+			if have.IsValid() && normalizeLookup(have.String()) == normalizeLookup(s) {
+				return matchYes
+			}
+		}
+		return matchNo
+	}
+	return matchUnknown
+}
+
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).
 func encodeQueryValue(f *field, v any) (any, error) {
 	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer {
@@ -368,7 +438,16 @@ func (q *queryBuilder[T]) All() ([]*T, error) {
 		return nil, err
 	}
 	tenant, _ := tenantFrom(q.ctx)
-	return scanModelRows[T](q.r.h, q.r.m, tenant, rows)
+	list, err := scanModelRows[T](q.r.h, q.r.m, tenant, rows)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range list {
+		if err := q.checkLookups(e); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
 }
 
 func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
@@ -388,6 +467,11 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 		tenant, _ := tenantFrom(q.ctx)
 		for rows.Next() {
 			e, err := scanModelRow[T](q.r.h, q.r.m, tenant, rows)
+			if err == nil {
+				if err = q.checkLookups(e); err != nil {
+					e = nil
+				}
+			}
 			if !yield(e, err) || err != nil {
 				return
 			}
@@ -458,33 +542,86 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	var assigns []string
-	var vals []any
-	set := map[*field]bool{}
-	for _, s := range sets {
+	fields := make([]*field, len(sets))
+	encrypted := false
+	for i, s := range sets {
 		f := q.r.m.fieldByName(s.field)
 		if f == nil {
 			return 0, fmt.Errorf("orm: %s: unbekanntes Feld %q in UpdateSet", q.r.m.name, s.field)
 		}
-		cols, vs, err := q.assignment(f, s.value)
-		if err != nil {
+		fields[i] = f
+		encrypted = encrypted || f.encrypted
+	}
+	// Geprüft wird jede Zuweisung einmal und auch dann, wenn keine Zeile passt.
+	tenant, _ := tenantFrom(q.ctx)
+	parts := make([]setPart, len(sets))
+	for i, f := range fields {
+		if parts[i].cols, parts[i].vals, err = q.assignment(f, q.r.m.cell(tenant, NewID().String()), sets[i].value); err != nil {
 			return 0, err
 		}
-		assigns, vals = append(assigns, cols...), append(vals, vs...)
-		set[f] = true
 	}
 	for _, f := range q.r.m.updateFields {
 		switch {
 		case f.version:
 			// Sonst überschriebe ein Update mit altem Stand diese Änderung.
-			assigns = append(assigns, fmt.Sprintf("%q = %q + 1", f.column, f.column))
-		case f.autoUpdate && !set[f]:
-			assigns = append(assigns, fmt.Sprintf("%q = ?", f.column))
-			vals = append(vals, nowUTC().Format(timeFormat))
+			parts = append(parts, setPart{cols: []string{fmt.Sprintf("%q = %q + 1", f.column, f.column)}})
+		case f.autoUpdate && !slices.Contains(fields, f):
+			parts = append(parts, setPart{cols: []string{fmt.Sprintf("%q = ?", f.column)}, vals: []any{nowUTC().Format(timeFormat)}})
 		}
 	}
-	query := fmt.Sprintf("UPDATE %q SET %s", q.r.m.table, strings.Join(assigns, ", ")) + where
-	res, err := q.r.h.q().ExecContext(q.ctx, query, append(vals, args...)...)
+	if !encrypted {
+		return q.execSet(q.r.h, parts, where, args)
+	}
+
+	// Ciphertext gehört zu genau einer Zeile, also bekommt jede ihren eigenen.
+	pk := q.r.m.pk.column
+	ids := fmt.Sprintf("SELECT %q FROM %q%s ORDER BY %q", pk, q.r.m.table, where, pk) + q.r.h.db().dial.forUpdate()
+	var total int64
+	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
+		return atomically(q.ctx, h, func() error {
+			total = 0
+			rows, err := queryStrings(q.ctx, h.q(), ids, args)
+			if err != nil {
+				return err
+			}
+			for _, id := range rows {
+				for i, f := range fields {
+					if !f.encrypted {
+						continue
+					}
+					if parts[i].cols, parts[i].vals, err = q.assignment(f, q.r.m.cell(tenant, id), sets[i].value); err != nil {
+						return err
+					}
+				}
+				n, err := q.execSet(h, parts, fmt.Sprintf(" WHERE %q = ?", pk), []any{id})
+				if err != nil {
+					return err
+				}
+				total += n
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// setPart ist eine kodierte Zuweisung; mit Suchindex sind es zwei Spalten.
+type setPart struct {
+	cols []string
+	vals []any
+}
+
+func (q *queryBuilder[T]) execSet(h Handle, parts []setPart, where string, args []any) (int64, error) {
+	var cols []string
+	var vals []any
+	for _, p := range parts {
+		cols, vals = append(cols, p.cols...), append(vals, p.vals...)
+	}
+	res, err := h.q().ExecContext(q.ctx,
+		fmt.Sprintf("UPDATE %q SET %s", q.r.m.table, strings.Join(cols, ", "))+where, append(vals, args...)...)
 	if err != nil {
 		return 0, constraintErr(err, ErrInvalidReference)
 	}
@@ -492,7 +629,7 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 }
 
 // assignment prüft und kodiert eine Zuweisung von UpdateSet.
-func (q *queryBuilder[T]) assignment(f *field, value any) (cols []string, vals []any, err error) {
+func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (cols []string, vals []any, err error) {
 	d := q.r.h.db()
 	if f.pk || f.immutable {
 		return nil, nil, fmt.Errorf("orm: %s.%s ist unveränderlich", q.r.m.name, f.name)
@@ -507,7 +644,7 @@ func (q *queryBuilder[T]) assignment(f *field, value any) (cols []string, vals [
 	case f.encrypted:
 		var v, lv any
 		if !isNil {
-			if v, err = encodeField(d, f, rv); err != nil {
+			if v, err = encodeField(d, f, cell, rv); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -523,7 +660,7 @@ func (q *queryBuilder[T]) assignment(f *field, value any) (cols []string, vals [
 	case isNil:
 		return []string{col}, []any{nil}, nil
 	case f.json && rv.Type().AssignableTo(f.goType):
-		v, err := encodeField(d, f, rv)
+		v, err := encodeField(d, f, cell, rv)
 		return []string{col}, []any{v}, err
 	}
 	if rv.Kind() == reflect.Pointer {

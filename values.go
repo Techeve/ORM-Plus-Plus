@@ -61,7 +61,7 @@ func decKindOf(f *field) decKind {
 }
 
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
-func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
+func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
 		if v.Kind() == reflect.Pointer && v.IsNil() {
 			return nil, nil // SQL-NULL statt JSON-null, damit IsNull greift
@@ -86,7 +86,7 @@ func encodeField(d *DB, f *field, v reflect.Value) (any, error) {
 		} else {
 			plain = v.Bytes()
 		}
-		return encryptValue(d.opts.keys, plain, nil)
+		return encryptValue(d.opts.keys, plain, cell, f.column)
 	case dID:
 		id := v.Interface().(ID)
 		if id.IsZero() && !f.notNull {
@@ -174,6 +174,9 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		blob, ok := raw.([]byte)
 		if !ok {
 			return fmt.Errorf("orm: encrypted-Spalte %s: %T statt BLOB", f.column, raw)
+		}
+		if d.opts.requireBound && blob[0] == cipherUnbound {
+			return fmt.Errorf("%w: Spalte %s", ErrUnboundCiphertext, f.column)
 		}
 		plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
 		if err != nil {

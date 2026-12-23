@@ -84,13 +84,16 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 	rv := reflect.ValueOf(e).Elem()
 	now := nowValue()
 
+	pk := rv.FieldByIndex(r.m.pk.index)
+	if pk.Interface().(ID).IsZero() {
+		pk.Set(reflect.ValueOf(NewID()))
+	}
+	cell := r.m.cell(tenant, pk.Interface().(ID).String())
+
 	vals := make([]any, 0, len(r.m.fields)+3)
 	for _, f := range r.m.fields {
 		fv := rv.FieldByIndex(f.index)
 
-		if f.pk && fv.Interface().(ID).IsZero() {
-			fv.Set(reflect.ValueOf(NewID()))
-		}
 		if f.autoCreate && fv.Interface().(timeValue).IsZero() {
 			fv.Set(now)
 		}
@@ -110,7 +113,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			return nil, err
 		}
 
-		v, err := encodeField(d, f, fv)
+		v, err := encodeField(d, f, cell, fv)
 		if err != nil {
 			return nil, err
 		}
@@ -232,7 +235,7 @@ check:
 				col = f.lookupColumn()
 				v, err = encodeLookup(d, f, rv.FieldByIndex(f.index))
 			} else {
-				v, err = encodeField(d, f, rv.FieldByIndex(f.index))
+				v, err = encodeField(d, f, r.m.cell(tenant, self.String()), rv.FieldByIndex(f.index))
 			}
 			if err != nil {
 				return err
@@ -367,6 +370,7 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 		return ErrNotFound
 	}
 
+	cell := r.m.cell(tenant, pk.String())
 	vals := make([]any, 0, len(r.m.updateFields)+3)
 	var oldVersion int64
 	for _, f := range r.m.updateFields {
@@ -386,7 +390,7 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 		if err := r.checkRef(ctx, f, fv, tenant); err != nil {
 			return err
 		}
-		v, err := encodeField(r.h.db(), f, fv)
+		v, err := encodeField(r.h.db(), f, cell, fv)
 		if err != nil {
 			return err
 		}
@@ -497,12 +501,14 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
 	// umgezogenen Datensatz doppelt an), bei 0 Zeilen INSERT.
 	return inTransaction(ctx, r.h, func(h Handle) error {
+		pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
+		cell := r.m.cell(tenant, pk)
 		uvals := make([]any, 0, len(r.m.updateFields)+2)
 		for _, f := range r.m.updateFields {
 			if f.version {
 				continue // zählt die Datenbank
 			}
-			v, err := encodeField(d, f, rv.FieldByIndex(f.index))
+			v, err := encodeField(d, f, cell, rv.FieldByIndex(f.index))
 			if err != nil {
 				return err
 			}
@@ -515,7 +521,7 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 			}
 			uvals = append(uvals, v)
 		}
-		uvals = append(uvals, rv.FieldByIndex(r.m.pk.index).Interface().(ID).String())
+		uvals = append(uvals, pk)
 		if r.m.tenanted() {
 			uvals = append(uvals, tenant.String())
 		}

@@ -246,7 +246,7 @@ func TestZeitFesterBreite(t *testing.T) {
 	if _, err := db.q().ExecContext(bg, `DELETE FROM ormpp_migration_progress`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.fixTimeColumns(bg, 3); err != nil {
+	if err := db.reformat(bg, db.timeReformat(), 3); err != nil {
 		t.Fatal(err)
 	}
 	pruefen(db)
@@ -258,13 +258,13 @@ func TestZeitFesterBreite(t *testing.T) {
 
 	// Bleibt es ruhig, ist es nach einem Tag erledigt …
 	if _, err := db.q().ExecContext(bg, `UPDATE ormpp_migration_progress SET last_key = ? WHERE version = 0`,
-		nowUTC().Add(-2*timeFixSettle).Format(timeFormat)); err != nil {
+		nowUTC().Add(-2*reformatSettle).Format(timeFormat)); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.fixTimeColumns(bg, 3); err != nil {
+	if err := db.reformat(bg, db.timeReformat(), 3); err != nil {
 		t.Fatal(err)
 	}
-	if due, _, err := db.timeFixDue(bg); len(due) > 0 || err != nil {
+	if due, _, err := db.reformatDue(bg, db.timeReformat()); len(due) > 0 || err != nil {
 		t.Errorf("Umstellung erneut fällig: %d Modelle, %v", len(due), err)
 	}
 	// … bis wieder eine alte Instanz im Register steht.

@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -454,6 +455,24 @@ func inTransaction(ctx context.Context, h Handle, fn func(h Handle) error) error
 	return h.db().Tx(ctx, func(tx Tx) error { return fn(tx) })
 }
 
+// atomically nimmt bei einem Fehler nur zurück, was fn geschrieben hat. Die
+// umgebende Transaktion bleibt benutzbar, wie nach einer einzelnen Anweisung.
+func atomically(ctx context.Context, h Handle, fn func() error) error {
+	if _, err := h.q().ExecContext(ctx, `SAVEPOINT ormpp_set`); err != nil {
+		return err
+	}
+	err := fn()
+	if err != nil {
+		if _, rbErr := h.q().ExecContext(ctx, `ROLLBACK TO SAVEPOINT ormpp_set`); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+	}
+	if _, relErr := h.q().ExecContext(ctx, `RELEASE SAVEPOINT ormpp_set`); err == nil {
+		err = relErr
+	}
+	return err
+}
+
 // Migrate validiert die Registry, bootstrapt Systemtabellen, registriert die
 // Instanz und bringt das Schema auf die deklarierte Version: Erstinstallation
 // direkt, gleiche Version als No-op (mit Drift-Prüfung), höhere Version über
@@ -488,16 +507,13 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
 	}
+	if err := d.awaitBoundReaders(ctx); err != nil {
+		return err
+	}
 	if err := d.registerInstance(ctx); err != nil {
 		return err
 	}
 	d.startHeartbeat()
-	// Diese Version schreibt noch ungebunden: eine neuere darf nach einem
-	// Rückschritt nicht glauben, der Bestand sei schon umgestellt.
-	if _, err := d.q().ExecContext(ctx,
-		`DELETE FROM ormpp_migration_progress WHERE version = 0 AND step LIKE ?`, bindStep+":%"); err != nil {
-		return err
-	}
 	// Vor jeder DDL: ein deklariertes Placement, das es nicht gibt, soll
 	// als solches gemeldet werden und nicht als Tablespace-Fehler mitten
 	// im CREATE TABLE.
@@ -577,7 +593,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.reconcileGeoPartitions(ctx); err != nil {
 		return err
 	}
-	if err := d.fixTimeColumns(ctx, plan.BatchSize); err != nil {
+	if err := d.reformat(ctx, d.timeReformat(), plan.BatchSize); err != nil {
+		return err
+	}
+	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
 		return err
 	}
 	if err := d.tenants.bootstrap(ctx); err != nil {

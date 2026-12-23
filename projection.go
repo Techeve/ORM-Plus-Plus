@@ -514,7 +514,7 @@ func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID str
 	cols := []string{"id"}
 	vals := []any{aggID}
 	for _, f := range m.fields {
-		v, err := encodeField(d, f, rv.FieldByIndex(f.index))
+		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
 		if err != nil {
 			return err
 		}

@@ -28,4 +28,5 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrWaitTimeout` | WaitFor-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne SchemaVersion-Erhöhung |
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration |
+| `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl RequireBound gesetzt ist |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei WriteHomeOnly |

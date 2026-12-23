@@ -81,7 +81,7 @@ func TestLookupEqUniqueAndNormalization(t *testing.T) {
 		Scan(&rawMail, &rawIdx); err != nil {
 		t.Fatal(err)
 	}
-	if len(rawMail) < 2 || rawMail[0] != cipherUnbound || bytes.Contains(rawMail, []byte("alice")) {
+	if len(rawMail) < 2 || rawMail[0] != cipherBound || bytes.Contains(rawMail, []byte("alice")) {
 		t.Fatalf("email-Spalte ist kein Ciphertext: %x", rawMail[:min(8, len(rawMail))])
 	}
 	if len(rawIdx) != 32 {

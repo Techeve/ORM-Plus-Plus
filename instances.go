@@ -53,15 +53,12 @@ func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
 // Was eine Instanz mit gespeicherten Werten kann. Andere richten sich danach,
 // solange sie im Register steht; ältere Bibliotheksstände melden 0.
 const (
-	formatFixedTime  = 1 // schreibt Zeiten mit fester Breite
-	formatReadsBound = 2 // liest gebundenen Ciphertext
+	formatFixedTime   = 1 // schreibt Zeiten mit fester Breite
+	formatReadsBound  = 2 // liest gebundenen Ciphertext
+	formatWritesBound = 3 // schreibt ihn auch
 
-	currentFormat = formatReadsBound
+	currentFormat = formatWritesBound
 )
-
-// bindStep ist der Fortschritts-Schlüssel (mit der Tabelle), unter dem eine
-// neuere Version festhält, dass alle Werte gebunden sind.
-const bindStep = "bind-encrypted"
 
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
 // aktualisiert ihre Schema-Version und den Heartbeat.
@@ -111,11 +108,11 @@ func (d *DB) deregisterInstance(ctx context.Context) {
 	_, _ = d.q().ExecContext(ctx, `DELETE FROM ormpp_leases WHERE holder = ?`, d.instanceID.String())
 }
 
-// livingOlderInstance liefert eine lebende Instanz mit Schema-Version < version
+// livingInstance liefert eine lebende Instanz, deren Spalte unter min liegt
 // ("" wenn keine) — die Vorbedingung von FinalizeMigration.
-func (d *DB) livingOlderInstance(ctx context.Context, version int) (string, int, error) {
+func (d *DB) livingInstance(ctx context.Context, column string, min int) (string, int, error) {
 	rows, err := d.q().QueryContext(ctx,
-		`SELECT instance_id, schema_version, last_heartbeat FROM ormpp_instances WHERE schema_version < ?`, version)
+		fmt.Sprintf(`SELECT instance_id, %[1]s, last_heartbeat FROM ormpp_instances WHERE %[1]s < ?`, column), min)
 	if err != nil {
 		return "", 0, err
 	}

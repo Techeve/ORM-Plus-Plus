@@ -16,6 +16,7 @@ var (
 	ErrWaitTimeout       = errors.New("orm: WaitFor-Frist abgelaufen")
 	ErrSchemaDrift       = errors.New("orm: Modelle geändert ohne SchemaVersion-Erhöhung")
 	ErrMigrationPending  = errors.New("orm: Migration nicht abgeschlossen")
+	ErrUnboundCiphertext = errors.New("orm: verschlüsselter Wert ist nicht an seine Zeile gebunden")
 	ErrReadOnlyReplica   = errors.New("orm: Schreibzugriff auf Replikat (WriteHomeOnly)")
 	ErrUnknownTenant     = errors.New("orm: Tenant existiert nicht oder ist archiviert")
 	ErrRequiredField     = errors.New("orm: required-Feld nicht gesetzt")

@@ -36,6 +36,40 @@ db, err := orm.Open(orm.Postgres(dsn),
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen
   wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
 
+## Werte an ihre Zeile gebunden
+
+Jeder Ciphertext gilt nur für die Tabelle, die Spalte, den Tenant und die Zeile,
+für die er geschrieben wurde. Kopiert ihn jemand mit Schreibzugriff auf die
+Datenbank woandershin, schlägt das Lesen fehl. Einen älteren Wert derselben
+Zelle zurückzuspielen, fällt dagegen nicht auf.
+
+Der Suchindex eines `lookup`-Felds ist nicht gebunden. Dafür vergleichen
+`First`, `All` und `Iter` jeden Treffer mit dem gesuchten Wert und melden einen
+Fehler, wenn er nicht passt. `Count`, `Exists`, `UpdateSet` und `Delete` tun das
+nicht: Rechte nie allein auf sie stützen.
+
+Werte aus älteren ORM++-Versionen haben diese Bindung noch nicht. So stellt man
+eine bestehende Anwendung um:
+
+1. Alle Instanzen auf eine Version bringen, die gebundene Werte **liest**.
+2. Alle Instanzen auf eine Version bringen, die sie **schreibt**. `Migrate`
+   bindet dann auch den Bestand. Zurück geht es danach nur noch bis Schritt 1.
+3. Frühestens einen Tag später `orm.RequireBound()` einschalten:
+
+```go
+db, err := orm.Open(orm.Postgres(dsn),
+	orm.Encryption(keys, orm.RequireBound()),
+)
+```
+
+Erst Schritt 3 macht den Schutz vollständig, weil die Engine dann keine alten
+Werte mehr annimmt. Ist noch etwas übrig, meldet `Migrate`
+`ErrUnboundCiphertext`. Auch `orm.EncryptFields` verschlüsselt damit keinen
+Klartext mehr; für einen solchen Schritt muss `RequireBound` einmal weg.
+
+Läuft nur eine Instanz, darf Schritt 1 entfallen: alte Version beenden, neue
+starten.
+
 ## Beispiel: Schlüsselrotation
 
 `StaticKey` reicht für den Einstieg, ist aber ein einzelner Schlüssel ohne

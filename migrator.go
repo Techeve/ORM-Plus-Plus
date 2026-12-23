@@ -353,6 +353,14 @@ func (d *DB) transformAndUpsert(ctx context.Context, q queryer, cr *compiledRepl
 		pkv.Set(reflect.ValueOf(id))
 	}
 
+	var tenant ID
+	if m.tenanted() {
+		if tenant, err = ParseID(r.tenant); err != nil {
+			return err
+		}
+	}
+	cell := m.cell(tenant, pkv.Interface().(ID).String())
+
 	cols := make([]string, 0, len(m.fields)+2)
 	vals := make([]any, 0, len(m.fields)+2)
 	for _, f := range m.fields {
@@ -363,7 +371,7 @@ func (d *DB) transformAndUpsert(ctx context.Context, q queryer, cr *compiledRepl
 		if err := checkEnum(m, f, fv); err != nil {
 			return err
 		}
-		v, err := encodeField(d, f, fv)
+		v, err := encodeField(d, f, cell, fv)
 		if err != nil {
 			return err
 		}
@@ -591,7 +599,7 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 		return fmt.Errorf("orm: FinalizeMigration(%d) erfordert eine Instanz mit SchemaVersion %d (diese: %d): %w",
 			version, version, d.schemaVersion, ErrMigrationPending)
 	}
-	if id, v, err := d.livingOlderInstance(ctx, version); err != nil {
+	if id, v, err := d.livingInstance(ctx, "schema_version", version); err != nil {
 		return err
 	} else if id != "" {
 		return fmt.Errorf("orm: Instanz %s meldet noch Schema v%d: %w", id, v, ErrMigrationPending)
