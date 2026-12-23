@@ -11,7 +11,8 @@ sidebar:
 up to 5,000 concurrent clients, one server with two cores handled about five times
 as much as a YugabyteDB cluster of five such servers on the same machine. The
 number of clients does not change that: once a server is saturated, only the
-waiting time grows.
+waiting time grows. With a one-second pause between two calls, PostgreSQL served
+10,000 clients (median 1.4 ms), the cluster 2,000 (15 ms).
 
 **YugabyteDB** pays off when the failure of a server must go unnoticed or when
 data has to stay in certain regions. If a node fails, work stalls for a few
@@ -35,8 +36,8 @@ max_connections = 200           # at least instances × pool_max_conns
 ```
 
 For us this gained 13% on reads, 14% on inserts and 36% on updates. Larger
-machines get proportionally more. WAL compression, `io_uring` and other sync
-methods made no measurable difference.
+machines get proportionally more. WAL compression, `io_uring`, other sync methods
+and XFS instead of ext4 made no measurable difference.
 
 - **Same machine:** connect through the Unix socket
   (`host=/var/run/postgresql`). It needs no TLS, which cost a third of the read
@@ -74,9 +75,17 @@ region.
 --yb_enable_read_committed_isolation=true
 ```
 
-The vendor also recommends transparent huge pages (`always`) and XFS for the data
-directory. For single short accesses these settings made no measurable difference;
-the optimizer matters for queries across several tables.
+The vendor also recommends transparent huge pages (`always`) and XFS with `noatime`
+for the data directory. For single short accesses the flags and huge pages made no
+measurable difference; the optimizer matters for queries across several tables.
+
+**All copies at one site?** Then also set `--durable_wal_write=true` for both
+`yb-tserver` and `yb-master`. By default YugabyteDB confirms a change before it is
+on disk and catches up as much as a second later. If all copies lose power at the
+same time, confirmed changes may be missing otherwise. This applies to a cluster in
+one data center and to every region with an `orm.Placement` whose copies share one
+zone. For us the flag cost about 30% of the throughput, and a single insert took 23
+instead of 7 ms.
 
 - **List all nodes in the DSN**, otherwise a single one serves every connection.
 - **Distributed tables start with one tablet** and split only from 128 MB on. Until

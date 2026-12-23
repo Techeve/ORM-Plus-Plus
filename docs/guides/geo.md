@@ -100,6 +100,10 @@ CREATE TABLESPACE ts_eu_central WITH (replica_placement='{
   ]}');
 ```
 
+Liegen wie hier alle Kopien einer Region in einer Zone, gehört
+[`--durable_wal_write=true`](/guides/performance/#yugabytedb) dazu. Sonst kann ein
+Stromausfall dort bestätigte Änderungen kosten.
+
 Nachgemessen auf einem Drei-Knoten-Cluster mit je einem Knoten pro Region —
 `yb_local_tablets` je Knoten, gezählt für die Partitionen einer CRUD-Tabelle
 (für Event-Logs, Archive und Snapshots gilt dasselbe Muster):

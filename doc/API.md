@@ -156,6 +156,8 @@ CREATE TABLE "zone_events_geo_eu-central" PARTITION OF "zone_events"
   FOR VALUES IN ('eu-central') TABLESPACE "ts_eu_central";
 ```
 
+Auf YugabyteDB steht vor `TABLESPACE` noch `WITH (COLOCATION = false)`: In einer Datenbank mit Colocation bliebe der Tablespace sonst ohne Fehler wirkungslos.
+
 `ALTER TABLE … SET TABLESPACE` ist **kein Ersatz** und wird von ORM++ nicht verwendet: YugabyteDB meldet „data movement successfully initiated“ und schreibt `reltablespace` um, bewegt die Tablets ohne `ysql_beta_feature_tablespace_alteration` aber nicht — der Katalog behauptete dann eine Platzierung, die es nicht gibt. Liegt eine bestehende Partition deshalb nicht im deklarierten Tablespace, meldet `Migrate` das mit `ErrPlacementMismatch`, statt eine Umbindung vorzutäuschen. Eine echte Neubindung heißt `DETACH` → Neuanlage mit Tablespace → Kopie → `ATTACH` und bleibt eine bewusste Betriebsaktion.
 
 ---

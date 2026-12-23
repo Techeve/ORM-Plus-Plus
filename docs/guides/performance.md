@@ -11,7 +11,9 @@ sidebar:
 Messungen mit bis zu 5.000 gleichzeitigen Clients schaffte ein Server mit zwei
 Kernen etwa fünfmal so viel wie ein YugabyteDB-Cluster aus fünf solchen Servern
 auf demselben Rechner. Die Zahl der Clients ändert daran nichts: Ist der Server
-ausgelastet, wächst nur die Wartezeit.
+ausgelastet, wächst nur die Wartezeit. Mit einer Sekunde Pause zwischen zwei
+Aufrufen bediente PostgreSQL 10.000 Clients (Median 1,4 ms), der Cluster 2.000
+(15 ms).
 
 **YugabyteDB** lohnt sich, wenn der Ausfall eines Servers nicht auffallen darf
 oder Daten in bestimmten Regionen liegen müssen. Fällt ein Knoten aus, stockt der
@@ -35,8 +37,8 @@ max_connections = 200           # mindestens Instanzen × pool_max_conns
 ```
 
 Das brachte bei uns 13 % beim Lesen, 14 % beim Einfügen und 36 % beim Ändern.
-Größere Rechner bekommen im selben Verhältnis mehr. WAL-Kompression, `io_uring`
-und andere Sync-Methoden änderten nichts Messbares.
+Größere Rechner bekommen im selben Verhältnis mehr. WAL-Kompression, `io_uring`,
+andere Sync-Methoden und XFS statt ext4 änderten nichts Messbares.
 
 - **Gleicher Rechner:** über den Unix-Socket verbinden
   (`host=/var/run/postgresql`). Er braucht kein TLS, und das kostete hier beim
@@ -76,9 +78,18 @@ Region bleiben.
 --yb_enable_read_committed_isolation=true
 ```
 
-Dazu empfiehlt der Hersteller Transparent Huge Pages (`always`) und XFS für das
-Datenverzeichnis. Für einzelne kurze Zugriffe machten diese Einstellungen keinen
-messbaren Unterschied; der Optimierer zählt bei Abfragen über mehrere Tabellen.
+Dazu empfiehlt der Hersteller Transparent Huge Pages (`always`) und für das
+Datenverzeichnis XFS mit `noatime`. Bei einzelnen kurzen Zugriffen machten die
+Schalter und Huge Pages keinen messbaren Unterschied; der Optimierer zählt bei
+Abfragen über mehrere Tabellen.
+
+**Alle Kopien an einem Standort?** Dann in `yb-tserver` und `yb-master` auch
+`--durable_wal_write=true` setzen. Ab Werk bestätigt YugabyteDB eine Änderung,
+bevor sie auf der Platte liegt, und holt das bis zu eine Sekunde später nach. Fällt
+der Strom für alle Kopien zugleich aus, können sonst bestätigte Änderungen fehlen.
+Das betrifft einen Cluster in einem Rechenzentrum und jede Region mit
+`orm.Placement`, deren Kopien in einer Zone liegen. Bei uns kostete der Schalter
+rund 30 % des Durchsatzes, ein einzelner Insert dauerte 23 statt 7 ms.
 
 - **Alle Knoten in die DSN**, sonst bedient einer allein sämtliche Verbindungen.
 - **Verteilte Tabellen starten mit einem Tablet** und teilen sich erst ab 128 MB.
