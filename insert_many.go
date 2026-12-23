@@ -3,38 +3,51 @@ package orm
 import (
 	"context"
 	"fmt"
-	"math/bits"
 	"slices"
-	"strings"
 )
 
-const (
-	// insertBatch ist die größte Zahl Zeilen je INSERT. Jede Anweisung ist ein
-	// Weg zur Datenbank, auf YugabyteDB dazu eine eigene Abstimmung im Cluster.
-	insertBatch = 64
-	// maxParams ist die Obergrenze von PostgreSQL je Anweisung.
-	maxParams = 65535
-)
+// rowsPerInsert ist die größte Zahl Zeilen je INSERT. Jede Anweisung ist ein Weg
+// zur Datenbank, auf YugabyteDB dazu eine eigene Abstimmung im Cluster.
+const rowsPerInsert = 500
 
-// insertRows schreibt in einer Transaktion gleich aufgebaute Zeilen; insert ist
-// die Anweisung für eine Zeile.
-func insertRows(ctx context.Context, h Handle, insert string, rows [][]any) error {
-	if !h.db().dial.batchesInserts() {
-		return insertEach(ctx, h, insert, rows)
+// insertPlan ist ein INSERT mit fester Spaltenreihenfolge.
+type insertPlan struct {
+	table string
+	cols  []string
+	kinds []colKind
+}
+
+func (p insertPlan) one() string { return insertSQL(p.table, p.cols) }
+
+// insertRows schreibt Zeilen in einer Transaktion.
+func insertRows(ctx context.Context, h Handle, p insertPlan, rows [][]any) error {
+	if !h.db().writesInBulk() {
+		return insertEach(ctx, h, p.one(), rows)
 	}
-	_, tuple, _ := strings.Cut(insert, " VALUES ")
-	for len(rows) > 0 {
-		// Nur Zweierpotenzen: pgx bereitet jede verschiedene Anweisung je
-		// Verbindung einmal vor.
-		n := min(len(rows), insertBatch, max(1, maxParams/len(rows[0])))
-		n = 1 << (bits.Len(uint(n)) - 1)
-		query := insert + strings.Repeat(", "+tuple, n-1)
-		if _, err := h.q().ExecContext(ctx, query, slices.Concat(rows[:n]...)...); err != nil {
+	many := fmt.Sprintf("INSERT INTO %q (%s) SELECT * FROM %s", p.table, quoteAll(p.cols...), h.db().dial.unnest(p.kinds))
+	for batch := range slices.Chunk(rows, rowsPerInsert) {
+		if _, err := h.q().ExecContext(ctx, many, columnArrays(batch)...); err != nil {
 			return err
 		}
-		rows = rows[n:]
 	}
 	return nil
+}
+
+// writesInBulk: Jenseits eines Netzes spart jede Anweisung mit vielen Zeilen
+// Wege. SQLite läuft im eigenen Prozess, dort ist Zeile für Zeile schneller.
+func (d *DB) writesInBulk() bool { return d.dial.unnest(nil) != "" }
+
+// columnArrays dreht Zeilen in eine Liste je Spalte.
+func columnArrays(rows [][]any) []any {
+	args := make([]any, len(rows[0]))
+	for c := range args {
+		column := make([]any, len(rows))
+		for i, row := range rows {
+			column[i] = row[c]
+		}
+		args[c] = column
+	}
+	return args
 }
 
 // insertEach schreibt Zeile für Zeile mit einer vorbereiteten Anweisung.
@@ -122,7 +135,7 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	for chunk := range slices.Chunk(entities, bo.chunk) {
 		err := inTransaction(ctx, r.h, func(h Handle) error {
 			many := &repo[T]{h: h, m: r.m, refs: newRefBatch()}
-			for batch := range slices.Chunk(chunk, insertBatch) {
+			for batch := range slices.Chunk(chunk, rowsPerInsert) {
 				if err := many.insertBatch(ctx, batch, tenant, geo); err != nil {
 					return err
 				}
@@ -155,5 +168,5 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 	if err := r.checkOpenRefs(ctx, tenant); err != nil {
 		return err
 	}
-	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.insert, rows), ErrInvalidReference)
+	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.rows, rows), ErrInvalidReference)
 }

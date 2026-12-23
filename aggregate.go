@@ -274,134 +274,24 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		}
 	}
 
-	type staged struct {
-		decl    *eventDecl
-		payload any
-		data    []byte
-		eventID string
-	}
-	sts := make([]staged, len(payloads))
-	for i, p := range payloads {
-		v := reflect.ValueOf(p)
-		if v.Kind() == reflect.Pointer {
-			v = v.Elem()
-			p = v.Interface()
-		}
-		decl := m.es.byType[v.Type()]
-		if decl == nil {
-			return Position{}, fmt.Errorf("orm: %s: Event-Typ %T ist nicht deklariert", m.name, p)
-		}
-		data, err := json.Marshal(p)
-		if err != nil {
-			return Position{}, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
-		}
-		sts[i] = staged{decl: decl, payload: p, data: data, eventID: NewID().String()}
-	}
-
-	ev := esEventsTable(m)
-	now := nowUTC()
-	occurred := now.Format(timeFormat)
-	var lastSeq int64
-	var applied bool
-
-	write := func(q queryer) error {
-		// Fastpath: Log-Spitze (Version + Heimat-Geo) UND Geo-Sequenz in
-		// EINEM Statement — der Normalfall (bestehendes Aggregat) macht vor
-		// den Inserts nur noch eine Abfrage. Optimistische Prüfung: liegt
-		// die Spitze über der geladenen Version, war jemand schneller
-		// (kleiner darf sie sein — Events vor dem Snapshot archiviert;
-		// Duplikate verhindert der PK). Geo-Pinning: das Daten-Geo klebt ab
-		// dem ersten Event am Aggregat, unabhängig vom Context-Geo.
-		top, found, err := a.logTop(ctx, q)
-		if err != nil {
-			return err
-		}
-		if found {
-			// Der Context kann inzwischen einem anderen Tenant gehören.
-			if m.tenanted() && top.tenant != tenant.String() {
-				return ErrNotFound
-			}
-			geo = top.geo
-		}
-		cur, geoSeq := top.version, top.geoSeq
-		if cur > a.version {
-			return ErrVersionConflict
-		}
-		// Vergabe der Geo-Sequenz serialisieren und danach NEU lesen: Der
-		// Wert oben stammt von vor der Sperre, in der Zwischenzeit kann ein
-		// anderer Append committet haben. Erst hier steht das Geo fest —
-		// bei einem bestehenden Aggregat gewinnt sein Heimat-Geo.
-		if err := d.dial.lockGeoSeq(ctx, q, ev, geo); err != nil {
-			return err
-		}
-		if err := q.QueryRowContext(ctx, m.es.sqlGeoSeq, geo).Scan(&geoSeq); err != nil {
-			return err
-		}
-		for i, st := range sts {
-			full := m.es.fullType(st.decl.name, st.decl.version)
-			typeID, ok := d.esTypes.idOf(full)
-			if !ok {
-				return fmt.Errorf("orm: Event-Typ %q fehlt im Wörterbuch", full)
-			}
-			args := []any{a.id.String(), a.version + int64(i) + 1, geo, geoSeq + int64(i) + 1,
-				st.eventID, occurred, typeID, string(st.data)}
-			if m.tenanted() {
-				args = append(args, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, m.es.sqlInsert, args...); err != nil {
-				return err
-			}
-		}
-		lastSeq = geoSeq + int64(len(sts))
-		// Apply innerhalb der Transaktion: ein Apply-Fehler rollt die Events zurück.
-		applied = true
-		ap := a.self.(applier)
-		for i, st := range sts {
-			e := Event{Type: st.decl.name, Version: st.decl.version, Time: now, Seq: a.version + int64(i) + 1, Payload: st.payload}
-			if err := ap.Apply(e); err != nil {
-				return fmt.Errorf("orm: %s.Apply: %w", m.name, err)
-			}
-		}
-		// Read-Model in DERSELBEN Transaktion: der Zustand liegt nach Apply
-		// im Speicher, die Zeile kostet einen Upsert. Damit ist das
-		// Read-Model ab dem Commit auf jedem Knoten konsistent zum Log —
-		// ohne auf einen Worker zu warten, der die Lease womöglich auf einem
-		// anderen Knoten hält und Sekunden braucht. Der Worker bleibt das
-		// Netz darunter (Reaktoren, Snapshots, Nachprojektion).
-		return d.upsertReadModel(ctx, q, m, a.id.String(), tenant, geo,
-			reflect.ValueOf(a.self).Elem(), a.version+int64(len(sts)))
-	}
-
-	// Unter echter Nebenläufigkeit (PG/YB) kann die MAX-Prüfung zweier
-	// paralleler Appends gleichzeitig bestehen — dann entscheidet der PK
-	// (aggregate_id, aggregate_seq) ⇒ ErrVersionConflict. Kollisionen auf
-	// der Geo-Sequenz (anderes Aggregat, gleiche seq) werden wiederholt —
-	// ebenso ein Serialisierungsabbruch (SQLSTATE 40001), mit dem
-	// YugabyteDB unter Snapshot-Isolation denselben Wettlauf meldet.
-	// Beides passiert vor Apply, der In-Memory-Zustand bleibt unberührt.
-	//
-	// Wiederholt wird nur, solange Apply noch nicht lief: danach traegt der
-	// In-Memory-Zustand die Events bereits, ein zweiter Durchlauf wendete
-	// sie doppelt an. Scheitert es erst dahinter (Read-Model, Commit), ist
-	// der Zustand stale und der Aufrufer laedt per Refresh neu.
-	if a.rt.h.inTx() {
-		err = classifyAppendErr(write(a.rt.h.q()), ev)
-	} else {
-		for attempt := 0; ; attempt++ {
-			applied = false
-			err = d.txOnce(ctx, func(tx Tx) error { return write(tx.q()) })
-			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isRetryable(err)) {
-				time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-				continue
-			}
-			err = classifyAppendErr(err, ev)
-			break
-		}
-	}
-	if err != nil {
-		a.stale = a.stale || applied
+	p := &pendingAppend{tenant: tenant, geo: geo, now: nowUTC()}
+	if p.events, err = a.stage(payloads); err != nil {
 		return Position{}, err
 	}
+	switch {
+	case a.rt.h.inTx():
+		err = a.writeAppend(ctx, a.rt.h.q(), p)
+	case d.writesInBulk():
+		err = a.queueAppend(ctx, p)
+	default:
+		err = a.appendInTx(ctx, p)
+	}
+	if err != nil {
+		a.stale = a.stale || p.applied
+		return Position{}, classifyAppendErr(err, esEventsTable(m))
+	}
+	sts, now, lastSeq := p.events, p.now, p.lastSeq
+	geo = p.geo
 
 	before := a.version
 	afterRollback(a.rt.h, func() { a.version, a.stale = before, true })
@@ -462,28 +352,203 @@ func (a *Aggregate) adopt(fresh reflect.Value) {
 	a.self, a.rt = self, rt
 }
 
-type logPos struct {
-	version, geoSeq int64
-	geo, tenant     string
+// pendingAppend ist ein Append auf dem Weg in den Log.
+type pendingAppend struct {
+	tenant  ID
+	geo     string // aus dem Context, nach checkTop das Heimat-Geo des Aggregats
+	now     time.Time
+	events  []stagedEvent
+	applied bool  // Apply lief: der Zustand im Speicher ist dem Log voraus
+	lastSeq int64 // Geo-Sequenz des letzten Events
 }
 
-// logTop liest Log-Spitze, Heimat-Geo und Geo-Sequenz des Aggregats. Im
+type stagedEvent struct {
+	decl    *eventDecl
+	payload any
+	data    []byte
+	eventID string
+}
+
+func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
+	m := a.rt.m
+	sts := make([]stagedEvent, len(payloads))
+	for i, p := range payloads {
+		v := reflect.ValueOf(p)
+		if v.Kind() == reflect.Pointer {
+			v = v.Elem()
+			p = v.Interface()
+		}
+		decl := m.es.byType[v.Type()]
+		if decl == nil {
+			return nil, fmt.Errorf("orm: %s: Event-Typ %T ist nicht deklariert", m.name, p)
+		}
+		data, err := json.Marshal(p)
+		if err != nil {
+			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
+		}
+		sts[i] = stagedEvent{decl: decl, payload: p, data: data, eventID: NewID().String()}
+	}
+	return sts, nil
+}
+
+// checkTop prüft optimistisch gegen die Log-Spitze: Liegt sie über der
+// geladenen Version, war jemand schneller. Kleiner darf sie sein (Events vor dem
+// Snapshot archiviert); Duplikate verhindert der Primärschlüssel. Das Geo klebt
+// ab dem ersten Event am Aggregat, unabhängig vom Context.
+func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) error {
+	top, found, err := a.logTop(ctx, q)
+	if err != nil || !found {
+		return err
+	}
+	// Der Context kann inzwischen einem anderen Tenant gehören.
+	if a.rt.m.tenanted() && top.tenant != p.tenant.String() {
+		return ErrNotFound
+	}
+	if top.version > a.version {
+		return ErrVersionConflict
+	}
+	p.geo = top.geo
+	return nil
+}
+
+// logRow ist die Log-Zeile des i-ten Events in der Reihenfolge von logColumns.
+func (a *Aggregate) logRow(p *pendingAppend, i int) ([]any, error) {
+	st := p.events[i]
+	full := a.rt.m.es.fullType(st.decl.name, st.decl.version)
+	typeID, ok := a.rt.h.db().esTypes.idOf(full)
+	if !ok {
+		return nil, fmt.Errorf("orm: Event-Typ %q fehlt im Wörterbuch", full)
+	}
+	row := []any{a.id.String(), a.version + int64(i) + 1, p.geo, st.eventID, p.now.Format(timeFormat), typeID, string(st.data)}
+	if a.rt.m.tenanted() {
+		row = append(row, p.tenant.String())
+	}
+	return row, nil
+}
+
+func (a *Aggregate) applyStaged(p *pendingAppend) error {
+	p.applied = true
+	for i, st := range p.events {
+		e := Event{Type: st.decl.name, Version: st.decl.version, Time: p.now, Seq: a.version + int64(i) + 1, Payload: st.payload}
+		if err := a.self.(applier).Apply(e); err != nil {
+			return fmt.Errorf("orm: %s.Apply: %w", a.rt.m.name, err)
+		}
+	}
+	return nil
+}
+
+// stateRow ist die Read-Model-Zeile nach Apply. Sie geht in derselben
+// Transaktion wie die Events hinaus: Damit stimmt das Read-Model ab dem Commit
+// auf jedem Knoten, ohne auf einen Worker zu warten. Der bleibt das Netz
+// darunter (Reaktoren, Snapshots, Nachprojektion).
+func (a *Aggregate) stateRow(p *pendingAppend) ([]any, error) {
+	return a.rt.h.db().readModelRow(a.rt.m, a.id.String(), p.tenant, p.geo,
+		reflect.ValueOf(a.self).Elem(), a.version+int64(len(p.events)))
+}
+
+// queueAppend überlässt das Schreiben der Warteschlange der Region.
+func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	if err := a.checkTop(ctx, d.qr(), p); err != nil {
+		return err
+	}
+	job := &appendJob{aggregate: a.id.String(), done: make(chan struct{})}
+	for i := range p.events {
+		row, err := a.logRow(p, i)
+		if err != nil {
+			return err
+		}
+		job.events = append(job.events, row)
+	}
+	err := a.applyStaged(p)
+	if err != nil {
+		return err
+	}
+	if job.state, err = a.stateRow(p); err != nil {
+		return err
+	}
+	if err := d.appendQueue(m, p.geo).submit(ctx, job); err != nil {
+		return err
+	}
+	p.lastSeq = job.lastSeq
+	return nil
+}
+
+// appendRetries: Unter echter Nebenläufigkeit können zwei Appends dieselbe
+// Geo-Sequenz ziehen, wo das Backend keine Advisory-Sperren kennt.
+const appendRetries = 8
+
+// appendInTx schreibt in einer eigenen Transaktion. Wiederholt wird nur, solange
+// Apply noch nicht lief: Danach trägt der Zustand im Speicher die Events schon,
+// ein zweiter Durchlauf wendete sie doppelt an.
+func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
+	d, log := a.rt.h.db(), esEventsTable(a.rt.m)
+	for attempt := 1; ; attempt++ {
+		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx.q(), p) })
+		if err == nil || p.applied || attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+}
+
+// writeAppend schreibt in der laufenden Transaktion.
+func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	if err := a.checkTop(ctx, q, p); err != nil {
+		return err
+	}
+	// Erst sperren, dann die Geo-Sequenz lesen: In der Zwischenzeit kann ein
+	// anderer Append committet haben.
+	if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
+		return err
+	}
+	if err := q.QueryRowContext(ctx, m.es.sqlGeoSeq, p.geo).Scan(&p.lastSeq); err != nil {
+		return err
+	}
+	for i := range p.events {
+		row, err := a.logRow(p, i)
+		if err != nil {
+			return err
+		}
+		p.lastSeq++
+		if _, err := q.ExecContext(ctx, m.es.sqlInsert, append(row, p.lastSeq)...); err != nil {
+			return err
+		}
+	}
+	// Ein Apply-Fehler nimmt die Events mit der Transaktion zurück.
+	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	state, err := a.stateRow(p)
+	if err != nil {
+		return err
+	}
+	return d.upsertReadModelRow(ctx, q, m, state)
+}
+
+type logPos struct {
+	version     int64
+	geo, tenant string
+}
+
+// logTop liest Log-Spitze und Heimat-Geo des Aggregats. Im
 // Heimat-Geo des Tenants zuerst — nur dort, damit eine fehlende Region
 // den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
 // es in allen Regionen gesucht: sonst legte der Append es in der falschen
 // Region neu an und das Geo-Pinning risse.
 func (a *Aggregate) logTop(ctx context.Context, q queryer) (top logPos, found bool, err error) {
 	m := a.rt.m
-	query, args := m.es.sqlTopAndSeq, []any{a.id.String()}
+	query, args := m.es.sqlTop, []any{a.id.String()}
 	if home, ok := a.rt.h.db().homeGeo(ctx, m); ok {
-		query, args = m.es.sqlTopAndSeqHome, append(args, home)
+		query, args = m.es.sqlTopHome, append(args, home)
 	}
 	read := func(query string, args ...any) error {
-		return q.QueryRowContext(ctx, query, args...).Scan(&top.version, &top.geo, &top.tenant, &top.geoSeq)
+		return q.QueryRowContext(ctx, query, args...).Scan(&top.version, &top.geo, &top.tenant)
 	}
 	err = read(query, args...)
 	if err == sql.ErrNoRows && a.version > 0 && len(args) > 1 {
-		err = read(m.es.sqlTopAndSeq, a.id.String())
+		err = read(m.es.sqlTop, a.id.String())
 	}
 	if err == sql.ErrNoRows {
 		return top, false, nil // neues Aggregat, Geo bleibt das aus dem Context

@@ -36,7 +36,7 @@ func knotenDB(t *testing.T) (*DB, context.Context, *Gebaeude) {
 func TestInsertManyMitVerweisenAufFruehereZeilen(t *testing.T) {
 	t.Parallel()
 	db, ctx, haus := knotenDB(t)
-	const n = 2*insertBatch + 7
+	const n = 2*rowsPerInsert + 7
 	rows := make([]*Knoten, n)
 	for i := range rows {
 		rows[i] = &Knoten{ID: NewID(), Name: strconv.Itoa(i), Haus: haus.ID}

@@ -94,6 +94,7 @@ type model struct {
 	sqlc struct {
 		selectList   string
 		insert       string
+		rows         insertPlan // zu insert, für viele Zeilen
 		getByPK      string
 		update       string
 		upsert       string
@@ -355,28 +356,22 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 	}
 	m.es = es
 
-	// Append-Statements einmalig bauen. Spitze + Geo-Sequenz kombiniert:
-	// der Normalfall (bestehendes Aggregat) braucht dann nur EINE Abfrage
-	// vor dem Insert statt zwei.
+	// Append-Statements einmalig bauen.
 	ev := m.table + "_events" // esEventsTable ist hier noch nicht nutzbar (Zyklus vermeiden)
 	tenantCol := "''"
 	if m.tenanted() {
 		tenantCol = "tenant_id"
 	}
-	topAndSeq := func(scope string) string {
-		return fmt.Sprintf(`SELECT a.cur, a.geo, a.tenant,
-		COALESCE((SELECT MAX(e.seq) FROM %q e WHERE e.geo = a.geo), 0)
-		FROM (SELECT aggregate_seq AS cur, geo, %s AS tenant FROM %q WHERE aggregate_id = ?%s
-		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, tenantCol, ev, scope)
+	top := func(scope string) string {
+		return fmt.Sprintf(`SELECT aggregate_seq, geo, %s FROM %q WHERE aggregate_id = ?%s
+		ORDER BY aggregate_seq DESC LIMIT 1`, tenantCol, ev, scope)
 	}
-	es.sqlTopAndSeq = topAndSeq("")
-	es.sqlTopAndSeqHome = topAndSeq(" AND geo = ?")
+	es.sqlTop = top("")
+	es.sqlTopHome = top(" AND geo = ?")
 	es.sqlGeoSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE geo = ?`, ev)
-	insCols := []string{"aggregate_id", "aggregate_seq", "geo", "seq", "event_id", "occurred_at", "type_id", "data"}
-	if m.tenanted() {
-		insCols = append(insCols, "tenant_id")
-	}
-	es.sqlInsert = insertSQL(ev, insCols)
+	cols, kinds := logColumns(m)
+	es.rows = insertPlan{table: ev, cols: append(cols, "seq"), kinds: append(kinds, kInt)}
+	es.sqlInsert = es.rows.one()
 	return nil
 }
 
@@ -610,21 +605,27 @@ func (m *model) buildSQL() {
 	}
 	m.sqlc.selectList = quoteAll(m.readColumns()...)
 
-	insCols := append([]string{}, cols...)
+	rows := insertPlan{table: m.table}
+	insertColumn := func(name string, kind colKind) {
+		rows.cols, rows.kinds = append(rows.cols, name), append(rows.kinds, kind)
+	}
+	for _, f := range m.fields {
+		insertColumn(f.column, colKindOf(f))
+	}
 	for _, f := range m.lookups {
-		insCols = append(insCols, f.lookupColumn())
+		insertColumn(f.lookupColumn(), kBlob)
 	}
 	if m.tenanted() {
-		insCols = append(insCols, "tenant_id")
+		insertColumn("tenant_id", kText)
 	}
-	insCols = append(insCols, "geo")
+	insertColumn("geo", kText)
 	if m.opts.geoMode == geoFlexible {
-		insCols = append(insCols, "geo_replicas")
+		insertColumn("geo_replicas", kText)
 	}
 	if m.opts.verified {
-		insCols = append(insCols, rowMACColumn)
+		insertColumn(rowMACColumn, kBlob)
 	}
-	m.sqlc.insert = insertSQL(m.table, insCols)
+	m.sqlc.rows, m.sqlc.insert = rows, rows.one()
 
 	g := fmt.Sprintf("SELECT %s FROM %q WHERE %q = ?", m.sqlc.selectList, m.table, m.pk.column)
 	if m.tenanted() {

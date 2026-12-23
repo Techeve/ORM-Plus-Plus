@@ -108,7 +108,7 @@ func (sqliteDialect) autoPK() string { return "INTEGER PRIMARY KEY" }
 
 func (sqliteDialect) limitAll() string { return "-1" }
 
-func (sqliteDialect) batchesInserts() bool { return false }
+func (sqliteDialect) unnest([]colKind) string { return "" }
 
 // forUpdate: SQLite emuliert über die serialisierte Schreib-Connection
 // (txlock=immediate) — verhaltensgleich, kein Suffix nötig.

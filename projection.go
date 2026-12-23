@@ -505,29 +505,52 @@ func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after strin
 const rebuildBatch = 200
 
 // upsertReadModel schreibt den Zustand eines Aggregats als Read-Model-Zeile.
-//
-// Nur VORWÄRTS: eine Zeile mit höherer aggregate_seq bleibt stehen. Der
-// Schreibpfad (Append) und der Worker schreiben dieselbe Zeile; der Worker
-// faltet zu SEINER Lesezeit und darf einen inzwischen neueren Stand nicht
-// mit einem älteren überschreiben.
 func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) error {
-	cols := []string{"id"}
-	vals := []any{aggID}
+	row, err := d.readModelRow(m, aggID, tenant, geo, rv, version)
+	if err != nil {
+		return err
+	}
+	return d.upsertReadModelRow(ctx, q, m, row)
+}
+
+func (d *DB) upsertReadModelRow(ctx context.Context, q queryer, m *model, row []any) error {
+	cols, _ := readModelColumns(m)
+	_, err := q.ExecContext(ctx, insertSQL(m.table, cols)+d.readModelConflict(m, cols), row...)
+	return err
+}
+
+func readModelColumns(m *model) ([]string, []colKind) {
+	cols, kinds := []string{"id"}, []colKind{kText}
+	for _, f := range m.fields {
+		cols, kinds = append(cols, f.column), append(kinds, colKindOf(f))
+	}
+	if m.tenanted() {
+		cols, kinds = append(cols, "tenant_id"), append(kinds, kText)
+	}
+	return append(cols, "geo", "aggregate_seq"), append(kinds, kText, kInt)
+}
+
+// readModelRow liefert die Werte in der Reihenfolge von readModelColumns.
+func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) ([]any, error) {
+	row := []any{aggID}
 	for _, f := range m.fields {
 		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		cols = append(cols, f.column)
-		vals = append(vals, v)
+		row = append(row, v)
 	}
 	if m.tenanted() {
-		cols = append(cols, "tenant_id")
-		vals = append(vals, tenant.String())
+		row = append(row, tenant.String())
 	}
-	cols = append(cols, "geo", "aggregate_seq")
-	vals = append(vals, geo, version)
+	return append(row, geo, version), nil
+}
 
+// readModelConflict: nur VORWÄRTS, eine Zeile mit höherer aggregate_seq bleibt
+// stehen. Der Schreibpfad (Append) und der Worker schreiben dieselbe Zeile; der
+// Worker faltet zu SEINER Lesezeit und darf einen inzwischen neueren Stand nicht
+// mit einem älteren überschreiben.
+func (d *DB) readModelConflict(m *model, cols []string) string {
 	var updates []string
 	for _, c := range cols[1:] {
 		updates = append(updates, fmt.Sprintf("%q = excluded.%q", c, c))
@@ -538,11 +561,8 @@ func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID str
 	if d.partModel(m) {
 		target = `"id", "geo"`
 	}
-	query := insertSQL(m.table, cols) + fmt.Sprintf(
-		` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
+	return fmt.Sprintf(` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
 		target, strings.Join(updates, ", "), m.table)
-	_, err := q.ExecContext(ctx, query, vals...)
-	return err
 }
 
 // reconcileProjection projiziert Aggregate nach, deren Read-Model-Zeile

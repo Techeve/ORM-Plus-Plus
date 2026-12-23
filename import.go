@@ -433,8 +433,40 @@ func insertPending(ctx context.Context, h Handle, rows []pendingRow) error {
 		for len(rows) > 0 && rows[0].m == first.m {
 			vals, rows = append(vals, rows[0].vals), rows[1:]
 		}
-		if err := insertRows(ctx, h, insertSQL(first.m.table, first.cols), vals); err != nil {
+		if err := insertRows(ctx, h, first.m.sqlc.rows, vals); err != nil {
 			return fmt.Errorf("orm: Import: %s einfügen: %w", first.m.name, err)
+		}
+	}
+	return nil
+}
+
+// insertEvents hängt Events in ihrer Reihenfolge ans Ende der Zielregion.
+func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, tenant ID, geo string) error {
+	rows := map[*model][][]any{}
+	for _, e := range events {
+		row := []any{e.aggID, e.aggSeq, geo, e.eventID, e.occurred, e.typeID, e.data}
+		if e.m.tenanted() {
+			row = append(row, tenant.String())
+		}
+		rows[e.m] = append(rows[e.m], row)
+	}
+	for _, m := range d.reg.ordered {
+		if len(rows[m]) == 0 {
+			continue
+		}
+		if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+			return err
+		}
+		var top int64
+		if err := tx.q().QueryRowContext(ctx, m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
+			return err
+		}
+		for i := range rows[m] {
+			top++
+			rows[m][i] = append(rows[m][i], top)
+		}
+		if err := insertRows(ctx, tx, m.es.rows, rows[m]); err != nil {
+			return fmt.Errorf("orm: Import: Events von %s einfügen: %w", m.name, err)
 		}
 	}
 	return nil
@@ -452,26 +484,8 @@ func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string)
 		if err := insertPending(ctx, tx, p.rows); err != nil {
 			return err
 		}
-		tops := map[*model]int64{}
-		for _, e := range p.events {
-			top, ok := tops[e.m]
-			if !ok {
-				if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(e.m), geo); err != nil {
-					return err
-				}
-				if err := q.QueryRowContext(ctx, e.m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
-					return err
-				}
-			}
-			top++
-			tops[e.m] = top
-			args := []any{e.aggID, e.aggSeq, geo, top, e.eventID, e.occurred, e.typeID, e.data}
-			if e.m.tenanted() {
-				args = append(args, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, e.m.es.sqlInsert, args...); err != nil {
-				return fmt.Errorf("orm: Import: Event %s einfügen: %w", e.m.name, err)
-			}
+		if err := d.insertEvents(ctx, tx, p.events, tenant, geo); err != nil {
+			return err
 		}
 		for _, s := range p.snaps {
 			cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
