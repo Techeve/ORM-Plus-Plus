@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,46 @@ func TestMehrereInstanzenGleichzeitig(t *testing.T) {
 		if n := halter.Load(); n != 1 {
 			t.Errorf("%d Halter nach %q", n, vorher)
 		}
+	}
+}
+
+// Meldet execDDL Erfolg, muss die Instanz das Ergebnis auch sehen: Migrate
+// liest gleich danach die Spalten und baut darauf auf.
+func TestGleichzeitigeDDLIstSichtbar(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	bg := context.Background()
+	dbs := make([]*DB, 4)
+	for i := range dbs {
+		db, err := Open(store())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		dbs[i] = db
+	}
+	for _, step := range []struct{ stmt, table, column string }{
+		{`CREATE TABLE IF NOT EXISTS sichtbar_a (id TEXT PRIMARY KEY)`, "sichtbar_a", "id"},
+		{`CREATE TABLE "sichtbar_b" (id TEXT PRIMARY KEY)`, "sichtbar_b", "id"},
+		{`ALTER TABLE sichtbar_a ADD COLUMN neu TEXT NOT NULL DEFAULT ''`, "sichtbar_a", "neu"},
+		{`ALTER TABLE "sichtbar_b" ADD COLUMN "neu" TEXT`, "sichtbar_b", "neu"},
+	} {
+		var wg sync.WaitGroup
+		for _, db := range dbs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := db.execDDL(bg, step.stmt); err != nil {
+					t.Errorf("%s: %v", step.stmt, err)
+					return
+				}
+				cols, err := db.dial.tableColumns(db.q(), step.table)
+				if err != nil || !slices.Contains(cols, step.column) {
+					t.Errorf("%s: Spalten %v, %v", step.stmt, cols, err)
+				}
+			}()
+		}
+		wg.Wait()
 	}
 }
 
