@@ -689,6 +689,7 @@ const (
 )
 
 var (
+	tablespaceSet   = regexp.MustCompile(`^\s*SET LOCAL default_tablespace = '(?:[^']|'')*';\s*`)
 	createTableStmt = regexp.MustCompile(`^\s*CREATE TABLE (?:IF NOT EXISTS )?"?([^"\s(]+)`)
 	addColumnStmt   = regexp.MustCompile(`^\s*ALTER TABLE "?([^"\s]+)"? ADD COLUMN "?([^"\s]+)`)
 )
@@ -696,6 +697,7 @@ var (
 // ddlVisible prüft, ob diese Instanz die angelegte Tabelle bzw. Spalte sieht.
 // Andere Objekte (Indizes, Trigger) liest niemand gleich danach.
 func (d *DB) ddlVisible(stmt string) (bool, error) {
+	stmt = ddlBody(stmt)
 	m := createTableStmt.FindStringSubmatch(stmt)
 	if m == nil {
 		m = addColumnStmt.FindStringSubmatch(stmt)
@@ -715,9 +717,13 @@ func (d *DB) ddlVisible(stmt string) (bool, error) {
 	return slices.Contains(cols, m[2]), err
 }
 
+// ddlBody ist die Anweisung ohne die Tablespace-Vorgabe davor.
+func ddlBody(stmt string) string { return tablespaceSet.ReplaceAllString(stmt, "") }
+
 // alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
 // ausgeführt hat.
 func alreadyApplied(stmt string, err error) bool {
+	stmt = ddlBody(stmt)
 	msg := err.Error()
 	if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") {
 		return strings.Contains(msg, "already exists")

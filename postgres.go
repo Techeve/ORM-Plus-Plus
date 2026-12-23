@@ -301,7 +301,7 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 	stmts := []string{fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q DEFAULT`,
 		geoPartName(table, geoDefaultRegion), table)}
 	for _, r := range regions {
-		stmts = append(stmts, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q FOR VALUES IN (%s)%s`,
+		stmts = append(stmts, tablespaceDefault(r.placement)+fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q FOR VALUES IN (%s)%s`,
 			geoPartName(table, r.name), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
 	}
 	return stmts
@@ -333,7 +333,7 @@ func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement)
 		fmt.Sprintf(`INSERT INTO %q SELECT d.* FROM %q d WHERE d."geo" = %s
 			AND NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`, part, def, lit, part, strings.Join(match, " AND ")),
 		fmt.Sprintf(`DELETE FROM %q WHERE "geo" = %s`, def, lit),
-		fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
+		tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
 		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
 	}
 }
@@ -496,6 +496,15 @@ func (d pgDialect) tablespaceClause(placement string) string {
 		return fmt.Sprintf(" WITH (COLOCATION = false) TABLESPACE %q", placement)
 	}
 	return fmt.Sprintf(" TABLESPACE %q", placement)
+}
+
+// tablespaceDefault steht vor jeder Anweisung, die einer Partition Indizes
+// verschafft: sie erben den Tablespace der Partition nicht.
+func tablespaceDefault(placement string) string {
+	if placement == "" {
+		return ""
+	}
+	return "SET LOCAL default_tablespace = " + sqlLit(placement) + "; "
 }
 
 // geoPartName ist der Tabellenname der Geo-Partition einer Region.

@@ -214,14 +214,20 @@ func createTableSQL(d *DB, m *model) []string {
 
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table,
 		strings.Join(append(cols, constraints...), ",\n  "))
-	var stmts []string
 	if part {
-		stmts = append(stmts, create+dial.partitionClause())
-		stmts = append(stmts, dial.partitionSQL(m.table, d.regionPlacements())...)
-	} else {
-		stmts = append(stmts, create)
+		create += dial.partitionClause()
 	}
-	return append(stmts, createIndexSQL(modelIndexes(m, part))...)
+	return d.withIndexes(m, create, part)
+}
+
+// withIndexes hängt an CREATE TABLE die Indizes und dann die Partitionen:
+// jede übernimmt die Indizes beim Anlegen, in ihrer Region.
+func (d *DB) withIndexes(m *model, create string, part bool) []string {
+	stmts := append([]string{create}, createIndexSQL(modelIndexes(m, part))...)
+	if part {
+		stmts = append(stmts, d.dial.partitionSQL(m.table, d.regionPlacements())...)
+	}
+	return stmts
 }
 
 // addMissingIndexes legt nachträglich deklarierte Indizes auf bestehenden
@@ -264,16 +270,11 @@ func esReadModelSQL(d *DB, m *model) []string {
 		`geo TEXT NOT NULL DEFAULT 'local'`,
 		fmt.Sprintf(`"aggregate_seq" %s NOT NULL DEFAULT 0`, dial.columnType(kInt)))
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table, strings.Join(cols, ",\n  "))
-	var stmts []string
 	if part {
 		create = fmt.Sprintf("CREATE TABLE %q (\n  %s,\n  PRIMARY KEY (%s)\n)%s",
 			m.table, strings.Join(cols, ",\n  "), quoteAll("id", "geo"), dial.partitionClause())
-		stmts = append(stmts, create)
-		stmts = append(stmts, dial.partitionSQL(m.table, d.regionPlacements())...)
-	} else {
-		stmts = append(stmts, create)
 	}
-	return append(stmts, createIndexSQL(modelIndexes(m, part))...)
+	return d.withIndexes(m, create, part)
 }
 
 func esColumnDDL(dial dialect, f *field) string {
@@ -307,8 +308,8 @@ func esEventsSQL(dial dialect, m *model, regions []regionPlacement) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, part)}
-	stmts = append(stmts, dial.partitionSQL(t, regions)...)
-	return append(stmts, eventIndexes(m)[0].createSQL())
+	stmts = append(stmts, eventIndexes(m)[0].createSQL())
+	return append(stmts, dial.partitionSQL(t, regions)...)
 }
 
 // esArchiveSQL erzeugt die Archiv-Nebentabelle: gleiche Spalten wie der
@@ -339,10 +340,11 @@ func esArchiveSQL(d *DB, m *model) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, clause)}
+	stmts = append(stmts, eventIndexes(m)[1].createSQL())
 	if d.partModel(m) {
 		stmts = append(stmts, dial.partitionSQL(t, d.regionPlacements())...)
 	}
-	return append(stmts, eventIndexes(m)[1].createSQL())
+	return stmts
 }
 
 // esSnapshotsSQL erzeugt die Snapshot-Tabelle eines ES-Models. Nicht

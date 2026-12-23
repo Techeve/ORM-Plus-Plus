@@ -437,6 +437,27 @@ func TestRemoveRegion(t *testing.T) {
 	}
 }
 
+// placementRegions liest die Regionen samt Tablespace aus ORMPP_TEST_PLACEMENTS.
+func placementRegions(t *testing.T) []RegionDecl {
+	t.Helper()
+	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
+	if spec == "" {
+		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
+	}
+	var regionen []RegionDecl
+	for _, teil := range strings.Split(spec, ",") {
+		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
+		if !ok {
+			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
+		}
+		regionen = append(regionen, Region(r, Placement(ts)))
+	}
+	if len(regionen) < 2 {
+		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	}
+	return regionen
+}
+
 // TestGeoResidenzPhysisch ist der eigentliche Nachweis: er misst nicht den
 // Spaltenwert, sondern wo die Tablets liegen. Er braucht einen echten
 // Mehr-Knoten-Cluster mit mindestens zwei Platzierungen und zwei
@@ -448,23 +469,11 @@ func TestRemoveRegion(t *testing.T) {
 // Aufbau des Clusters und der Tablespaces: docker-compose.geo.yml.
 func TestGeoResidenzPhysisch(t *testing.T) {
 	t.Parallel()
-	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
-	if spec == "" {
-		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
-	}
 	bg := context.Background()
-	var regionen []RegionDecl
+	regionen := placementRegions(t)
 	var namen []string
-	for _, teil := range strings.Split(spec, ",") {
-		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
-		if !ok {
-			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
-		}
-		regionen = append(regionen, Region(r, Placement(ts)))
-		namen = append(namen, r)
-	}
-	if len(regionen) < 2 {
-		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	for _, r := range regionen {
+		namen = append(namen, r.name)
 	}
 	db, ctx := geoTestDB(t, newTestStore(t), regionen...)
 	if !partitioniert(db) {

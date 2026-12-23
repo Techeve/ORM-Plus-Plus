@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"reflect"
@@ -181,4 +182,102 @@ func TestEventIndexes(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
+}
+
+func regionTestDB(t *testing.T, store func() Driver, regions ...RegionDecl) (*DB, context.Context) {
+	t.Helper()
+	db, err := Open(store())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	Register[Ticket](db, EventSourced(), ticketEvents())
+	Register[GeoFirma](db, CRUD())
+	Register[GeoVertrag](db, CRUD())
+	if len(regions) > 0 {
+		Topology(db, regions...)
+	}
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return db, WithTenant(context.Background(), SingleTenant)
+}
+
+// checkIndexPlacement prüft am Katalog: jeder Index einer Partition liegt in
+// deren Tablespace.
+func checkIndexPlacement(t *testing.T, db *DB) {
+	t.Helper()
+	rows, err := db.q().QueryContext(context.Background(), `
+		SELECT t.relname, i.relname, COALESCE(tts.spcname, ''), COALESCE(its.spcname, '')
+		FROM pg_class t
+		JOIN pg_inherits h ON h.inhrelid = t.oid
+		JOIN pg_index x ON x.indrelid = t.oid
+		JOIN pg_class i ON i.oid = x.indexrelid
+		LEFT JOIN pg_tablespace tts ON tts.oid = t.reltablespace
+		LEFT JOIN pg_tablespace its ON its.oid = i.reltablespace
+		WHERE t.relnamespace = current_schema()::regnamespace AND t.relkind = 'r'
+		ORDER BY t.relname, i.relname`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	placed := 0
+	for rows.Next() {
+		var table, index, want, got string
+		if err := rows.Scan(&table, &index, &want, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s: Index %s liegt in %q, die Partition in %q", table, index, got, want)
+		}
+		if want != "" {
+			placed++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if placed == 0 {
+		t.Fatal("kein Index in einer regionsgebundenen Partition gefunden")
+	}
+}
+
+// Ein Index außerhalb der Region seiner Zeilen kostet bei jedem Schreiben den
+// Weg dorthin und hält die indizierten Werte außer Landes.
+func TestIndexInDerRegion(t *testing.T) {
+	t.Parallel()
+	regions := placementRegions(t)
+	fresh, _ := regionTestDB(t, newTestStore(t), regions...)
+	if !partitioniert(fresh) {
+		t.Skip("Backend partitioniert nicht")
+	}
+	checkIndexPlacement(t, fresh)
+
+	store := newTestStore(t)
+	db, ctx := regionTestDB(t, store) // ohne Topologie: alles nach "local"
+	firma := &GeoFirma{Name: "Vorher"}
+	if err := Repo[GeoFirma](db).Insert(ctx, firma); err != nil {
+		t.Fatal(err)
+	}
+	if err := Repo[GeoVertrag](db).Insert(ctx, &GeoVertrag{FirmaID: firma.ID, Nummer: "V-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "Vorher"}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// Umbau zur ersten Region: die "local"-Zeilen landen in der DEFAULT-Partition.
+	db1, _ := regionTestDB(t, store, regions[0])
+	checkIndexPlacement(t, db1)
+	db1.Close()
+
+	// Eine zusätzliche Region und eine, die Zeilen aus der DEFAULT-Partition übernimmt.
+	db2, _ := regionTestDB(t, store, regions[0], regions[1], Region("local", Placement(regions[1].placement)))
+	for _, table := range []string{"geo_firma", "geo_vertrag", "ticket_events"} {
+		if n, err := db2.countGeoRows(context.Background(), geoPartName(table, "local"), "local"); err != nil || n != 1 {
+			t.Fatalf("%s: %d Zeilen in der local-Partition (%v)", table, n, err)
+		}
+	}
+	checkIndexPlacement(t, db2)
 }
