@@ -291,14 +291,17 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
 	if !r.h.inTx() {
-		row, seen, err := d.readForSwap(ctx, m, pk, tenant)
 		var done bool
-		switch {
-		case errors.Is(err, ErrNotFound):
-			done, err = r.insertNew(ctx, r.h, vals)
-		case err == nil && seen != nil:
-			done, err = r.rewrite(ctx, r.h, rv, row, tenant, vals, seen)
-		}
+		err := retryConflicts(ctx, func() (err error) {
+			row, seen, err := d.readForSwap(ctx, m, pk, tenant)
+			switch {
+			case errors.Is(err, ErrNotFound):
+				done, err = r.insertNew(ctx, r.h, vals)
+			case err == nil && seen != nil:
+				done, err = r.rewrite(ctx, r.h, rv, row, tenant, vals, seen)
+			}
+			return err
+		})
 		if done || err != nil {
 			return err
 		}

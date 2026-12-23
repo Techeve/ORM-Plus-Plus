@@ -66,6 +66,18 @@ state without waiting for a worker. Every `Append` then triggers the chain:
 built-in projection (catches up, forward only) → `OnEvent` reactors →
 `Watch` streams.
 
+## Many writers
+
+Appends to different aggregates may run at the same time. On PostgreSQL and
+YugabyteDB, ORM++ writes all appends that arrive while a transaction is running
+together in the next one; a single append does not wait. This applies per app
+instance and region. Appends inside your own `Tx` are written one by one and
+keep the region busy until it ends, so do no lengthy work there.
+
+If the context expires while an append is already on its way, it may still end up
+in the log, as with a lost connection. The object reloads itself before the next
+`Append`.
+
 ## Reading: state, history, time travel
 
 ```go

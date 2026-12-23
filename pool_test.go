@@ -40,6 +40,10 @@ func TestPoolVorgaben(t *testing.T) {
 			t.Errorf("%q: %d Verbindungen, Lebensdauer %v, Leerlauf %v", query, cfg.MaxConns, cfg.MaxConnLifetime, cfg.MaxConnIdleTime)
 		}
 	}
+	if cfg, err := (pgDriver{dsn: "host=h user=u pool_max_conns = 7 connect_timeout = 2"}).poolConfig(); err != nil ||
+		cfg.MaxConns != 7 || cfg.ConnConfig.ConnectTimeout != 2*time.Second {
+		t.Errorf("DSN mit Leerzeichen: %+v (%v)", cfg, err)
+	}
 	if _, err := (pgDriver{dsn: dsn + "?pool_max_conns=0"}).poolConfig(); err == nil {
 		t.Error("pool_max_conns=0 angenommen")
 	}

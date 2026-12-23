@@ -59,6 +59,27 @@ func TestSiegelGleichzeitigesUpdate(t *testing.T) {
 func TestSiegelGleichzeitigesUpsert(t *testing.T) {
 	t.Parallel()
 	db, ctx := siegelDB(t)
+	upsertGleichzeitig(t, db, ctx)
+}
+
+// Unter Snapshot-Isolation bricht die Datenbank einen der Schreiber ab; ORM++
+// wiederholt ihn.
+func TestSiegelGleichzeitigesUpsertSnapshot(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	db := mussStarten(t, func() Driver {
+		driver := store()
+		if pg, ok := driver.(pgDriver); ok {
+			pg.dsn += dsnSep(pg.dsn) + "default_transaction_isolation=repeatable%20read"
+			return pg
+		}
+		return driver
+	}, siegelSetup(Verified()), siegelSchluessel)
+	upsertGleichzeitig(t, db, WithTenant(context.Background(), SingleTenant))
+}
+
+func upsertGleichzeitig(t *testing.T, db *DB, ctx context.Context) {
+	t.Helper()
 	id := NewID()
 	const clients, each = 4, 5
 	gleichzeitig(t, clients, func() error {

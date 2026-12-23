@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +71,11 @@ func (q *appendQueue) submit(ctx context.Context, job *appendJob) error {
 	case <-job.done:
 		return job.err
 	case <-ctx.Done():
+	}
+	select {
+	case <-job.done: // im selben Moment fertig geworden
+		return job.err
+	default:
 		q.drop(job)
 		return ctx.Err()
 	}
@@ -123,7 +129,7 @@ func (q *appendQueue) next() []*appendJob {
 // halbiert, bis nur der Verursacher scheitert.
 func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
 	err := d.appendTogether(m, geo, jobs)
-	if len(jobs) > 1 && rejectsData(err) {
+	if len(jobs) > 1 && rejectsData(err) && !isSeqCollision(err, esEventsTable(m)) {
 		half := len(jobs) / 2
 		d.writeAppends(m, geo, jobs[:half])
 		d.writeAppends(m, geo, jobs[half:])
@@ -134,16 +140,17 @@ func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
 	}
 }
 
-// rejectsData: Der Fehler hängt an den Werten (SQLSTATE-Klassen 22 und 23),
-// nicht am Zustand der Datenbank.
+// rejectsData: Der Fehler hängt an den Werten, nicht am Zustand der Datenbank:
+// ungültig (SQLSTATE-Klasse 22), Constraint (23) oder zu groß (54).
 func rejectsData(err error) bool {
 	var pg *pgconn.PgError
-	return errors.As(err, &pg) && (strings.HasPrefix(pg.Code, "22") || strings.HasPrefix(pg.Code, "23"))
+	return errors.As(err, &pg) && slices.Contains([]string{"22", "23", "54"}, pg.Code[:2])
 }
 
 func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
-	ctx, cancel := context.WithTimeout(context.Background(), d.regionTimeout)
-	defer cancel()
+	// Ohne Frist: Hält eine fremde Transaktion die Region, entscheidet jeder
+	// Aufrufer mit seinem Kontext, wie lange er wartet.
+	ctx := context.Background()
 	log := esEventsTable(m)
 	var events, states [][]any
 	for _, j := range jobs {

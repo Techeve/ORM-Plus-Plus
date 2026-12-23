@@ -43,3 +43,23 @@ func TestAlterColumnHasSingleDefault(t *testing.T) {
 		t.Fatalf("Nullwert-Vorgabe fehlt: %q", ddl)
 	}
 }
+
+// Eine an ihre Region gebundene Partition darf auf YugabyteDB nicht im
+// gemeinsamen Tablet einer Colocation-Datenbank landen.
+func TestPlacementSchliesstColocationAus(t *testing.T) {
+	t.Parallel()
+	regions := []regionPlacement{{name: "eu", placement: "ts_eu"}, {name: "frei"}}
+	for dialect, want := range map[string]string{
+		"yugabyte": ` WITH (COLOCATION = false) TABLESPACE "ts_eu"`,
+		"postgres": ` TABLESPACE "ts_eu"`,
+	} {
+		d := pgDialect{n: dialect}
+		stmts := d.partitionSQL("note", regions)
+		if len(stmts) != 3 || !strings.HasSuffix(stmts[1], "('eu')"+want) || strings.Contains(stmts[2], "TABLESPACE") {
+			t.Errorf("%s: %q", dialect, stmts)
+		}
+		if adopt := d.adoptRegionSQL("note", []string{"id"}, regions[0])[0]; !strings.HasSuffix(adopt, want) {
+			t.Errorf("%s: %q", dialect, adopt)
+		}
+	}
+}

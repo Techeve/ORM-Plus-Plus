@@ -172,9 +172,9 @@ type selfLink struct {
 	target any
 }
 
+// pendingRow ist eine Zeile in der Spaltenreihenfolge von m.sqlc.rows.
 type pendingRow struct {
 	m    *model
-	cols []string
 	vals []any
 }
 
@@ -339,7 +339,6 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
 		}
 	}
-	cols := make([]string, 0, len(m.fields)+3)
 	vals := make([]any, 0, len(m.fields)+3)
 	cell := m.cell(tenant, rv.FieldByIndex(m.pk.index).Interface().(ID).String())
 	for _, f := range m.fields {
@@ -347,7 +346,6 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
 		}
-		cols = append(cols, f.column)
 		vals = append(vals, v)
 	}
 	// Lookup-Indizes sind abgeleitete Daten: beim Import mit dem AKTUELLEN
@@ -358,13 +356,10 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s (lookup): %w", m.name, f.name, err)
 		}
-		cols = append(cols, f.lookupColumn())
 		vals = append(vals, v)
 	}
-	cols = append(cols, "tenant_id", "geo")
 	vals = append(vals, tenant.String(), geo)
 	if m.opts.geoMode == geoFlexible {
-		cols = append(cols, "geo_replicas")
 		vals = append(vals, replicas)
 	}
 	// Vor detachSelfLinks: nach restoreSelfLinks stimmt der Hash.
@@ -373,23 +368,22 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, err
 		}
-		cols = append(cols, rowMACColumn)
 		vals = append(vals, mac)
 	}
-	return pendingRow{m: m, cols: cols, vals: vals}, nil
+	return pendingRow{m: m, vals: vals}, nil
 }
 
 // detachSelfLinks nimmt gesetzte Selbstreferenzen aus der Zeile heraus.
 func (p *pendingRow) detachSelfLinks() []selfLink {
 	var links []selfLink
-	for i, f := range p.m.fields { // cols beginnt mit den Feldern in dieser Reihenfolge
+	for i, f := range p.m.fields { // damit beginnen auch die Spalten
 		if f.ref == p.m && f.nullable && p.vals[i] != nil {
 			links = append(links, selfLink{m: p.m, column: f.column, target: p.vals[i]})
 			p.vals[i] = nil
 		}
 	}
 	for i := range links {
-		links[i].pk = p.vals[slices.Index(p.cols, p.m.pk.column)]
+		links[i].pk = p.vals[p.m.pkPos]
 	}
 	return links
 }

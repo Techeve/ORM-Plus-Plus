@@ -18,17 +18,28 @@ job.
 
 **Drivers:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
-**Connection pool (Postgres/YugabyteDB):** at most 30 open and 10 idle
-connections, lifetime 10 min, idle time 5 min; the ping on open has 10 s. The
-DSN parameters `connect_timeout` (seconds, covers the whole connection setup)
-and `statement_timeout` (milliseconds, applies to every statement on every
-pool connection) are passed through by pgx — set both for distributed
-clusters so that a half-dead region cannot hold queries forever:
+**Connection pool (Postgres/YugabyteDB):** whoever waits first gets a connection
+first. The defaults can be changed in the DSN:
+
+| DSN parameter | Meaning | Default |
+|---|---|---|
+| `pool_max_conns` | connections per app instance | `30` |
+| `pool_max_conn_lifetime` | lifetime of a connection | `10m` |
+| `pool_max_conn_idle_time` | idle time before closing | `5m` |
+| `connect_timeout` | seconds per server when connecting | `5` |
+| `statement_timeout` | milliseconds per statement, enforced by the server | off |
+
+**Several servers:** with `orm.Yugabyte`, list all nearby nodes in the DSN. New
+connections take turns across them:
 
 ```go
-orm.Yugabyte("postgres://user@host:5433/db?connect_timeout=3&statement_timeout=8000")
+orm.Yugabyte("postgres://user@a:5433,b:5433,c:5433/db?statement_timeout=8000")
 ```
 
+**When a server fails:** if a server stops responding, ORM++ gives up on the
+connection after ten seconds. Reads outside a transaction then continue on a new
+connection by themselves. A write returns an error, because it is unknown whether
+it still arrived.
 
 **Options:**
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"reflect"
@@ -287,8 +288,13 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		err = a.appendInTx(ctx, p)
 	}
 	if err != nil {
-		a.stale = a.stale || p.applied
-		return Position{}, classifyAppendErr(err, esEventsTable(m))
+		err = classifyAppendErr(err, esEventsTable(m))
+		// Nach einem Konflikt trägt das Objekt wieder seinen geladenen Stand; bei
+		// anderen Fehlern lädt es der nächste Append neu.
+		if p.applied && (!errors.Is(err, ErrVersionConflict) || a.restore(ctx, tenant) != nil) {
+			a.stale = true
+		}
+		return Position{}, err
 	}
 	sts, now, lastSeq := p.events, p.now, p.lastSeq
 	geo = p.geo

@@ -18,18 +18,28 @@ Typ-Wörterbuch. `Open` führt **keine** Schema-Änderungen aus — das macht
 
 **Treiber:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
-**Verbindungspool (Postgres/YugabyteDB):** höchstens 30 offene und 10
-Leerlauf-Verbindungen, Lebensdauer 10 min, Leerlauf 5 min; der Ping beim
-Öffnen hat 10 s. Die DSN-Parameter `connect_timeout` (Sekunden, gilt für den
-ganzen Verbindungsaufbau) und `statement_timeout` (Millisekunden, gilt für
-jede Anweisung jeder Pool-Verbindung) reicht pgx durch — beides sollte für
-verteilte Cluster gesetzt sein, damit eine halb tote Region Abfragen nicht
-unbegrenzt festhält:
+**Verbindungspool (Postgres/YugabyteDB):** Wer zuerst wartet, bekommt zuerst
+eine Verbindung. Die Vorgaben lassen sich in der DSN ändern:
+
+| DSN-Parameter | Bedeutung | Vorgabe |
+|---|---|---|
+| `pool_max_conns` | Verbindungen je App-Instanz | `30` |
+| `pool_max_conn_lifetime` | Lebensdauer einer Verbindung | `10m` |
+| `pool_max_conn_idle_time` | Leerlauf bis zum Schließen | `5m` |
+| `connect_timeout` | Sekunden je Server beim Verbindungsaufbau | `5` |
+| `statement_timeout` | Millisekunden je Anweisung, prüft der Server | aus |
+
+**Mehrere Server:** Mit `orm.Yugabyte` gehören alle regional nahen Knoten in die
+DSN. Neue Verbindungen verteilen sich reihum auf sie:
 
 ```go
-orm.Yugabyte("postgres://user@host:5433/db?connect_timeout=3&statement_timeout=8000")
+orm.Yugabyte("postgres://user@a:5433,b:5433,c:5433/db?statement_timeout=8000")
 ```
 
+**Ausfall eines Servers:** Antwortet ein Server nicht mehr, gibt ORM++ die
+Verbindung nach zehn Sekunden auf. Lesezugriffe außerhalb einer Transaktion
+laufen dann von selbst auf einer neuen Verbindung. Ein Schreibzugriff meldet einen
+Fehler, denn offen ist, ob er noch ankam.
 
 **Optionen:**
 

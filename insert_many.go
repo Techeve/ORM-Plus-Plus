@@ -94,6 +94,7 @@ func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
 	for _, f := range r.m.fields {
 		targets := r.refs.open[f]
 		delete(r.refs.open, f)
+		var found []string
 		for in, args := range inIDs(targets) {
 			query := fmt.Sprintf("SELECT %q FROM %q WHERE %q", f.ref.pkColumn(), f.ref.table, f.ref.pkColumn()) + in
 			if f.ref.tenanted() {
@@ -101,14 +102,15 @@ func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
 				args = append(args, tenant.String())
 			}
 			query, args = d.scopeToHome(ctx, f.ref, query, args)
-			found, err := queryStrings(ctx, readQ(r.h), query, args)
+			part, err := queryStrings(ctx, readQ(r.h), query, args)
 			if err != nil {
 				return err
 			}
-			for _, target := range targets {
-				if !slices.Contains(found, target) {
-					return refError(r.m, f, target)
-				}
+			found = append(found, part...)
+		}
+		for _, target := range targets {
+			if !slices.Contains(found, target) {
+				return refError(r.m, f, target)
 			}
 		}
 	}

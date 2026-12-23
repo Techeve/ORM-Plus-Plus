@@ -112,7 +112,7 @@ own key. Then introduce the protection again as described above.
 ## Cost
 
 `Insert` and `Get` need no extra query. `Update` and `Upsert` first read the row
-in a transaction and take about twice as long. `UpdateSet` reads and checks all
+and take longer by that one query. `UpdateSet` reads and checks all
 matching rows and writes them in batches of 100, which takes several times as
 long for large numbers of rows.
 `Verified` makes sense for tables that permissions depend on, such as users,

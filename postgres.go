@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -72,7 +73,9 @@ func (p pgDriver) poolConfig() (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	given := func(param string) bool { return strings.Contains(p.dsn, param+"=") }
+	given := func(param string) bool {
+		return regexp.MustCompile(`\b` + param + `\s*=`).MatchString(p.dsn)
+	}
 	if !given("pool_max_conns") {
 		cfg.MaxConns = poolMaxOpen
 	}
@@ -85,7 +88,7 @@ func (p pgDriver) poolConfig() (*pgxpool.Config, error) {
 	if !given("pool_max_conn_idle_time") {
 		cfg.MaxConnIdleTime = poolIdleTime
 	}
-	if !given("connect_timeout") {
+	if cfg.ConnConfig.ConnectTimeout == 0 && !given("connect_timeout") {
 		cfg.ConnConfig.ConnectTimeout = connectTimeout
 	}
 	cfg.ConnConfig.DialFunc = newDialer(cfg.ConnConfig.ConnectTimeout).DialContext
@@ -294,12 +297,12 @@ func (pgDialect) partitionClause() string { return ` PARTITION BY LIST ("geo")` 
 // eine Region ein Placement deklariert, landet ihre Partition im
 // zugehörigen Tablespace — auf YB hält dessen replica_placement die
 // Zeilen physisch in der Region.
-func (pgDialect) partitionSQL(table string, regions []regionPlacement) []string {
+func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []string {
 	stmts := []string{fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q DEFAULT`,
 		geoPartName(table, geoDefaultRegion), table)}
 	for _, r := range regions {
 		stmts = append(stmts, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q FOR VALUES IN (%s)%s`,
-			geoPartName(table, r.name), table, sqlLit(r.name), tablespaceClause(r.placement)))
+			geoPartName(table, r.name), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
 	}
 	return stmts
 }
@@ -313,7 +316,7 @@ func (pgDialect) partitionSQL(table string, regions []regionPlacement) []string 
 // offenen Transaktion beim ATTACH nicht und lehnt dann ab. Jede Anweisung
 // ist deshalb für sich wiederholbar — ein Abbruch wird beim nächsten
 // Migrate zu Ende geführt.
-func (pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) []string {
+func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) []string {
 	part := geoPartName(table, r.name)
 	def := geoPartName(table, geoDefaultRegion)
 	lit := sqlLit(r.name)
@@ -324,7 +327,7 @@ func (pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) [
 	}
 	return []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
-			part, table, tablespaceClause(r.placement)),
+			part, table, d.tablespaceClause(r.placement)),
 		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
 		fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q CHECK ("geo" = %s)`, part, ck, lit),
 		fmt.Sprintf(`INSERT INTO %q SELECT d.* FROM %q d WHERE d."geo" = %s
@@ -482,9 +485,15 @@ func advisoryKey(table, geo string) int64 {
 	return int64(h.Sum64())
 }
 
-func tablespaceClause(placement string) string {
-	if placement == "" {
+// tablespaceClause bindet eine Partition an ihre Region. In einer Datenbank mit
+// Colocation teilen sich auf YugabyteDB sonst alle Tabellen ein Tablet, und der
+// Tablespace bliebe ohne Fehler wirkungslos.
+func (d pgDialect) tablespaceClause(placement string) string {
+	switch {
+	case placement == "":
 		return ""
+	case d.n == "yugabyte":
+		return fmt.Sprintf(" WITH (COLOCATION = false) TABLESPACE %q", placement)
 	}
 	return fmt.Sprintf(" TABLESPACE %q", placement)
 }

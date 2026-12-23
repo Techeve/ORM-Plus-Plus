@@ -385,7 +385,7 @@ Every row of the model carries an HMAC-SHA-256 over table, tenant, primary key a
 
 - **Key:** `Integrity`, otherwise derived from the `Encryption` key (HKDF-SHA-256). With neither, `Migrate` fails. At least 32 bytes. The check value carries the key ID; after a rotation old rows stay valid as long as `Key(id)` returns the old key. Switching between derived and separate key invalidates all existing check values.
 - **Reading:** `Get`, `First`, `All`, `Iter` and `Export` check every row. `Count` and `Exists` do not. A copy of the same row in another region (only possible with a topology on PostgreSQL/YugabyteDB) is reported by `Get`, by writes and by `VerifyIntegrity`, but not by `First`, `All` and `Iter`.
-- **Writing:** `Update`, `Upsert` and `UpdateSet` read the existing row with a lock and check it before writing a new check value. `UpdateSet` checks every row and writes in batches. `Delete` does not check the deleted row, but it does check rows whose reference it sets to `NULL`.
+- **Writing:** `Update`, `Upsert` and `UpdateSet` read the existing row and check it before writing a new check value. Outside a `Tx`, `Update` and `Upsert` read without a lock and write only if the check value they read is still there; otherwise they start over with a lock. `UpdateSet` locks, checks every row and writes in batches. `Delete` does not check the deleted row, but it does check rows whose reference it sets to `NULL`.
 - **Added and removed fields:** rows from before stay valid. In them, a field added later is only valid with the value `Migrate` fills in (`default`, otherwise `NULL` or empty). `FinalizeMigration` then brings the check values of all valid rows to the current set of fields and the current key; invalid rows stay invalid.
 - **Values:** duplicate keys in `json` fields are an error. `UpdateSet` does not accept floating-point values for integer fields.
 - **Not detected:** deleted rows, an older state of the same row put back, changes to `geo`, changes made with knowledge of the key. The database evaluates conditions (`Where`, `OrderBy`) on unchecked values: a row can therefore be missing from a result, but it cannot appear in it with changed content.
@@ -518,7 +518,7 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-**The insert strategy is chosen by the engine, not the caller** (core principle). Today every backend runs one prepared statement per transaction; multi-row `INSERT` and `COPY` are not implemented yet. Tenant, reference, `enum` and `required` checks apply in every path. Inside a `Tx`, `InsertMany` belongs to that transaction, even with `orm.Chunked`.
+**The insert strategy is chosen by the engine, not the caller** (core principle). PostgreSQL and YugabyteDB receive up to 500 rows per statement, SQLite one prepared statement per transaction. Tenant, reference, `enum` and `required` checks apply in every path; references are looked up together per batch. Inside a `Tx`, `InsertMany` belongs to that transaction, even with `orm.Chunked`.
 
 Set-based `UpdateSet`/`Delete` respect tenant/geo scope and trigger `ondelete` rules. `UpdateSet` increments the `version` field and sets `autoupdate` fields; the `version` field itself cannot be assigned. `Limit` and `Offset` apply to reads only — with `UpdateSet`/`Delete` they are an error, as are both calls on event-sourced models.
 

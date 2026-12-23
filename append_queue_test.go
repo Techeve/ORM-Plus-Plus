@@ -2,9 +2,12 @@ package orm
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -124,6 +127,89 @@ func TestAppendKonfliktTrifftNurEinen(t *testing.T) {
 	}
 }
 
+// Ein Wert, den die Datenbank als zu groß abweist, reißt die übrigen nicht mit.
+func TestAppendZuGrosserWertTrifftNurEinen(t *testing.T) {
+	t.Parallel()
+	db, _ := bulkDB(t)
+	title := make([]byte, 6000)
+	_, err := rand.Read(title)
+	mussOk(t, err)
+	gross := New[Ticket](db)
+	jobs := []*appendJob{stagedJob(t, gross, TicketOpened{Title: hex.EncodeToString(title)})} // Title ist indiziert
+	for i := range 5 {
+		jobs = append(jobs, stagedJob(t, New[Ticket](db), TicketOpened{Title: fmt.Sprint(i)}))
+	}
+	db.writeAppends(modelVon[Ticket](db), "local", jobs)
+	for _, j := range jobs[1:] {
+		if j.err != nil {
+			t.Errorf("unbeteiligter Append: %v", j.err)
+		}
+	}
+}
+
+// Wer den Wettlauf um dieselbe Version verliert, behält seinen geladenen Stand.
+func TestAppendVerliererBleibtUnveraendert(t *testing.T) {
+	t.Parallel()
+	db, ctx := bulkDB(t)
+	if !db.dial.serializesAppends() {
+		t.Skip("Backend ohne Advisory-Sperren")
+	}
+	tk := New[Ticket](db)
+	_, err := tk.Append(ctx, TicketOpened{Title: "x"})
+	mussOk(t, err)
+	const clients = 5
+	kopien := make([]*Ticket, clients)
+	for i := range kopien {
+		kopien[i], err = Load[Ticket](ctx, db, tk.ID())
+		mussOk(t, err)
+	}
+	errs := make([]error, clients)
+	var wg sync.WaitGroup
+	// Unter der Sperre stehen alle in der Warteschlange, ihr Apply lief schon.
+	haltRegion(t, db, ctx, func() {
+		for i, kopie := range kopien {
+			wg.Go(func() { _, errs[i] = kopie.Append(ctx, NoteAdded{Note: "meine"}) })
+		}
+		q := db.appendQueue(modelVon[Ticket](db), "local")
+		for q.length() < clients-1 { // einer ist schon unterwegs
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	wg.Wait()
+	gewonnen := 0
+	for i, kopie := range kopien {
+		switch {
+		case errs[i] == nil:
+			gewonnen++
+		case !errors.Is(errs[i], ErrVersionConflict):
+			t.Errorf("unerwarteter Fehler: %v", errs[i])
+		case kopie.Version() != 1 || len(kopie.Notes) != 0:
+			t.Errorf("Verlierer steht auf Version %d mit %d Notizen", kopie.Version(), len(kopie.Notes))
+		}
+	}
+	if gewonnen != 1 {
+		t.Fatalf("%d Appends auf derselben Version gewonnen", gewonnen)
+	}
+}
+
+// haltRegion führt fn aus, während eine fremde Transaktion die Region sperrt.
+func haltRegion(t *testing.T, db *DB, ctx context.Context, fn func()) {
+	t.Helper()
+	mussOk(t, db.Tx(ctx, func(tx Tx) error {
+		if err := db.dial.lockGeoSeq(ctx, tx.q(), "ticket_events", "local"); err != nil {
+			return err
+		}
+		fn()
+		return nil
+	}))
+}
+
+func (q *appendQueue) length() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.waiting)
+}
+
 // Wer nicht länger warten will, steht nicht im Log, und das Objekt bleibt
 // benutzbar.
 func TestAppendWartenAbgebrochen(t *testing.T) {
@@ -134,10 +220,7 @@ func TestAppendWartenAbgebrochen(t *testing.T) {
 	}
 	erster, zweiter := New[Ticket](db), New[Ticket](db)
 	fertig := make(chan error, 1)
-	mussOk(t, db.Tx(ctx, func(tx Tx) error {
-		if err := db.dial.lockGeoSeq(ctx, tx.q(), "ticket_events", "local"); err != nil {
-			return err
-		}
+	haltRegion(t, db, ctx, func() {
 		go func() {
 			_, err := erster.Append(ctx, TicketOpened{Title: "wartet auf die Sperre"})
 			fertig <- err
@@ -150,8 +233,7 @@ func TestAppendWartenAbgebrochen(t *testing.T) {
 		if _, err := zweiter.Append(kurz, TicketOpened{Title: "gibt auf"}); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Append mit abgelaufenem Kontext: %v", err)
 		}
-		return nil
-	}))
+	})
 	mussOk(t, <-fertig)
 	_, err := Load[Ticket](ctx, db, zweiter.ID())
 	if !errors.Is(err, ErrNotFound) {
