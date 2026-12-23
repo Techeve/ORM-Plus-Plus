@@ -491,7 +491,7 @@ func TestDecodeJSONHealsLegacyEmptyCell(t *testing.T) {
 	} {
 		tags := []string{"vorbelegt"} // beweist, dass wirklich genullt wird
 		target := reflect.ValueOf(&tags).Elem()
-		if err := decodeField(nil, f, target, raw); err != nil {
+		if err := decodeField(nil, f, cellRef{}, target, raw); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if tags != nil {
@@ -501,7 +501,7 @@ func TestDecodeJSONHealsLegacyEmptyCell(t *testing.T) {
 
 	// Gültiges JSON dekodiert unverändert weiter.
 	var tags []string
-	if err := decodeField(nil, f, reflect.ValueOf(&tags).Elem(), `["a","b"]`); err != nil {
+	if err := decodeField(nil, f, cellRef{}, reflect.ValueOf(&tags).Elem(), `["a","b"]`); err != nil {
 		t.Fatal(err)
 	}
 	if len(tags) != 2 || tags[0] != "a" {

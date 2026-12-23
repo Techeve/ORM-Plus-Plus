@@ -358,6 +358,7 @@ db, err := orm.Open(orm.Postgres(dsn),
 - `orm.Encryption(provider)` ist eine `Open`-Option; ohne sie schlägt `Migrate` bei Modellen mit `encrypted`-Feldern fehl. `orm.StaticKey([]byte)` (32 Bytes) ist der einfachste Provider; das `orm.KeyProvider`-Interface (aktueller Schlüssel + Lookup per Key-ID) ist von Tag 1 rotationsfähig — jeder Ciphertext trägt die ID des benutzten Schlüssels, Rotation erfolgt lazy beim nächsten Schreiben.
 - `encrypted` gilt für `string`- und `[]byte`-Felder (auch Pointer) und ist nicht kombinierbar mit `pk`/`index`/`unique`/`json`/`version`/`default`/`enum`/`ref`.
 - Verschlüsselte Felder sind **nicht indizierbar, nicht filterbar und nicht sortierbar** (`Where`/`OrderBy` auf ein `encrypted`-Feld ⇒ Query-Fehler) — die DB kann Ciphertext nicht sinnvoll vergleichen. `UpdateSet` verschlüsselt engine-seitig.
+- **Gebundener Ciphertext:** Die Engine liest zwei Formate: das bisherige und eines, dessen Prüfsumme Tabelle, Spalte, Tenant und Primärschlüssel einschließt. Kopiert jemand einen gebundenen Wert in eine andere Zeile, schlägt das Entschlüsseln fehl. Diese Version schreibt noch das bisherige Format; sie muss auf allen Instanzen laufen, bevor eine spätere gebunden schreibt.
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen (Event-Payloads, Snapshots) wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
 
 ---

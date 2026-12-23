@@ -69,6 +69,8 @@ type DB struct {
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
 
+	beatCancel   context.CancelFunc
+	beatWG       sync.WaitGroup
 	workerCancel context.CancelFunc
 	workerWG     sync.WaitGroup
 }
@@ -185,6 +187,11 @@ func (d *DB) Close() error {
 		d.workerCancel()
 		d.workerWG.Wait()
 		d.workerCancel = nil
+	}
+	if d.beatCancel != nil {
+		d.beatCancel()
+		d.beatWG.Wait()
+		d.beatCancel = nil
 	}
 	if d.migrated {
 		d.deregisterInstance(bgCtx())
@@ -359,9 +366,8 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
-	d.workerWG.Add(2)
+	d.workerWG.Add(1)
 	go d.workerLoop(wctx)
-	go d.heartbeatLoop(wctx)
 	return nil
 }
 
@@ -483,6 +489,13 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	if err := d.registerInstance(ctx); err != nil {
+		return err
+	}
+	d.startHeartbeat()
+	// Diese Version schreibt noch ungebunden: eine neuere darf nach einem
+	// Rückschritt nicht glauben, der Bestand sei schon umgestellt.
+	if _, err := d.q().ExecContext(ctx,
+		`DELETE FROM ormpp_migration_progress WHERE version = 0 AND step LIKE ?`, bindStep+":%"); err != nil {
 		return err
 	}
 	// Vor jeder DDL: ein deklariertes Placement, das es nicht gibt, soll
@@ -683,7 +696,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			schema_version INTEGER NOT NULL,
 			started_at TEXT NOT NULL,
 			last_heartbeat TEXT NOT NULL,
-			fixed_time INTEGER NOT NULL DEFAULT 0
+			format INTEGER NOT NULL DEFAULT 0
 		)`,
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_leases (
 			name TEXT PRIMARY KEY,
@@ -757,7 +770,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
-		{"ormpp_instances", "fixed_time", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
 	} {

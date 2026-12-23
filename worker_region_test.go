@@ -14,7 +14,7 @@ import (
 
 var errRegionTot = errors.New("Region nicht erreichbar")
 
-func workerRegionDB(t *testing.T, hook func(ctx context.Context, geo string) error) (*DB, context.Context) {
+func workerRegionDB(t *testing.T, hook func(ctx context.Context, geo string) error, vorMigrate ...func(*DB)) (*DB, context.Context) {
 	t.Helper()
 	db, err := Open(newTestStore(t)())
 	if err != nil {
@@ -23,6 +23,9 @@ func workerRegionDB(t *testing.T, hook func(ctx context.Context, geo string) err
 	t.Cleanup(func() { db.Close() })
 	Register[Ticket](db, EventSourced(), ticketEvents())
 	Topology(db, Region("aa"), Region("bb"))
+	for _, stelleEin := range vorMigrate {
+		stelleEin(db)
+	}
 	if err := db.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -144,9 +147,8 @@ func TestHerzschlagLaeuftBeiHaengenderRegionWeiter(t *testing.T) {
 	db, _ := workerRegionDB(t, func(ctx context.Context, geo string) error {
 		<-ctx.Done() // jede Region hängt
 		return ctx.Err()
-	})
+	}, func(db *DB) { db.beatEvery = 20 * time.Millisecond })
 	db.regionTimeout = time.Hour
-	db.beatEvery = 20 * time.Millisecond
 	if err := db.StartWorkers(context.Background()); err != nil {
 		t.Fatal(err)
 	}

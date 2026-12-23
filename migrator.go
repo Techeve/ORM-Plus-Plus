@@ -273,6 +273,17 @@ type oldRow struct {
 	geo    string
 }
 
+// rawScopedCell: wie rawCell, wenn tenant_id hinter den Feldern mitgelesen ist.
+func (m *model) rawScopedCell(raws []any) (cellRef, error) {
+	var tenant ID
+	if m.tenanted() {
+		if err := tenant.Scan(raws[len(m.fields)]); err != nil {
+			return cellRef{}, err
+		}
+	}
+	return m.rawCell(tenant, raws), nil
+}
+
 // queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert).
 func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int) ([]oldRow, error) {
 	sel := make([]string, 0, len(m.fields)+2)
@@ -303,8 +314,12 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		}
 		inst := reflect.New(m.goType)
 		rv := inst.Elem()
+		cell, err := m.rawScopedCell(raws)
+		if err != nil {
+			return nil, err
+		}
 		for i, f := range m.fields {
-			if err := decodeField(d, f, rv.FieldByIndex(f.index), raws[i]); err != nil {
+			if err := decodeField(d, f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
 				return nil, err
 			}
 		}

@@ -103,6 +103,9 @@ type model struct {
 	}
 	// updateFields: die Nicht-pk-/Nicht-immutable-Felder in SET-Reihenfolge.
 	updateFields []*field
+	hasEncrypted bool
+	pkPos        int // Stelle von pk in fields
+
 	// lookups: die encrypted,lookup-Felder (Index-Spalten in Schreibreihenfolge);
 	// updateLookups: davon die in Updates beschreibbaren (Feld nicht immutable).
 	lookups       []*field
@@ -205,7 +208,9 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 				r.errf("%s: mehr als ein pk-Feld", m.name)
 			}
 			m.pk = f
+			m.pkPos = len(m.fields) - 1
 		}
+		m.hasEncrypted = m.hasEncrypted || f.encrypted
 		if f.version {
 			if m.version != nil {
 				r.errf("%s: mehr als ein version-Feld", m.name)

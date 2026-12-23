@@ -137,7 +137,7 @@ func (d *DB) timeFixes(ctx context.Context) (map[string]timeFix, error) {
 // oldInstances meldet, ob eine Instanz im Register noch kurze Zeiten schreibt.
 func (d *DB) oldInstances(ctx context.Context) (bool, error) {
 	var n int64
-	err := d.q().QueryRowContext(ctx, `SELECT COUNT(*) FROM ormpp_instances WHERE fixed_time = 0`).Scan(&n)
+	err := d.q().QueryRowContext(ctx, `SELECT COUNT(*) FROM ormpp_instances WHERE format < ?`, formatFixedTime).Scan(&n)
 	return n > 0, err
 }
 
