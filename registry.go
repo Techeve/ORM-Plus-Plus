@@ -57,7 +57,7 @@ type field struct {
 	enum       []string
 	defaultVal string
 	hasDefault bool
-	defaultGo  reflect.Value // defaultVal im Typ des Feldes
+	defaultGo  reflect.Value // defaultVal im Typ des Feldes, bei Zeigern im Zieltyp
 
 	refModel string // Go-Struct-Name des Ziel-Models ("" = keine Referenz)
 	refOn    onDelete
@@ -800,8 +800,12 @@ func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
 		var n float64
 		n, err = strconv.ParseFloat(text, t.Bits())
 		v.SetFloat(n)
-	case reflect.Pointer:
-		return v, nil // wirkt nur als Spaltendefault, nil bleibt NULL
+	case reflect.Pointer: // wirkt nur als Spaltendefault, nil bleibt NULL
+		switch t.Elem().Kind() {
+		case reflect.Struct, reflect.Array, reflect.Slice, reflect.Map:
+			return reflect.Value{}, nil // Zeit, ID, JSON: der Text gilt wie geschrieben
+		}
+		return parseDefault(t.Elem(), text)
 	default:
 		return v, fmt.Errorf("default geht nur auf String-, Zahl- und Bool-Feldern")
 	}

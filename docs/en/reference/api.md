@@ -285,7 +285,7 @@ type ProviderAccount struct {
 | `deprecated` | Field is marked for removal (expand/contract, Section 8) |
 | `-` | Field is not persisted |
 
-**Nullability** follows the Go type, not a tag: non-pointer fields are `NOT NULL` (the Go zero value is the default), pointer fields (`*string`, `*time.Time`) allow `NULL`. `required` tightens this for non-pointer fields: even the zero value is disallowed at insert — the value *must* be deliberately set.
+**Nullability** follows the Go type, not a tag: non-pointer fields are `NOT NULL` (the Go zero value is the default), pointer fields (`*string`, `*time.Time`) allow `NULL`. When a new version adds such a field, existing rows get the `default` value or otherwise the zero value, exactly like an insert with an empty field. `required` tightens this for non-pointer fields: even the zero value is disallowed at insert — the value *must* be deliberately set.
 
 You do **not** declare `tenant_id` or the geo columns — they are implicitly present in every table (except `TenantFree` models) and are controlled exclusively via the context.
 

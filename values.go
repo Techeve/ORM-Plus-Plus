@@ -113,6 +113,9 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	case dFloat:
 		return v.Float(), nil
 	case dBytes:
+		if v.IsNil() && f.notNull {
+			return []byte{}, nil
+		}
 		return v.Bytes(), nil
 	default:
 		return v.Interface(), nil
@@ -152,6 +155,15 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 	// damit Pointer-Felder wie bei NULL nil bleiben.
 	if f.dk == dEncrypted {
 		if b, ok := raw.([]byte); ok && len(b) == 0 {
+			target.SetZero()
+			return nil
+		}
+	}
+
+	// Ältere Stände befüllten nachträglich ergänzte Pflichtspalten für Zeit
+	// und ID mit ''.
+	if f.notNull && !f.pk && (f.dk == dTime || f.dk == dID) {
+		if s, ok := rawString(raw); ok && s == "" {
 			target.SetZero()
 			return nil
 		}

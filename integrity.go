@@ -10,7 +10,6 @@ import (
 	"hash"
 	"reflect"
 	"slices"
-	"strconv"
 	"sync"
 )
 
@@ -99,22 +98,7 @@ func addedForm(f *field, kind decKind) []byte {
 }
 
 func defaultForm(f *field) []byte {
-	var raw any = f.defaultVal
-	var err error
-	switch f.dk {
-	case dBool:
-		var b bool
-		b, err = strconv.ParseBool(f.defaultVal)
-		raw = b
-	case dInt, dUint:
-		raw, err = strconv.ParseInt(f.defaultVal, 10, 64)
-	case dFloat:
-		raw, err = strconv.ParseFloat(f.defaultVal, 64)
-	}
-	if err != nil {
-		return nil
-	}
-	form, err := appendForm(nil, f.dk, raw)
+	form, err := appendForm(nil, f.dk, defaultStored(f))
 	if err != nil {
 		return nil
 	}

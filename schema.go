@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // applySchema legt fehlende Tabellen an und ergänzt fehlende Spalten
@@ -479,11 +480,11 @@ func columnDDL(dial dialect, f *field, inCreate bool) string {
 		// Syntaxfehler (PG/YB: "multiple default values specified"), und
 		// der deklarierte ist ohnehin der bessere Wert.
 		if !inCreate && !f.hasDefault {
-			fmt.Fprintf(&b, " DEFAULT %s", dial.zeroLiteral(colKindOf(f)))
+			fmt.Fprintf(&b, " DEFAULT %s", zeroDefault(dial, f))
 		}
 	}
 	if f.hasDefault {
-		fmt.Fprintf(&b, " DEFAULT '%s'", strings.ReplaceAll(f.defaultVal, "'", "''"))
+		fmt.Fprintf(&b, " DEFAULT '%s'", strings.ReplaceAll(fmt.Sprint(defaultStored(f)), "'", "''"))
 	}
 	if len(f.enum) > 0 {
 		quoted := make([]string, len(f.enum))
@@ -493,6 +494,38 @@ func columnDDL(dial dialect, f *field, inCreate bool) string {
 		fmt.Fprintf(&b, " CHECK (%q IN (%s))", f.column, strings.Join(quoted, ", "))
 	}
 	return b.String()
+}
+
+// defaultStored ist der default-Wert, wie encodeField ihn speichert: Bool etwa
+// als 1 oder 0, denn die Spalte ist eine Zahl.
+func defaultStored(f *field) any {
+	if !f.defaultGo.IsValid() {
+		return f.defaultVal
+	}
+	v, err := encodeField(nil, f, cellRef{}, f.defaultGo)
+	if err != nil {
+		return f.defaultVal
+	}
+	return v
+}
+
+// zeroStored ist der Zero-Value von Zeit und ID, wie encodeField ihn in einer
+// Pflichtspalte speichert; sonst "".
+func zeroStored(kind decKind) string {
+	switch kind {
+	case dID:
+		return ID{}.String()
+	case dTime:
+		return time.Time{}.Format(timeFormat)
+	}
+	return ""
+}
+
+func zeroDefault(dial dialect, f *field) string {
+	if s := zeroStored(f.dk); s != "" {
+		return "'" + s + "'"
+	}
+	return dial.zeroLiteral(colKindOf(f))
 }
 
 // colKindOf klassifiziert ein Feld backend-neutral; den physischen Typ
