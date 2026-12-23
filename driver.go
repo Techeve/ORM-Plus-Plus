@@ -56,6 +56,9 @@ type dialect interface {
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
 	blobColumnSQL(q queryer, table, col string) ([]string, error)
+	// unnest macht aus einer Liste je Spalte wieder Zeilen, damit eine Anweisung
+	// beliebig viele aufnimmt ("" = Backend schreibt Zeile für Zeile).
+	unnest(kinds []colKind) string
 	// partitionClause ist die PARTITION-BY-Klausel der Event-Tabellen
 	// ("" = Backend partitioniert nicht; SQLite kollabiert).
 	partitionClause() string

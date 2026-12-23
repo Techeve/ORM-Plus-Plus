@@ -28,6 +28,16 @@ docker compose up -d   # PostgreSQL (5433) and YugabyteDB (5434)
 go run ./examples/bench -yugabyte "$ORMPP_BENCH_YUGABYTE"
 ```
 
+## `examples/load` — many clients at once
+
+Users of several tenants, spread across app instances with their own connection
+pool, read and write in a mix; throughput and waiting times per stage:
+
+```sh
+go run ./examples/load -postgres "postgres://orm:orm@localhost:5433/orm" -fill
+go run ./examples/load -postgres "postgres://orm:orm@localhost:5433/orm" -clients 64,1000,5000
+```
+
 ## Testing against all three backends
 
 The **identical** behaviour suite runs against all three backends:

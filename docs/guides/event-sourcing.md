@@ -66,6 +66,19 @@ neuen Stand, ohne auf einen Worker zu warten. Jedes `Append` löst danach
 die Trigger-Kette aus: eingebaute Projektion (zieht nach, nur vorwärts) →
 `OnEvent`-Reaktoren → `Watch`-Streams.
 
+## Viele Schreiber
+
+Appends verschiedener Aggregate dürfen gleichzeitig laufen. Auf PostgreSQL und
+YugabyteDB schreibt ORM++ alle, die während einer laufenden Transaktion
+eintreffen, gemeinsam in der nächsten; ein einzelner wartet nicht. Das gilt je
+App-Instanz und Region. Appends innerhalb einer eigenen `Tx` schreiben einzeln
+und halten die Region bis zu deren Ende besetzt, also gehören dort keine langen
+Arbeiten hinein.
+
+Läuft der Kontext ab, während der Append schon unterwegs ist, kann er trotzdem
+im Log landen, wie bei einem Verbindungsabbruch. Das Objekt lädt sich vor dem
+nächsten `Append` von selbst neu.
+
 ## Lesen: Zustand, Historie, Zeitreisen
 
 ```go

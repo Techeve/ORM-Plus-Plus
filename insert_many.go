@@ -1,0 +1,174 @@
+package orm
+
+import (
+	"context"
+	"fmt"
+	"slices"
+)
+
+// rowsPerInsert ist die größte Zahl Zeilen je INSERT. Jede Anweisung ist ein Weg
+// zur Datenbank, auf YugabyteDB dazu eine eigene Abstimmung im Cluster.
+const rowsPerInsert = 500
+
+// insertPlan ist ein INSERT mit fester Spaltenreihenfolge.
+type insertPlan struct {
+	table string
+	cols  []string
+	kinds []colKind
+}
+
+func (p insertPlan) one() string { return insertSQL(p.table, p.cols) }
+
+// insertRows schreibt Zeilen in einer Transaktion.
+func insertRows(ctx context.Context, h Handle, p insertPlan, rows [][]any) error {
+	if !h.db().writesInBulk() {
+		return execEach(ctx, h, p.one(), rows)
+	}
+	many := fmt.Sprintf("INSERT INTO %q (%s) SELECT * FROM %s", p.table, quoteAll(p.cols...), h.db().dial.unnest(p.kinds))
+	for batch := range slices.Chunk(rows, rowsPerInsert) {
+		if _, err := h.q().ExecContext(ctx, many, columnArrays(batch)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writesInBulk: Jenseits eines Netzes spart jede Anweisung mit vielen Zeilen
+// Wege. SQLite läuft im eigenen Prozess, dort ist Zeile für Zeile schneller.
+func (d *DB) writesInBulk() bool { return d.dial.unnest(nil) != "" }
+
+// columnArrays dreht Zeilen in eine Liste je Spalte.
+func columnArrays(rows [][]any) []any {
+	args := make([]any, len(rows[0]))
+	for c := range args {
+		column := make([]any, len(rows))
+		for i, row := range rows {
+			column[i] = row[c]
+		}
+		args[c] = column
+	}
+	return args
+}
+
+// execEach führt eine vorbereitete Anweisung für jede Zeile aus.
+func execEach(ctx context.Context, h Handle, query string, rows [][]any) error {
+	stmt, err := h.(*txHandle).tx.PrepareContext(ctx, h.db().dial.rebind(query))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, vals := range rows {
+		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refBatch sammelt die Verweise mehrerer Zeilen, damit jedes Ziel nur einmal
+// und alle Ziele eines Feldes zusammen nachgeschlagen werden.
+type refBatch struct {
+	open    map[*field][]string // noch nicht geprüfte Ziele
+	known   map[*field]map[string]bool
+	pending map[string]bool // Zeilen desselben Stapels, noch nicht geschrieben
+}
+
+func newRefBatch() *refBatch {
+	return &refBatch{open: map[*field][]string{}, known: map[*field]map[string]bool{}, pending: map[string]bool{}}
+}
+
+func (b *refBatch) add(m *model, f *field, target string) {
+	if b.known[f][target] || f.ref == m && b.pending[target] {
+		return
+	}
+	if b.known[f] == nil {
+		b.known[f] = map[string]bool{}
+	}
+	b.known[f][target] = true
+	b.open[f] = append(b.open[f], target)
+}
+
+// checkOpenRefs schlägt die gesammelten Verweise nach.
+func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
+	d := r.h.db()
+	for _, f := range r.m.fields {
+		targets := r.refs.open[f]
+		delete(r.refs.open, f)
+		var found []string
+		for in, args := range inIDs(targets) {
+			query := fmt.Sprintf("SELECT %q FROM %q WHERE %q", f.ref.pkColumn(), f.ref.table, f.ref.pkColumn()) + in
+			if f.ref.tenanted() {
+				query += ` AND tenant_id = ?`
+				args = append(args, tenant.String())
+			}
+			query, args = d.scopeToHome(ctx, f.ref, query, args)
+			part, err := queryStrings(ctx, readQ(r.h), query, args)
+			if err != nil {
+				return err
+			}
+			found = append(found, part...)
+		}
+		for _, target := range targets {
+			if !slices.Contains(found, target) {
+				return refError(r.m, f, target)
+			}
+		}
+	}
+	return nil
+}
+
+func refError(m *model, f *field, target string) error {
+	return fmt.Errorf("%w: %s.%s → %s(%s)", ErrInvalidReference, m.name, f.name, f.refModel, target)
+}
+
+func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOption) error {
+	bo := batchOptions{}
+	for _, o := range opts {
+		o(&bo)
+	}
+	if bo.chunk <= 0 {
+		bo.chunk = max(1, len(entities))
+	}
+	tenant, geo, err := r.scope(ctx)
+	if err != nil {
+		return err
+	}
+	done := 0
+	for chunk := range slices.Chunk(entities, bo.chunk) {
+		err := inTransaction(ctx, r.h, func(h Handle) error {
+			many := &repo[T]{h: h, m: r.m, refs: newRefBatch()}
+			for batch := range slices.Chunk(chunk, rowsPerInsert) {
+				if err := many.insertBatch(ctx, batch, tenant, geo); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("orm: InsertMany nach %d Zeilen: %w", done, err)
+		}
+		done += len(chunk)
+	}
+	return nil
+}
+
+func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo string) error {
+	rows := make([][]any, len(entities))
+	clear(r.refs.pending)
+	for i, e := range entities {
+		vals, err := r.prepareWrite(ctx, e, tenant, geo)
+		if err != nil {
+			return err
+		}
+		if err := r.checkUniques(ctx, e, tenant); err != nil {
+			return err
+		}
+		rows[i] = vals
+		pk, _ := rawString(vals[r.m.pkPos])
+		r.refs.pending[pk] = true
+	}
+	if err := r.checkOpenRefs(ctx, tenant); err != nil {
+		return err
+	}
+	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.rows, rows), ErrInvalidReference)
+}

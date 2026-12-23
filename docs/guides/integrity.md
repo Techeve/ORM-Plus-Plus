@@ -119,7 +119,7 @@ oben neu einführen.
 ## Aufwand
 
 `Insert` und `Get` brauchen keine zusätzliche Abfrage. `Update` und `Upsert`
-lesen die Zeile vorher in einer Transaktion und dauern etwa doppelt so lange.
+lesen die Zeile vorher und dauern um diese eine Abfrage länger.
 `UpdateSet` liest und prüft alle getroffenen Zeilen und schreibt sie in Stapeln
 von 100, es dauert bei vielen Zeilen ein Mehrfaches.
 Sinnvoll ist `Verified` für Tabellen, an denen Rechte

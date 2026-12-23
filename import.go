@@ -172,9 +172,9 @@ type selfLink struct {
 	target any
 }
 
+// pendingRow ist eine Zeile in der Spaltenreihenfolge von m.sqlc.rows.
 type pendingRow struct {
 	m    *model
-	cols []string
 	vals []any
 }
 
@@ -339,7 +339,6 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
 		}
 	}
-	cols := make([]string, 0, len(m.fields)+3)
 	vals := make([]any, 0, len(m.fields)+3)
 	cell := m.cell(tenant, rv.FieldByIndex(m.pk.index).Interface().(ID).String())
 	for _, f := range m.fields {
@@ -347,7 +346,6 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
 		}
-		cols = append(cols, f.column)
 		vals = append(vals, v)
 	}
 	// Lookup-Indizes sind abgeleitete Daten: beim Import mit dem AKTUELLEN
@@ -358,13 +356,10 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s (lookup): %w", m.name, f.name, err)
 		}
-		cols = append(cols, f.lookupColumn())
 		vals = append(vals, v)
 	}
-	cols = append(cols, "tenant_id", "geo")
 	vals = append(vals, tenant.String(), geo)
 	if m.opts.geoMode == geoFlexible {
-		cols = append(cols, "geo_replicas")
 		vals = append(vals, replicas)
 	}
 	// Vor detachSelfLinks: nach restoreSelfLinks stimmt der Hash.
@@ -373,23 +368,22 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		if err != nil {
 			return pendingRow{}, err
 		}
-		cols = append(cols, rowMACColumn)
 		vals = append(vals, mac)
 	}
-	return pendingRow{m: m, cols: cols, vals: vals}, nil
+	return pendingRow{m: m, vals: vals}, nil
 }
 
 // detachSelfLinks nimmt gesetzte Selbstreferenzen aus der Zeile heraus.
 func (p *pendingRow) detachSelfLinks() []selfLink {
 	var links []selfLink
-	for i, f := range p.m.fields { // cols beginnt mit den Feldern in dieser Reihenfolge
+	for i, f := range p.m.fields { // damit beginnen auch die Spalten
 		if f.ref == p.m && f.nullable && p.vals[i] != nil {
 			links = append(links, selfLink{m: p.m, column: f.column, target: p.vals[i]})
 			p.vals[i] = nil
 		}
 	}
 	for i := range links {
-		links[i].pk = p.vals[slices.Index(p.cols, p.m.pk.column)]
+		links[i].pk = p.vals[p.m.pkPos]
 	}
 	return links
 }
@@ -424,6 +418,54 @@ func (d *DB) importEvent(m *model, raw json.RawMessage) (pendingEvent, error) {
 	}, nil
 }
 
+// insertPending schreibt Zeilen in ihrer Reihenfolge; aufeinander folgende
+// desselben Models gehen zusammen.
+func insertPending(ctx context.Context, h Handle, rows []pendingRow) error {
+	for len(rows) > 0 {
+		first := rows[0]
+		var vals [][]any
+		for len(rows) > 0 && rows[0].m == first.m {
+			vals, rows = append(vals, rows[0].vals), rows[1:]
+		}
+		if err := insertRows(ctx, h, first.m.sqlc.rows, vals); err != nil {
+			return fmt.Errorf("orm: Import: %s einfügen: %w", first.m.name, err)
+		}
+	}
+	return nil
+}
+
+// insertEvents hängt Events in ihrer Reihenfolge ans Ende der Zielregion.
+func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, tenant ID, geo string) error {
+	rows := map[*model][][]any{}
+	for _, e := range events {
+		row := []any{e.aggID, e.aggSeq, geo, e.eventID, e.occurred, e.typeID, e.data}
+		if e.m.tenanted() {
+			row = append(row, tenant.String())
+		}
+		rows[e.m] = append(rows[e.m], row)
+	}
+	for _, m := range d.reg.ordered {
+		if len(rows[m]) == 0 {
+			continue
+		}
+		if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+			return err
+		}
+		var top int64
+		if err := tx.q().QueryRowContext(ctx, m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
+			return err
+		}
+		for i := range rows[m] {
+			top++
+			rows[m][i] = append(rows[m][i], top)
+		}
+		if err := insertRows(ctx, tx, m.es.rows, rows[m]); err != nil {
+			return fmt.Errorf("orm: Import: Events von %s einfügen: %w", m.name, err)
+		}
+	}
+	return nil
+}
+
 // flushImport schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
 // der Events wird erst hier vergeben — am Ende der Zielregion, wie beim
 // Umzug (siehe moveEvents).
@@ -433,31 +475,11 @@ func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string)
 	}
 	err := d.Tx(ctx, func(tx Tx) error {
 		q := tx.q()
-		for _, r := range p.rows {
-			if _, err := q.ExecContext(ctx, insertSQL(r.m.table, r.cols), r.vals...); err != nil {
-				return fmt.Errorf("orm: Import: %s einfügen: %w", r.m.name, err)
-			}
+		if err := insertPending(ctx, tx, p.rows); err != nil {
+			return err
 		}
-		tops := map[*model]int64{}
-		for _, e := range p.events {
-			top, ok := tops[e.m]
-			if !ok {
-				if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(e.m), geo); err != nil {
-					return err
-				}
-				if err := q.QueryRowContext(ctx, e.m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
-					return err
-				}
-			}
-			top++
-			tops[e.m] = top
-			args := []any{e.aggID, e.aggSeq, geo, top, e.eventID, e.occurred, e.typeID, e.data}
-			if e.m.tenanted() {
-				args = append(args, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, e.m.es.sqlInsert, args...); err != nil {
-				return fmt.Errorf("orm: Import: Event %s einfügen: %w", e.m.name, err)
-			}
+		if err := d.insertEvents(ctx, tx, p.events, tenant, geo); err != nil {
+			return err
 		}
 		for _, s := range p.snaps {
 			cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}

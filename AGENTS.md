@@ -57,7 +57,8 @@ DB-Details.
 | `registry.go` | Tag-Parsing, Validierung (inkl. ES: Aggregate-Einbettung, Apply), Referenzauflösung, Topo-Sort, Checksum |
 | `driver.go` | `Driver`-Interface, `dialect`-Interface (rebind/columnType/autoPK/forUpdate/Trigger-DDL), `dialq`-Rebind-Wrapper |
 | `sqlite.go` | SQLite-Treiber + Dialekt: WAL, FK, txlock=immediate, MaxOpenConns=1 (modernc.org/sqlite) |
-| `postgres.go` | PostgreSQL-/YugabyteDB-Treiber + Dialekt (pgx stdlib): $n-Rebind, BIGINT/JSONB/BYTEA, FOR UPDATE, plpgsql-Trigger |
+| `postgres.go` | PostgreSQL-/YugabyteDB-Treiber + Dialekt: pgxpool unter database/sql, Verteilung auf alle Server der DSN, $n-Rebind, BIGINT/JSONB/BYTEA, FOR UPDATE, plpgsql-Trigger |
+| `dial.go`, `dial_linux.go`, `dial_other.go` | Fristen für verstummte Server, Wiederholung von Lesezugriffen nach Verbindungsabbruch |
 | `db.go` | `DB`-Struct, `Open`, `Register[T]`, `Migrate` (Erstinstallation/No-op/Upgrade), `Tx`, `Topology`, `Tenants`, `StartWorkers`/`Close` |
 | `schema.go` | DDL-Generierung (CRUD + ES-Read-Model/Events/Snapshots), additiver Diff |
 | `values.go` | Typ-Konversionen, `scanModelRows[T]` (inkl. Aggregat-Verdrahtung bei ES) |
@@ -67,11 +68,13 @@ DB-Details.
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
 | `integrity.go`, `integrity_form.go` | `Verified`: Hash je Zeile (`row_mac`), Schlüsselableitung, Normalform der Werte, Prüfung beim Lesen |
-| `integrity_write.go`, `integrity_delete.go`, `integrity_run.go` | `Verified`: Schreibwege (gesperrt lesen, prüfen, neu versiegeln), setnull beim Löschen, `SealExisting`/`VerifyIntegrity`, Startprüfung |
+| `integrity_write.go`, `integrity_delete.go`, `integrity_run.go` | `Verified`: Schreibwege (lesen, prüfen, neu versiegeln; außerhalb einer Tx ohne Sperre mit Vergleich des gelesenen Hashes), setnull beim Löschen, `SealExisting`/`VerifyIntegrity`, Startprüfung |
 | `observe.go` | `MigrationStatus` (Phase/Fortschritt/Worker je Region), `Health` (Instanzen/Lag/Regionen) |
+| `insert_many.go` | `InsertMany` und Import: viele Zeilen je Anweisung (`unnest`), Verweise gesammelt prüfen |
 | `query.go` | `QueryBuilder[T]` + freies `orm.Query[T]` (läuft auch gegen ES-Read-Models) |
 | `event.go` | `Event`, `CloudEvent`, `Position`, `Events`/`E`/`V`, Typ-Wörterbuch, Hot/Archiv-Union-Quelle |
 | `aggregate.go` | `orm.Aggregate`: `New`/`Load`/`Append`/`Refresh`/`AtVersion`/`AtTime`/`History`, Fold-Kern |
+| `append_queue.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region) |
 | `upcast.go` | `orm.Upcast`, Dekodierung mit Upcaster-Kette, Migrate-Validierung |
 | `projection.go` | Worker-Loop (lease-koordiniert), Checkpoints, eingebaute Projektion, `OnEvent`/`Named`, Snapshots, Archivierung, `RebuildProjection`/`RebuildView`, WaitFor |
 | `stream.go` | `Stream`, `Watch`, In-Process-Live-Hub |

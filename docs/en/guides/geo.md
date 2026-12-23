@@ -99,6 +99,10 @@ CREATE TABLESPACE ts_eu_central WITH (replica_placement='{
   ]}');
 ```
 
+If all copies of a region share one zone, as they do here, set
+[`--durable_wal_write=true`](/en/guides/performance/#yugabytedb) as well. Otherwise
+a power failure there can cost confirmed changes.
+
 Measured on a three-node cluster with one node per region — `yb_local_tablets`
 per node, counted for the partitions of one CRUD table (event logs, archives
 and snapshots follow the same pattern):

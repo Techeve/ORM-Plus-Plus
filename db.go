@@ -57,6 +57,8 @@ type DB struct {
 	// Event Sourcing (Phase 2):
 	esTypes   *typeDict                   // Typ-Wörterbuch, geladen bei Migrate
 	upcasters map[string]map[int]upcaster // Event-Name → fromVersion → Upcaster
+	appendMu  sync.Mutex
+	appends   map[appendKey]*appendQueue // laufende Appends je Log und Region
 	reactorMu sync.Mutex
 	reactors  []*reactor
 	watchMu   sync.Mutex
@@ -90,7 +92,7 @@ func (d *DB) qr() queryer {
 	if d.sqlRead != nil {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
-	return dialq{q: d.sql, dial: d.dial}
+	return dialq{q: failover{d.sql}, dial: d.dial}
 }
 
 // readQ wählt den richtigen Lese-Queryer für ein Handle.
@@ -166,6 +168,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		regions:       map[string]bool{},
 		upcasters:     map[string]map[int]upcaster{},
 		watchers:      map[*watcher]struct{}{},
+		appends:       map[appendKey]*appendQueue{},
 		wake:          make(chan struct{}, 1),
 		instanceID:    NewID(),
 		hostname:      host,

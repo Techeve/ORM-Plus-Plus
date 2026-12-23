@@ -11,9 +11,9 @@ import (
 	"strings"
 )
 
-// Schreibwege der Verified-Modelle. Vor jeder Änderung wird die Zeile gesperrt
-// gelesen und geprüft, sonst bekäme eine veränderte Zeile durch ein harmloses
-// Update einen gültigen Hash. Der neue Hash entsteht aus den gelesenen und den
+// Schreibwege der Verified-Modelle. Vor jeder Änderung wird die Zeile gelesen
+// und geprüft, sonst bekäme eine veränderte Zeile durch ein harmloses Update
+// einen gültigen Hash. Der neue Hash entsteht aus den gelesenen und den
 // zugewiesenen Werten im Speicher, nie durch erneutes Lesen.
 
 // sealedRow ist eine Zeile eines Verified-Models.
@@ -192,25 +192,10 @@ func nextVersion(raw any) any {
 func (r *repo[T]) updateSealed(ctx context.Context, rv reflect.Value, tenant ID, vals []any, oldVersion int64) error {
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
-	return inTransaction(ctx, r.h, func(h Handle) error {
-		row, err := d.lockByPK(ctx, h, m, pk, tenant)
+	write := func(h Handle, row *sealedRow, seen []byte) (bool, error) {
+		mac, err := r.sealUpdate(row, vals, oldVersion)
 		if err != nil {
-			return err
-		}
-		if m.version != nil {
-			if stored, _ := rawInt(row.raws[m.macIndex(m.version.column)]); stored != oldVersion {
-				return ErrVersionConflict
-			}
-		}
-		for i, f := range m.updateFields {
-			row.set(m, f.column, vals[i])
-		}
-		for i, f := range m.updateLookups {
-			row.set(m, f.lookupColumn(), vals[len(m.updateFields)+i])
-		}
-		mac, err := d.sealRow(m, row)
-		if err != nil {
-			return err
+			return false, err
 		}
 		args := append(slices.Clip(vals), mac, pk)
 		if m.tenanted() {
@@ -219,58 +204,145 @@ func (r *repo[T]) updateSealed(ctx context.Context, rv reflect.Value, tenant ID,
 		if m.version != nil {
 			args = append(args, oldVersion)
 		}
-		update, args := d.scopeToHome(ctx, m, m.sqlc.update, args)
+		update, args := d.scopeSwap(ctx, m, m.sqlc.update, args, seen)
 		res, err := h.q().ExecContext(ctx, update, args...)
 		if err != nil {
-			return constraintErr(err, ErrInvalidReference)
+			return false, constraintErr(err, ErrInvalidReference)
 		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
-			return ErrNotFound
-		}
-		if m.version != nil {
+		n, err := res.RowsAffected()
+		if n > 0 && m.version != nil {
 			setVersion(h, rv.FieldByIndex(m.version.index), oldVersion+1)
 		}
-		return nil
-	})
-}
-
-// upsertSealed liest gesperrt, prüft und ändert oder legt an; ein
-// ON CONFLICT DO UPDATE überschriebe die Zeile ungeprüft. vals sind die Werte
-// des Inserts.
-func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals []any) error {
-	pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
-	return inTransaction(ctx, r.h, func(h Handle) error {
-		found, err := r.rewriteExisting(ctx, h, rv, pk, tenant, vals)
-		if err != nil || found {
-			return err
-		}
-		res, err := h.q().ExecContext(ctx, r.m.sqlc.insert+" ON CONFLICT DO NOTHING", vals...)
-		if err != nil {
-			return constraintErr(err, ErrInvalidReference)
-		}
-		if n, err := res.RowsAffected(); err != nil || n > 0 {
-			return err
-		}
-		// Inzwischen angelegt, oder ein anderer Unique-Constraint greift.
-		found, err = r.rewriteExisting(ctx, h, rv, pk, tenant, vals)
-		if err != nil || found {
-			return err
-		}
-		return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
-	})
-}
-
-// rewriteExisting ist der Update-Teil von upsertSealed.
-func (r *repo[T]) rewriteExisting(ctx context.Context, h Handle, rv reflect.Value, pk string, tenant ID, vals []any) (found bool, err error) {
-	d, m := r.h.db(), r.m
-	row, err := d.lockByPK(ctx, h, m, pk, tenant)
-	if errors.Is(err, ErrNotFound) {
-		return false, nil
+		return n > 0, err
 	}
-	if err != nil || m.sqlc.upsertUpdate == "" {
-		return true, err
+	if !r.h.inTx() {
+		row, seen, err := d.readForSwap(ctx, m, pk, tenant)
+		if err != nil {
+			return err
+		}
+		if seen != nil {
+			if hit, err := write(r.h, row, seen); hit || err != nil {
+				return err
+			}
+		}
+	}
+	return inTransaction(ctx, r.h, func(h Handle) error {
+		row, err := d.lockByPK(ctx, h, m, pk, tenant)
+		if err != nil {
+			return err
+		}
+		hit, err := write(h, row, nil)
+		if err == nil && !hit {
+			err = ErrNotFound
+		}
+		return err
+	})
+}
+
+// sealUpdate trägt vals in die gelesene Zeile ein und liefert deren neuen Hash.
+func (r *repo[T]) sealUpdate(row *sealedRow, vals []any, oldVersion int64) ([]byte, error) {
+	m := r.m
+	if m.version != nil {
+		if stored, _ := rawInt(row.raws[m.macIndex(m.version.column)]); stored != oldVersion {
+			return nil, ErrVersionConflict
+		}
+	}
+	for i, f := range m.updateFields {
+		row.set(m, f.column, vals[i])
+	}
+	for i, f := range m.updateLookups {
+		row.set(m, f.lookupColumn(), vals[len(m.updateFields)+i])
+	}
+	return r.h.db().sealRow(m, row)
+}
+
+// readForSwap liest eine Zeile ungesperrt, um sie danach nur zu ändern, wenn
+// dort noch der gelesene Hash steht: Jede Änderung über ORM++ erneuert ihn. Das
+// spart gegenüber einer Transaktion zwei von vier Wegen zur Datenbank. Eine
+// fremde Änderung dazwischen bleibt erkennbar, denn der neue Hash entsteht aus
+// den geprüften Werten. seen ist nil, wenn die Zeile noch keinen Hash trägt.
+func (d *DB) readForSwap(ctx context.Context, m *model, id string, tenant ID) (row *sealedRow, seen []byte, err error) {
+	where, args := d.pkScope(ctx, m, id, tenant)
+	rows, err := d.readSealed(ctx, d.qr(), m, where, args, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil, ErrNotFound
+	}
+	markAmbiguous(m, rows)
+	seen, _ = rows[0].raws[len(m.macCols)].([]byte)
+	return rows[0], seen, rows[0].rewritable(m)
+}
+
+// scopeSwap ergänzt eine Änderung nach Primärschlüssel um den erwarteten Hash
+// und die Heimatregion.
+func (d *DB) scopeSwap(ctx context.Context, m *model, query string, args []any, seen []byte) (string, []any) {
+	if seen != nil {
+		query += fmt.Sprintf(" AND %q = ?", rowMACColumn)
+		args = append(args, seen)
+	}
+	return d.scopeToHome(ctx, m, query, args)
+}
+
+// upsertSealed liest, prüft und ändert oder legt an; ein ON CONFLICT DO UPDATE
+// überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts.
+func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals []any) error {
+	d, m := r.h.db(), r.m
+	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
+	if !r.h.inTx() {
+		var done bool
+		err := retryConflicts(ctx, func() (err error) {
+			row, seen, err := d.readForSwap(ctx, m, pk, tenant)
+			switch {
+			case errors.Is(err, ErrNotFound):
+				done, err = r.insertNew(ctx, r.h, vals)
+			case err == nil && seen != nil:
+				done, err = r.rewrite(ctx, r.h, rv, row, tenant, vals, seen)
+			}
+			return err
+		})
+		if done || err != nil {
+			return err
+		}
+	}
+	return inTransaction(ctx, r.h, func(h Handle) error {
+		// Zweimal: Die Zeile kann zwischen Lesen und Anlegen entstanden sein.
+		for range 2 {
+			row, err := d.lockByPK(ctx, h, m, pk, tenant)
+			if err == nil {
+				hit, err := r.rewrite(ctx, h, rv, row, tenant, vals, nil)
+				if err == nil && !hit {
+					err = ErrNotFound
+				}
+				return err
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if done, err := r.insertNew(ctx, h, vals); done || err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, m.name, m.pk.name)
+	})
+}
+
+// insertNew legt die Zeile an, wenn kein Unique-Constraint sie belegt.
+func (r *repo[T]) insertNew(ctx context.Context, h Handle, vals []any) (bool, error) {
+	res, err := h.q().ExecContext(ctx, r.m.sqlc.insert+" ON CONFLICT DO NOTHING", vals...)
+	if err != nil {
+		return false, constraintErr(err, ErrInvalidReference)
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// rewrite ist der Update-Teil von upsertSealed; seen wie in scopeSwap.
+func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *sealedRow, tenant ID, vals []any, seen []byte) (bool, error) {
+	d, m := r.h.db(), r.m
+	if m.sqlc.upsertUpdate == "" {
+		return true, nil
 	}
 	var args []any
 	for _, f := range m.updateFields {
@@ -289,18 +361,14 @@ func (r *repo[T]) rewriteExisting(ctx context.Context, h Handle, rv reflect.Valu
 	}
 	mac, err := d.sealRow(m, row)
 	if err != nil {
-		return true, err
+		return false, err
 	}
-	args = append(args, mac, pk)
+	args = append(args, mac, row.cell.pk)
 	if m.tenanted() {
 		args = append(args, tenant.String())
 	}
-	update, args := d.scopeToHome(ctx, m, m.sqlc.upsertUpdate, args)
-	hit, err := r.upsertRow(ctx, h, rv, update, args)
-	if err == nil && !hit {
-		err = ErrNotFound
-	}
-	return true, err
+	update, args := d.scopeSwap(ctx, m, m.sqlc.upsertUpdate, args, seen)
+	return r.upsertRow(ctx, h, rv, update, args)
 }
 
 // --- UpdateSet ---
@@ -314,23 +382,26 @@ const sealedChunk = 100
 func (q *queryBuilder[T]) updateSealed(parts []setPart, fields []*field, sets []Assignment, where string, args []any) (total int64, err error) {
 	d, m := q.r.h.db(), q.r.m
 	order := fmt.Sprintf(" ORDER BY %q", m.pk.column)
-	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
-		return atomically(q.ctx, h, func() error {
-			total = 0
-			rows, err := d.lockSealed(q.ctx, h, m, where, args, order)
+	write := func(h Handle) error {
+		total = 0
+		rows, err := d.lockSealed(q.ctx, h, m, where, args, order)
+		if err != nil {
+			return err
+		}
+		for chunk := range slices.Chunk(rows, sealedChunk) {
+			n, err := q.writeSealed(h, chunk, parts, fields, sets)
 			if err != nil {
 				return err
 			}
-			for chunk := range slices.Chunk(rows, sealedChunk) {
-				n, err := q.writeSealed(h, chunk, parts, fields, sets)
-				if err != nil {
-					return err
-				}
-				total += n
-			}
-			return nil
-		})
-	})
+			total += n
+		}
+		return nil
+	}
+	if h := q.r.h; h.inTx() {
+		err = atomically(q.ctx, h, func() error { return write(h) })
+	} else {
+		err = h.db().Tx(q.ctx, func(tx Tx) error { return write(tx) })
+	}
 	if err != nil {
 		return 0, err
 	}

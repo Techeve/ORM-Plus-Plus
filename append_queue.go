@@ -1,0 +1,207 @@
+package orm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Gleichzeitige Appends einer Instanz auf dieselbe Region gehen gemeinsam in
+// eine Transaktion. Die Geo-Sequenz ist lückenlos und folgt der Reihenfolge der
+// Commits, deshalb schreibt je Region immer nur eine Transaktion. Einzeln
+// begrenzte deren Dauer den Durchsatz des ganzen Clusters.
+
+const (
+	appendsPerTx = 64
+	eventsPerTx  = 1000 // ein einzelner Append darf mehr haben
+)
+
+// appendJob ist ein geprüfter und angewendeter Append vor dem Schreiben.
+type appendJob struct {
+	aggregate string
+	events    [][]any // Zeilen des Event-Logs in der Reihenfolge von logColumns
+	state     []any   // Zeile des Read-Models
+	lastSeq   int64   // Ergebnis: Geo-Sequenz des letzten Events
+	err       error
+	done      chan struct{} // geschlossen, wenn lastSeq oder err feststeht
+}
+
+// appendQueue sammelt Appends, während eine Transaktion läuft. Der erste geht
+// ohne Verzögerung allein hinaus.
+type appendQueue struct {
+	write   func([]*appendJob)
+	mu      sync.Mutex
+	waiting []*appendJob
+	running bool
+}
+
+type appendKey struct {
+	table, geo string
+}
+
+func (d *DB) appendQueue(m *model, geo string) *appendQueue {
+	d.appendMu.Lock()
+	defer d.appendMu.Unlock()
+	key := appendKey{m.table, geo}
+	q := d.appends[key]
+	if q == nil {
+		q = &appendQueue{write: func(jobs []*appendJob) { d.writeAppends(m, geo, jobs) }}
+		d.appends[key] = q
+	}
+	return q
+}
+
+// submit wartet, bis der Append geschrieben ist. Endet ctx vorher, kann er noch
+// im Log landen, wie bei einem Verbindungsabbruch während des Commits.
+func (q *appendQueue) submit(ctx context.Context, job *appendJob) error {
+	q.mu.Lock()
+	q.waiting = append(q.waiting, job)
+	if !q.running {
+		q.running = true
+		go q.run()
+	}
+	q.mu.Unlock()
+	select {
+	case <-job.done:
+		return job.err
+	case <-ctx.Done():
+	}
+	select {
+	case <-job.done: // im selben Moment fertig geworden
+		return job.err
+	default:
+		q.drop(job)
+		return ctx.Err()
+	}
+}
+
+func (q *appendQueue) drop(job *appendJob) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, j := range q.waiting {
+		if j == job {
+			q.waiting = append(q.waiting[:i:i], q.waiting[i+1:]...)
+			return
+		}
+	}
+}
+
+func (q *appendQueue) run() {
+	for {
+		jobs := q.next()
+		if len(jobs) == 0 {
+			return
+		}
+		q.write(jobs)
+		for _, j := range jobs {
+			close(j.done)
+		}
+	}
+}
+
+// next nimmt die ältesten Appends, je Aggregat nur einen: Zwei mit derselben
+// Version schließen sich aus und ließen die Transaktion für alle scheitern.
+func (q *appendQueue) next() []*appendJob {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var jobs, rest []*appendJob
+	events, seen := 0, map[string]bool{}
+	for _, j := range q.waiting {
+		fits := len(jobs) == 0 || len(jobs) < appendsPerTx && events+len(j.events) <= eventsPerTx
+		if !fits || seen[j.aggregate] {
+			rest = append(rest, j)
+			continue
+		}
+		jobs, events, seen[j.aggregate] = append(jobs, j), events+len(j.events), true
+	}
+	q.waiting = rest
+	q.running = len(jobs) > 0
+	return jobs
+}
+
+// writeAppends schreibt gemeinsam. Weist die Datenbank etwas daran ab, wird
+// halbiert, bis nur der Verursacher scheitert.
+func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
+	err := d.appendTogether(m, geo, jobs)
+	if len(jobs) > 1 && rejectsData(err) && !isSeqCollision(err, esEventsTable(m)) {
+		half := len(jobs) / 2
+		d.writeAppends(m, geo, jobs[:half])
+		d.writeAppends(m, geo, jobs[half:])
+		return
+	}
+	for _, j := range jobs {
+		j.err = err
+	}
+}
+
+// rejectsData: Der Fehler hängt an den Werten, nicht am Zustand der Datenbank:
+// ungültig (SQLSTATE-Klasse 22), Constraint (23) oder zu groß (54).
+func rejectsData(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && slices.Contains([]string{"22", "23", "54"}, pg.Code[:2])
+}
+
+func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
+	// Ohne Frist: Hält eine fremde Transaktion die Region, entscheidet jeder
+	// Aufrufer mit seinem Kontext, wie lange er wartet.
+	ctx := context.Background()
+	log := esEventsTable(m)
+	var events, states [][]any
+	for _, j := range jobs {
+		events, states = append(events, j.events...), append(states, j.state)
+	}
+	query := d.appendSQL(m)
+	args := append(append([]any{geo}, columnArrays(events)...), columnArrays(states)...)
+
+	var top int64
+	for attempt := 1; ; attempt++ {
+		err := d.txOnce(ctx, func(tx Tx) error {
+			if err := d.dial.lockGeoSeq(ctx, tx.q(), log, geo); err != nil {
+				return err
+			}
+			return tx.q().QueryRowContext(ctx, query, args...).Scan(&top)
+		})
+		if err == nil {
+			break
+		}
+		if attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+	for _, j := range jobs {
+		top += int64(len(j.events))
+		j.lastSeq = top
+	}
+	return nil
+}
+
+// appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger
+// Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran.
+func (d *DB) appendSQL(m *model) string {
+	logCols, logKinds := logColumns(m)
+	stateCols, stateKinds := readModelColumns(m)
+	return fmt.Sprintf(`WITH pos AS (SELECT COALESCE(MAX(seq), 0) AS top FROM %[1]q WHERE geo = ?),
+log AS (INSERT INTO %[1]q (%[2]s, seq)
+	SELECT %[2]s, pos.top + n FROM pos, %[3]s WITH ORDINALITY AS e(%[2]s, n)),
+state AS (INSERT INTO %[4]q (%[5]s) SELECT * FROM %[6]s%[7]s)
+SELECT top FROM pos`,
+		esEventsTable(m), strings.Join(logCols, ", "), d.dial.unnest(logKinds),
+		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols))
+}
+
+// logColumns sind die Spalten eines Events ohne die Geo-Sequenz.
+func logColumns(m *model) ([]string, []colKind) {
+	cols := []string{"aggregate_id", "aggregate_seq", "geo", "event_id", "occurred_at", "type_id", "data"}
+	kinds := []colKind{kText, kInt, kText, kText, kText, kInt, kText}
+	if m.tenanted() {
+		cols, kinds = append(cols, "tenant_id"), append(kinds, kText)
+	}
+	return cols, kinds
+}

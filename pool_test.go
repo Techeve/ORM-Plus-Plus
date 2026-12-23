@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Verbindungspool und DSN-Parameter.
@@ -21,18 +23,88 @@ func pgTestDSN(t *testing.T) string {
 
 func TestPoolVorgaben(t *testing.T) {
 	t.Parallel()
-	dsn := pgTestDSN(t)
-	db, err := Open(Postgres(dsn))
-	if err != nil {
-		t.Fatal(err)
+	const dsn = "postgres://u@h/x"
+	for query, want := range map[string]struct {
+		conns    int32
+		lifetime time.Duration
+	}{
+		"":                           {poolMaxOpen, poolConnLifetime},
+		"?pool_max_conns=120":        {120, poolConnLifetime},
+		"?pool_max_conn_lifetime=1h": {poolMaxOpen, time.Hour},
+	} {
+		cfg, err := pgDriver{dsn: dsn + query}.poolConfig()
+		if err != nil {
+			t.Fatalf("%q: %v", query, err)
+		}
+		if cfg.MaxConns != want.conns || cfg.MaxConnLifetime != want.lifetime || cfg.MaxConnIdleTime != poolIdleTime {
+			t.Errorf("%q: %d Verbindungen, Lebensdauer %v, Leerlauf %v", query, cfg.MaxConns, cfg.MaxConnLifetime, cfg.MaxConnIdleTime)
+		}
 	}
-	defer db.Close()
-	if got := db.sql.Stats().MaxOpenConnections; got != poolMaxOpen {
-		t.Fatalf("MaxOpenConnections = %d, erwartet %d", got, poolMaxOpen)
+	if cfg, err := (pgDriver{dsn: "host=h user=u pool_max_conns = 7 connect_timeout = 2"}).poolConfig(); err != nil ||
+		cfg.MaxConns != 7 || cfg.ConnConfig.ConnectTimeout != 2*time.Second {
+		t.Errorf("DSN mit Leerzeichen: %+v (%v)", cfg, err)
+	}
+	if _, err := (pgDriver{dsn: dsn + "?pool_max_conns=0"}).poolConfig(); err == nil {
+		t.Error("pool_max_conns=0 angenommen")
 	}
 	if poolMaxOpen < 30 || poolConnLifetime != 10*time.Minute {
 		t.Fatalf("Vorgaben zu knapp: %d offen, Lebensdauer %v", poolMaxOpen, poolConnLifetime)
 	}
+}
+
+// Wer zuerst wartet, bekommt zuerst eine Verbindung.
+func TestPoolBedientDerReiheNach(t *testing.T) {
+	t.Parallel()
+	dsn := pgTestDSN(t)
+	db, err := Open(Postgres(dsn + dsnSep(dsn) + "pool_max_conns=1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	held, err := db.sql.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const waiting = 20
+	order := make(chan int, waiting)
+	for i := range waiting {
+		go func() {
+			_, _ = db.sql.ExecContext(ctx, `SELECT 1`)
+			order <- i
+		}()
+		time.Sleep(5 * time.Millisecond) // eingereiht, bevor der Nächste kommt
+	}
+	_ = held.Close()
+	for i := range waiting {
+		if got := <-order; got != i {
+			t.Fatalf("Platz %d ging an Aufruf %d", i, got)
+		}
+	}
+}
+
+// Close hängt nicht an einer Verbindung, die jemand noch hält.
+func TestPoolCloseMitBelegterVerbindung(t *testing.T) {
+	t.Parallel()
+	sdb, err := pgDriver{dsn: pgTestDSN(t)}.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.Conn(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_ = sdb.Close()
+	if d := time.Since(start); d > poolCloseWait+3*time.Second {
+		t.Fatalf("Close brauchte %v", d)
+	}
+}
+
+func dsnSep(dsn string) string {
+	if strings.Contains(dsn, "?") {
+		return "&"
+	}
+	return "?"
 }
 
 // statement_timeout aus der DSN gilt für jede Verbindung des Pools: pgx
@@ -40,11 +112,7 @@ func TestPoolVorgaben(t *testing.T) {
 func TestDSNStatementTimeoutGiltImPool(t *testing.T) {
 	t.Parallel()
 	dsn := pgTestDSN(t)
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := Open(Postgres(dsn + sep + "statement_timeout=300"))
+	db, err := Open(Postgres(dsn + dsnSep(dsn) + "statement_timeout=300"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,5 +150,36 @@ func TestDSNConnectTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 4*time.Second {
 		t.Fatalf("Open brauchte %v trotz connect_timeout=1", d)
+	}
+}
+
+// Neue Verbindungen beginnen reihum bei jedem Server der DSN, und je Server
+// bleibt TLS vor unverschlüsselt.
+func TestVerbindungenVerteilenSichAufServer(t *testing.T) {
+	t.Parallel()
+	cfg, err := pgx.ParseConfig("postgres://u@a:1,b:2,c:3/x?sslmode=prefer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spread := spreadServers()
+	first := map[string]int{}
+	for range 30 {
+		c := cfg.Copy()
+		if err := spread(context.Background(), c); err != nil {
+			t.Fatal(err)
+		}
+		first[c.Host]++
+		servers := serversOf(c)
+		if len(servers) != 3 {
+			t.Fatalf("%d Server statt 3", len(servers))
+		}
+		for _, s := range servers {
+			if len(s) != 2 || s[0].TLSConfig == nil || s[1].TLSConfig != nil {
+				t.Fatalf("%s: Reihenfolge der Verbindungsarten verändert", s[0].Host)
+			}
+		}
+	}
+	if first["a"] != 10 || first["b"] != 10 || first["c"] != 10 {
+		t.Fatalf("ungleich verteilt: %v", first)
 	}
 }
