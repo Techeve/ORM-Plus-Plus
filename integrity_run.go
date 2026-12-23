@@ -242,9 +242,9 @@ func (d *DB) sealTable(ctx context.Context, m *model, pick func(*sealedRow) bool
 func (d *DB) sealBatch(ctx context.Context, m *model, last string, pick func(*sealedRow) bool) (next string, sealed int64, err error) {
 	where := fmt.Sprintf(" WHERE %q > ?", m.pk.column)
 	tail := fmt.Sprintf(" ORDER BY %q LIMIT %d", m.pk.column, integrityBatch)
-	update := fmt.Sprintf("UPDATE %q SET %q = ? WHERE %q = ?", m.table, rowMACColumn, m.pk.column)
 	err = d.Tx(ctx, func(tx Tx) error {
-		next, sealed = "", 0 // die Tx kann wiederholt werden
+		next = "" // die Tx kann wiederholt werden
+		var macs [][]any
 		rows, err := d.lockSealed(ctx, tx, m, where, []any{last}, tail)
 		if err != nil {
 			return err
@@ -258,14 +258,25 @@ func (d *DB) sealBatch(ctx context.Context, m *model, last string, pick func(*se
 			if err != nil {
 				return err
 			}
-			if _, err := tx.q().ExecContext(ctx, update, mac, row.cell.pk); err != nil {
-				return err
-			}
-			sealed++
+			macs = append(macs, []any{mac, row.cell.pk})
 		}
-		return nil
+		sealed = int64(len(macs))
+		return d.writeMACs(ctx, tx, m, macs)
 	})
 	return next, sealed, err
+}
+
+// writeMACs setzt Hashes; jede Zeile ist (Hash, Primärschlüssel).
+func (d *DB) writeMACs(ctx context.Context, tx Tx, m *model, macs [][]any) error {
+	if len(macs) == 0 {
+		return nil
+	}
+	if d.writesInBulk() {
+		_, err := tx.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q AS t SET %q = v.mac FROM %s AS v(mac, pk) WHERE t.%q = v.pk",
+			m.table, rowMACColumn, d.dial.unnest([]colKind{kBlob, kText}), m.pk.column), columnArrays(macs)...)
+		return err
+	}
+	return execEach(ctx, tx, fmt.Sprintf("UPDATE %q SET %q = ? WHERE %q = ?", m.table, rowMACColumn, m.pk.column), macs)
 }
 
 // refreshSeals bringt am Ende einer Migration alle gültigen Hashes auf die

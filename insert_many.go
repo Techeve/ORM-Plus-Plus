@@ -22,7 +22,7 @@ func (p insertPlan) one() string { return insertSQL(p.table, p.cols) }
 // insertRows schreibt Zeilen in einer Transaktion.
 func insertRows(ctx context.Context, h Handle, p insertPlan, rows [][]any) error {
 	if !h.db().writesInBulk() {
-		return insertEach(ctx, h, p.one(), rows)
+		return execEach(ctx, h, p.one(), rows)
 	}
 	many := fmt.Sprintf("INSERT INTO %q (%s) SELECT * FROM %s", p.table, quoteAll(p.cols...), h.db().dial.unnest(p.kinds))
 	for batch := range slices.Chunk(rows, rowsPerInsert) {
@@ -50,9 +50,9 @@ func columnArrays(rows [][]any) []any {
 	return args
 }
 
-// insertEach schreibt Zeile für Zeile mit einer vorbereiteten Anweisung.
-func insertEach(ctx context.Context, h Handle, insert string, rows [][]any) error {
-	stmt, err := h.(*txHandle).tx.PrepareContext(ctx, h.db().dial.rebind(insert))
+// execEach führt eine vorbereitete Anweisung für jede Zeile aus.
+func execEach(ctx context.Context, h Handle, query string, rows [][]any) error {
+	stmt, err := h.(*txHandle).tx.PrepareContext(ctx, h.db().dial.rebind(query))
 	if err != nil {
 		return err
 	}
