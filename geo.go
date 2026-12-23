@@ -28,6 +28,21 @@ import (
 // Zeilen.
 var esEventKey = []string{"aggregate_id", "aggregate_seq"}
 
+// Marken, unter denen ein Umbau Tabellen und Indizes beiseite legt.
+const (
+	asideGeo    = "_vorgeo"    // Weg zur partitionierten Tabelle
+	asideGlobal = "_vorglobal" // Weg zurück (GeoGlobal)
+)
+
+// asideName hängt die Marke an und bleibt auch bei langen Namen eindeutig —
+// sonst kürzte PostgreSQL die Marke weg.
+func asideName(name, mark string) string {
+	if len(name)+len(mark) <= pgMaxName {
+		return name + mark
+	}
+	return hashedName(name, pgMaxName-len(mark)) + mark
+}
+
 const (
 	geoMoveBatch = 500
 	geoLeaseTTL  = 30 * time.Second
@@ -129,11 +144,11 @@ func (d *DB) reconcileGeoPartitions(ctx context.Context) error {
 			continue
 		}
 		for _, spec := range d.geoTables(m) {
-			kind, err := d.dial.tableKind(d.q(), spec.table)
+			due, err := d.rebuildDue(spec.table)
 			if err != nil {
 				return err
 			}
-			if kind == 'r' {
+			if due {
 				if err := d.rebuildPartitioned(ctx, spec); err != nil {
 					return fmt.Errorf("orm: %s partitionieren: %w", spec.table, err)
 				}
@@ -151,6 +166,17 @@ func (d *DB) reconcileGeoPartitions(ctx context.Context) error {
 	return nil
 }
 
+// rebuildDue: die Tabelle ist noch unpartitioniert, oder ein abgebrochener
+// Umbau hat Zeilen in der Alt-Tabelle zurückgelassen.
+func (d *DB) rebuildDue(table string) (bool, error) {
+	kind, err := d.dial.tableKind(d.q(), table)
+	if err != nil || kind == 'r' {
+		return kind == 'r', err
+	}
+	old, err := d.dial.tableKind(d.q(), asideName(table, asideGeo))
+	return old != 0, err
+}
+
 // rebuildPartitioned überführt eine unpartitionierte Bestands-Tabelle in
 // die partitionierte Form: eingehende FKs lösen (auf ein partitioniertes
 // Ziel sind sie nicht darstellbar — die Engine prüft weiter), Indizes
@@ -164,7 +190,7 @@ func (d *DB) reconcileGeoPartitions(ctx context.Context) error {
 // Schreibzugriffe treffen ab der Neuanlage die neue Tabelle und gehen
 // nicht verloren (die Kopie überspringt vorhandene Schlüssel).
 func (d *DB) rebuildPartitioned(ctx context.Context, spec geoTableSpec) error {
-	old := spec.table + "_vorgeo"
+	old := asideName(spec.table, asideGeo)
 	oldKind, err := d.dial.tableKind(d.q(), old)
 	if err != nil {
 		return err
@@ -194,11 +220,11 @@ func (d *DB) rebuildPartitioned(ctx context.Context, spec geoTableSpec) error {
 			return err
 		}
 		for _, ix := range idxs {
-			if strings.HasSuffix(ix, "_vorgeo") {
+			if strings.HasSuffix(ix, asideGeo) {
 				continue
 			}
 			if err := d.execDDL(ctx, fmt.Sprintf(
-				`ALTER INDEX %q RENAME TO %q`, ix, ix+"_vorgeo")); err != nil {
+				`ALTER INDEX %q RENAME TO %q`, ix, asideName(ix, asideGeo))); err != nil {
 				return err
 			}
 		}
@@ -208,11 +234,17 @@ func (d *DB) rebuildPartitioned(ctx context.Context, spec geoTableSpec) error {
 		}
 		curKind = 0
 	}
-	if curKind == 0 {
-		for _, stmt := range spec.create() {
-			if err := d.execDDL(ctx, stmt); err != nil {
-				return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
-			}
+	// Nach einem Abbruch steht die neue Tabelle vielleicht nur zum Teil. Zuerst
+	// die Partitionen: nur so kommen Zeilen aus der DEFAULT-Partition mit.
+	if curKind == 'p' {
+		if err := d.reconcilePartitions(ctx, spec.table, spec.key, d.regionPlacements()); err != nil {
+			return err
+		}
+	}
+	// "Existiert bereits" zählt als erledigt, was fehlt, kommt dazu.
+	for _, stmt := range spec.create() {
+		if err := d.execDDL(ctx, stmt); err != nil {
+			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
 		}
 	}
 	if oldKind, err = d.dial.tableKind(d.q(), old); err != nil || oldKind == 0 {
@@ -318,7 +350,7 @@ func (d *DB) reconcileGlobal(ctx context.Context, m *model) error {
 	if err != nil {
 		return err
 	}
-	old, err := d.dial.tableKind(d.q(), m.table+"_vorglobal")
+	old, err := d.dial.tableKind(d.q(), asideName(m.table, asideGlobal))
 	if err != nil {
 		return err
 	}
@@ -376,7 +408,7 @@ func (d *DB) refuseGlobalPartitioned(m *model) error {
 // Schlägt die Kopie an der jetzt globalen Eindeutigkeit fehl, steht die Alt-
 // Tabelle noch da: Dubletten dort bereinigen, Migrate erneut starten.
 func (d *DB) rebuildUnpartitioned(ctx context.Context, m *model, curKind byte) error {
-	table, old := m.table, m.table+"_vorglobal"
+	table, old := m.table, asideName(m.table, asideGlobal)
 	oldKind, err := d.dial.tableKind(d.q(), old)
 	if err != nil {
 		return err
@@ -425,10 +457,10 @@ func (d *DB) setAsidePartitioned(ctx context.Context, table, old string) error {
 		return err
 	}
 	for _, ix := range idxs {
-		if strings.HasSuffix(ix, "_vorglobal") {
+		if strings.HasSuffix(ix, asideGlobal) {
 			continue
 		}
-		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX %q RENAME TO %q`, ix, ix+"_vorglobal")); err != nil {
+		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX %q RENAME TO %q`, ix, asideName(ix, asideGlobal))); err != nil {
 			return err
 		}
 	}
@@ -441,7 +473,8 @@ func (d *DB) setAsidePartitioned(ctx context.Context, table, old string) error {
 // Neuanlage für erledigt, und mit der Alt-Tabelle verschwände der Index.
 func (d *DB) renameDeclaredIndexesAside(ctx context.Context, m *model) error {
 	for _, ix := range modelIndexes(m, false) {
-		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix.name, ix.name+"_vorglobal")); err != nil {
+		aside := asideName(ix.name, asideGlobal)
+		if err := d.execDDL(ctx, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix.name, aside)); err != nil {
 			return err
 		}
 	}

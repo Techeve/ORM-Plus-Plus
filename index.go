@@ -132,15 +132,20 @@ func asCatalogNames(specs []indexSpec) []indexSpec {
 		declared[s.name] = true
 		name := clipName(s.name, pgMaxName)
 		if taken[name] {
-			sum := sha256.Sum256([]byte(s.name))
-			suffix := "_" + hex.EncodeToString(sum[:4])
-			name = clipName(s.name, pgMaxName-len(suffix)) + suffix
+			name = hashedName(s.name, pgMaxName)
 		}
 		taken[name] = true
 		s.name = name
 		out = append(out, s)
 	}
 	return out
+}
+
+// hashedName kürzt auf n Bytes und bleibt über einen Hash des ganzen Namens eindeutig.
+func hashedName(name string, n int) string {
+	sum := sha256.Sum256([]byte(name))
+	suffix := "_" + hex.EncodeToString(sum[:4])
+	return clipName(name, n-len(suffix)) + suffix
 }
 
 // clipName kürzt auf höchstens n Bytes, ohne ein Zeichen zu teilen.
