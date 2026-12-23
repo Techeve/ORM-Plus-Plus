@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -637,35 +638,78 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 // Anwendung. Betroffen ist genau der Fall, den die Architektur vorsieht:
 // mehrere Instanzen rufen beim Rollout gleichzeitig Migrate.
 //
-// Meldet YB einen Fehlschlag, hat die DDL trotzdem gelegentlich
-// committet; der naechste Versuch laeuft dann in "already exists". Ab dem
-// zweiten Versuch gilt das deshalb als Erfolg — das Ziel ist erreicht.
-// Auf PostgreSQL und SQLite wird keiner der Zweige je betreten.
+// "Existiert bereits" ist bei CREATE und ADD COLUMN der Zielzustand: eine
+// andere Instanz war schneller, oder YB hat trotz gemeldetem Fehlschlag
+// committet. YB meldet das aber schon, bevor das Objekt fuer diese
+// Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
+// Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
+// legt diese das Objekt an.
 func (d *DB) execDDL(ctx context.Context, stmt string) error {
-	var err error
-	for attempt := 0; attempt < 8; attempt++ {
-		if _, err = d.q().ExecContext(ctx, stmt); err == nil {
+	deadline := time.Now().Add(ddlVisibleTimeout)
+	for conflicts := 0; ; {
+		_, err := d.q().ExecContext(ctx, stmt)
+		if err == nil {
 			return nil
 		}
-		// "existiert bereits" bei einem CREATE ist der Zielzustand, nicht
-		// ein Fehler: YugabyteDB meldet unter gleichzeitiger DDL einen
-		// Fehlschlag, obwohl die Anweisung committet hat — der naechste
-		// Versuch (oder eine andere Instanz) trifft dann auf das fertige
-		// Objekt. applySchema legt ohnehin nur an, was es zuvor als
-		// fehlend gelesen hat.
+		pause := ddlVisiblePoll
 		if alreadyApplied(stmt, err) {
-			return nil
-		}
-		if !isTransientConflict(err) {
-			return err
+			visible, readErr := d.ddlVisible(stmt)
+			if visible {
+				return nil
+			}
+			if readErr != nil && !isTransientConflict(readErr) {
+				return readErr
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("nach %s nicht sichtbar: %w", ddlVisibleTimeout, err)
+			}
+		} else {
+			conflicts++
+			if !isTransientConflict(err) || conflicts == ddlConflictAttempts {
+				return err
+			}
+			pause = time.Duration(conflicts) * 50 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		case <-time.After(pause):
 		}
 	}
-	return err
+}
+
+const (
+	ddlConflictAttempts = 8
+	ddlVisiblePoll      = 100 * time.Millisecond
+	pgMaxName           = 63
+	ddlVisibleTimeout   = 30 * time.Second // auf ausgelasteten YB-Knoten dauert es mehrere Sekunden
+)
+
+var (
+	createTableStmt = regexp.MustCompile(`^\s*CREATE TABLE (?:IF NOT EXISTS )?"?([^"\s(]+)`)
+	addColumnStmt   = regexp.MustCompile(`^\s*ALTER TABLE "?([^"\s]+)"? ADD COLUMN "?([^"\s]+)`)
+)
+
+// ddlVisible prüft, ob diese Instanz die angelegte Tabelle bzw. Spalte sieht.
+// Andere Objekte (Indizes, Trigger) liest niemand gleich danach.
+func (d *DB) ddlVisible(stmt string) (bool, error) {
+	m := createTableStmt.FindStringSubmatch(stmt)
+	if m == nil {
+		m = addColumnStmt.FindStringSubmatch(stmt)
+	}
+	if m == nil {
+		return true, nil
+	}
+	for _, name := range m[1:] {
+		if len(name) > pgMaxName {
+			return true, nil // im Katalog gekürzt, unter diesem Namen nicht auffindbar
+		}
+	}
+	cols, err := d.dial.tableColumns(d.q(), m[1])
+	if len(m) == 2 {
+		return len(cols) > 0, err
+	}
+	return slices.Contains(cols, m[2]), err
 }
 
 // alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
