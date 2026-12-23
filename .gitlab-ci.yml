@@ -141,6 +141,21 @@ lint:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+# Bekannte Schwachstellen in Abhängigkeiten und Go-Version. Schlägt nur an,
+# wenn ORM++ den betroffenen Code auch aufruft.
+govulncheck:
+  stage: test
+  image: golang:1.26
+  <<: *go-cache
+  script:
+    - go install golang.org/x/vuln/cmd/govulncheck@latest
+    - $GOPATH/bin/govulncheck ./...
+  rules:
+    - *skip-on-issue-sync
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 # Dokumentation: Markdown unter docs/ wird vom zentralen Builder-Image
 # (techeve/docs-builder) gebaut und per SFTP ausgeliefert. Das Repo enthaelt
 # bewusst keine Astro-/Node-Konfiguration — `docs-build` ist ein Kommando im

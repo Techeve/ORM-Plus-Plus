@@ -70,10 +70,17 @@ func TestPoolBedientDerReiheNach(t *testing.T) {
 	order := make(chan int, waiting)
 	for i := range waiting {
 		go func() {
-			_, _ = db.sql.ExecContext(ctx, `SELECT 1`)
-			order <- i
+			conn, err := db.sql.Conn(ctx)
+			order <- i // vor der Rückgabe, sonst meldet sich der Nächste womöglich früher
+			if err == nil {
+				_ = conn.Close()
+			}
 		}()
-		time.Sleep(5 * time.Millisecond) // eingereiht, bevor der Nächste kommt
+		// database/sql zählt den Aufruf, direkt bevor er sich im Pool anstellt.
+		for db.sql.Stats().OpenConnections < i+2 {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	_ = held.Close()
 	for i := range waiting {
