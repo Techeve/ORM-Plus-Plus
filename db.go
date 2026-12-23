@@ -91,7 +91,7 @@ func (d *DB) qr() queryer {
 	if d.sqlRead != nil {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
-	return dialq{q: d.sql, dial: d.dial}
+	return dialq{q: failover{d.sql}, dial: d.dial}
 }
 
 // readQ wählt den richtigen Lese-Queryer für ein Handle.

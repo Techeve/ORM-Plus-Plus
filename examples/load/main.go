@@ -154,10 +154,12 @@ func runLoad[T any, P ticketRow[T]](ctx context.Context, o options) error {
 		return err
 	}
 	out := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', tabwriter.AlignRight)
-	fmt.Fprintln(out, "Clients\tVorgang\tje Sekunde\tp50 ms\tp95 ms\tp99 ms\tmax ms\tFehler\tCPU Last\t")
+	_, _ = fmt.Fprintln(out, "Clients\tVorgang\tje Sekunde\tp50 ms\tp95 ms\tp99 ms\tmax ms\tFehler\tCPU Last\t")
 	for _, n := range o.clients {
 		l.stage(ctx, n).print(out, n)
-		out.Flush()
+		if err := out.Flush(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -379,7 +381,7 @@ func (r *result) print(out *tabwriter.Writer, clients int) {
 		if op == "alle" {
 			tail = fmt.Sprintf("%d\t%.0f %%\t", failed, 100*r.cpu.Seconds()/r.duration.Seconds())
 		}
-		fmt.Fprintf(out, "%d\t%s\t%.0f\t%.2f\t%.2f\t%.2f\t%.0f\t%s\n", clients, op,
+		_, _ = fmt.Fprintf(out, "%d\t%s\t%.0f\t%.2f\t%.2f\t%.2f\t%.0f\t%s\n", clients, op,
 			float64(len(d))/r.duration.Seconds(), at(0.5), at(0.95), at(0.99), at(1), tail)
 	}
 	for text, n := range r.errors {

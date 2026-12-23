@@ -85,6 +85,10 @@ func (p pgDriver) poolConfig() (*pgxpool.Config, error) {
 	if !given("pool_max_conn_idle_time") {
 		cfg.MaxConnIdleTime = poolIdleTime
 	}
+	if !given("connect_timeout") {
+		cfg.ConnConfig.ConnectTimeout = connectTimeout
+	}
+	cfg.ConnConfig.DialFunc = newDialer(cfg.ConnConfig.ConnectTimeout).DialContext
 	if p.yb {
 		cfg.BeforeConnect = spreadServers()
 	}
