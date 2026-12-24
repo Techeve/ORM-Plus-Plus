@@ -244,6 +244,7 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 			return err
 		}
 		for _, s := range modelIndexes(m, part) {
+			s = s.besides(have)
 			if !s.unique || have[s.name].valid {
 				continue
 			}

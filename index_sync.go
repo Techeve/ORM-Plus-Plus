@@ -36,7 +36,8 @@ type indexState struct {
 }
 
 func (st indexState) fits(s indexSpec) bool {
-	return st.table == s.table && st.unique == s.unique && st.valid && st.placed && slices.Equal(st.cols, s.catalogCols())
+	return sameName(st.table, s.table) && st.unique == s.unique && st.valid && st.placed &&
+		slices.EqualFunc(st.cols, s.catalogCols(), sameName)
 }
 
 // scanIndexes liest eine Zeile je Index-Spalte, in Spaltenreihenfolge.
@@ -145,6 +146,7 @@ func (d *DB) pendingIndexes(q queryer, want []indexSpec) ([]indexSpec, error) {
 	}
 	var todo []indexSpec
 	for _, s := range want {
+		s = s.besides(have)
 		if _, rest := have[swapName(s.name)]; rest || !have[s.name].fits(s) {
 			todo = append(todo, s)
 		}

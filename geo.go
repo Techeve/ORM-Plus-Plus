@@ -480,7 +480,14 @@ func (d *DB) setAsidePartitioned(ctx context.Context, q queryer, table, old stri
 // partitionierten Tabelle nicht auf). Sonst hielte "existiert bereits" die
 // Neuanlage für erledigt, und mit der Alt-Tabelle verschwände der Index.
 func (d *DB) renameDeclaredIndexesAside(ctx context.Context, q queryer, m *model) error {
+	have, err := d.dial.indexes(q)
+	if err != nil {
+		return err
+	}
 	for _, ix := range modelIndexes(m, false) {
+		if owner := have[ix.name].table; owner != "" && !sameName(owner, asideName(m.table, asideGlobal)) {
+			continue // gehört einer anderen Tabelle
+		}
 		aside := asideName(ix.name, asideGlobal)
 		if err := d.execDDL(ctx, q, fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, ix.name, aside)); err != nil {
 			return err
@@ -497,8 +504,13 @@ func (d *DB) renameDeclaredIndexesAside(ctx context.Context, q queryer, m *model
 // werden angelegt, ungültige abgewartet und nach 30 Sekunden einmal neu
 // angelegt (höchstens zwei Minuten).
 func (d *DB) ensureDeclaredIndexes(ctx context.Context, q queryer, m *model) error {
+	have, err := d.dial.indexes(q)
+	if err != nil {
+		return err
+	}
 	stmts := map[string]string{}
 	for _, ix := range modelIndexes(m, false) {
+		ix = ix.besides(have)
 		stmts[ix.name] = ix.createSQL(d.dial)
 	}
 	waited := map[string]int{}
@@ -543,7 +555,7 @@ func (d *DB) unusableIndexes(q queryer, m *model, declared map[string]string) ([
 	}
 	var bad []string
 	for _, name := range slices.Sorted(maps.Keys(declared)) {
-		if st := have[name]; st.table != m.table || !st.valid {
+		if st := have[name]; !sameName(st.table, m.table) || !st.valid {
 			bad = append(bad, name)
 		}
 	}

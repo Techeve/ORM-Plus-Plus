@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -507,5 +508,103 @@ func TestIndexAbgleichWartetBeiNeuererVersion(t *testing.T) {
 	time.Sleep(time.Second)
 	if h := indexHealth(t, db2); !slices.Equal(h.Pending, []string{"ix_sync_konto_name"}) || h.Err != "" {
 		t.Fatalf("Health: %+v", h)
+	}
+}
+
+// "user_role"."name" und "user"."role_name" ergeben denselben Indexnamen.
+type SyncPaar struct {
+	ID        ID     `orm:"pk"`
+	RolleName string `orm:"unique"`
+}
+
+type SyncPaarRolle struct {
+	ID   ID     `orm:"pk"`
+	Name string `orm:"unique"`
+}
+
+func registerPaar(db *DB) {
+	Register[SyncPaar](db, CRUD())
+	Register[SyncPaarRolle](db, CRUD())
+}
+
+func pruefePaar(t *testing.T, db *DB, regions []RegionDecl) {
+	t.Helper()
+	waitIndexes(t, db)
+	if h := indexHealth(t, db); h.Err != "" {
+		t.Fatalf("Abgleich: %s", h.Err)
+	}
+	ctx := WithTenant(context.Background(), SingleTenant)
+	if len(regions) > 0 {
+		ctx = WithGeo(ctx, "eu-central")
+	}
+	name := NewID().String()
+	for i, want := range []error{nil, ErrUniqueConflict} {
+		if err := Repo[SyncPaar](db).Insert(ctx, &SyncPaar{RolleName: name}); !errors.Is(err, want) {
+			t.Errorf("SyncPaar, Zeile %d: %v", i+1, err)
+		}
+		if err := Repo[SyncPaarRolle](db).Insert(ctx, &SyncPaarRolle{Name: name}); !errors.Is(err, want) {
+			t.Errorf("SyncPaarRolle, Zeile %d: %v", i+1, err)
+		}
+	}
+	unique := map[string]int{}
+	for _, st := range catalog(t, db) {
+		if st.unique && strings.HasPrefix(st.table, "sync_paar") && !strings.Contains(st.table, "_geo_") && len(st.cols) > 1 && st.cols[0] == "tenant_id" {
+			unique[st.table]++
+		}
+	}
+	if unique["sync_paar"] == 0 || unique["sync_paar_rolle"] == 0 {
+		t.Errorf("eindeutige Indizes: %v", unique)
+	}
+}
+
+func TestIndexNameZweierTabellen(t *testing.T) {
+	t.Parallel()
+	beideFormen(t, func(t *testing.T, regions []RegionDecl) {
+		store := newTestStore(t)
+		for range 2 { // auch der zweite Start lässt beide stehen
+			db := syncDB(t, store, regions, registerPaar)
+			pruefePaar(t, db, regions)
+			db.Close()
+		}
+	})
+}
+
+// Eine Tabelle trägt den Namen schon, den das Model der anderen zuerst bekäme.
+func TestIndexNameSchonVergeben(t *testing.T) {
+	t.Parallel()
+	beideFormen(t, func(t *testing.T, regions []RegionDecl) {
+		const name = "ux_sync_paar_rolle_name"
+		store := newTestStore(t)
+		db := syncDB(t, store, regions, registerPaar)
+		waitIndexes(t, db)
+		cols := `"tenant_id", "name"`
+		if len(regions) > 0 {
+			cols += `, "geo"`
+		}
+		neuAnlegen(t, db, name, `CREATE UNIQUE INDEX "`+name+`" ON "sync_paar_rolle" (`+cols+`)`)
+		db.Close()
+
+		db2 := syncDB(t, store, regions, registerPaar)
+		pruefePaar(t, db2, regions)
+		if got := catalog(t, db2)[name].table; got != "sync_paar_rolle" {
+			t.Errorf("%s gehört jetzt %q", name, got)
+		}
+	})
+}
+
+// PostgreSQL kürzt lange Tabellen- und Spaltennamen; der Abgleich darf daran
+// nicht endlos neu bauen.
+func TestIndexAbgleichLangeNamen(t *testing.T) {
+	t.Parallel()
+	type SyncTabelleMitEinemNamenDerLaengerIstAlsPostgresqlIhnImKatalogAblegt struct {
+		ID                                                                 ID     `orm:"pk"`
+		SpalteMitEinemNamenDerLaengerIstAlsPostgresqlIhnImKatalogAblegtXyz string `orm:"index"`
+	}
+	db := syncDB(t, newTestStore(t), nil, func(db *DB) {
+		Register[SyncTabelleMitEinemNamenDerLaengerIstAlsPostgresqlIhnImKatalogAblegt](db, CRUD())
+	})
+	waitIndexes(t, db)
+	if h := indexHealth(t, db); h.Err != "" {
+		t.Fatalf("Abgleich: %s", h.Err)
 	}
 }

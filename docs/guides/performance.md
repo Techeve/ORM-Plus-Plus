@@ -48,7 +48,8 @@ andere Sync-Methoden und XFS statt ext4 änderten nichts Messbares.
   fehlt dann bis zu einer Sekunde bestätigter Änderungen, die Datenbank bleibt
   heil. Nur einschalten, wenn das vertretbar ist.
 - **Verbindungen:** Auf zwei Kernen waren rund 60 Verbindungen über alle
-  Instanzen am schnellsten, mehr bremst. Der Rest wartet im Pool besser.
+  Instanzen am schnellsten, mehr bremst. Der Rest wartet im Pool besser. Je Instanz
+  mindestens zwei: Ein Umbau hält eine davon fest.
 
 ## YugabyteDB
 

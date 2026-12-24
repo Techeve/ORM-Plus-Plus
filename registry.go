@@ -88,6 +88,8 @@ type model struct {
 	es      *esInfo // nur bei kindEventSourced
 	// referencedBy: Modelle, die per ref auf dieses Model zeigen (für restrict-Prüfung).
 	referencedBy []*model
+	// indexClash: Indexnamen, die schon einer anderen Tabelle gehören.
+	indexClash map[string]bool
 
 	// sqlc: die SQL-Gerüste eines Models werden EINMAL bei resolve gebaut
 	// (?-Platzhalter-Form; das Dialekt-Rebinding läuft weiter in dialq) —
@@ -568,6 +570,7 @@ func (r *registry) resolve() error {
 		return joinErrs(errs)
 	}
 	r.markSealedRefs()
+	r.markIndexClashes()
 	for _, m := range r.ordered {
 		m.buildSQL()
 	}

@@ -46,7 +46,8 @@ and XFS instead of ext4 made no measurable difference.
   to a second of confirmed changes is missing, the database itself stays intact.
   Turn it on only if that is acceptable.
 - **Connections:** on two cores, about 60 connections across all instances were
-  fastest; more slows things down. The rest is better off waiting in the pool.
+  fastest; more slows things down. The rest is better off waiting in the pool. Allow at
+  least two per instance: a rebuild keeps one of them busy.
 
 ## YugabyteDB
 

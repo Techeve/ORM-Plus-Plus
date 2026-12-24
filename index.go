@@ -75,7 +75,48 @@ func modelIndexes(m *model, part bool) []indexSpec {
 	if m.tenanted() && !anyStartsWith(all, "tenant_id") {
 		all = append(all, indexOn(m, []string{"tenant_id"}, "tenant_id", m.pkColumn()))
 	}
-	return asCatalogNames(all)
+	specs := asCatalogNames(all)
+	for i, s := range specs {
+		if m.indexClash[s.name] {
+			specs[i] = s.ownName()
+		}
+	}
+	return specs
+}
+
+// ownName weicht auf einen Namen aus, der nur zu dieser Tabelle gehört.
+func (s indexSpec) ownName() indexSpec {
+	s.name = hashedName(s.name+"@"+s.table, pgMaxName)
+	return s
+}
+
+// besides weicht aus, wenn schon eine andere Tabelle einen Index dieses Namens
+// trägt: Namen gelten im ganzen Schema, und der fremde Index bleibt stehen.
+func (s indexSpec) besides(have map[string]indexState) indexSpec {
+	if st, ok := have[s.name]; ok && !sameName(st.table, s.table) {
+		return s.ownName()
+	}
+	return s
+}
+
+// sameName vergleicht Namen, wie PostgreSQL sie ablegt.
+func sameName(a, b string) bool { return clipName(a, pgMaxName) == clipName(b, pgMaxName) }
+
+// markIndexClashes: "user"."role_name" und "user_role"."name" ergeben denselben
+// Indexnamen. Die erste Tabelle behält ihn, nach Namen und nicht nach der
+// Reihenfolge der Registrierung, damit er zwischen zwei Ausgaben nicht wandert.
+func (r *registry) markIndexClashes() {
+	models := slices.SortedFunc(slices.Values(r.ordered), func(a, b *model) int { return strings.Compare(a.table, b.table) })
+	owned := map[string]bool{}
+	for _, m := range models {
+		m.indexClash = nil
+		clash := map[string]bool{}
+		for _, s := range modelIndexes(m, false) {
+			clash[s.name] = owned[s.name]
+			owned[s.name] = true
+		}
+		m.indexClash = clash
+	}
 }
 
 // uniqueIndexes: Eindeutigkeit gilt pro Tenant. Auf partitionierten Tabellen

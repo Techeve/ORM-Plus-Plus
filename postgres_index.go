@@ -83,6 +83,8 @@ func (p pgDialect) swapOn(ctx context.Context, q queryer, s indexSpec) error {
 	if err != nil {
 		return err
 	}
+	s.table = clipName(s.table, pgMaxName)
+	s = s.besides(have)
 	if have[s.name].fits(s) {
 		return p.dropRests(ctx, q, s.name, "")
 	}
