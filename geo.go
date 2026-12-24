@@ -499,7 +499,7 @@ func (d *DB) renameDeclaredIndexesAside(ctx context.Context, q queryer, m *model
 func (d *DB) ensureDeclaredIndexes(ctx context.Context, q queryer, m *model) error {
 	stmts := map[string]string{}
 	for _, ix := range modelIndexes(m, false) {
-		stmts[ix.name] = ix.createSQL()
+		stmts[ix.name] = ix.createSQL(d.dial)
 	}
 	waited := map[string]int{}
 	for range 240 {

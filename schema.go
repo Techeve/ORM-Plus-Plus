@@ -223,7 +223,7 @@ func createTableSQL(d *DB, m *model) []string {
 // withIndexes hängt an CREATE TABLE die Indizes und dann die Partitionen:
 // jede übernimmt die Indizes beim Anlegen, in ihrer Region.
 func (d *DB) withIndexes(m *model, create string, part bool) []string {
-	stmts := append([]string{create}, createIndexSQL(modelIndexes(m, part))...)
+	stmts := append([]string{create}, createIndexSQL(d.dial, modelIndexes(m, part))...)
 	if part {
 		stmts = append(stmts, d.dial.partitionSQL(m.table, d.regionPlacements())...)
 	}
@@ -248,7 +248,7 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 				continue
 			}
 			if err := d.dial.swapIndex(ctx, d, s); err != nil {
-				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), s.createSQL())
+				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), s.createSQL(d.dial))
 			}
 		}
 	}
@@ -314,7 +314,7 @@ func esEventsSQL(dial dialect, m *model, regions []regionPlacement) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, part)}
-	stmts = append(stmts, eventIndexes(m)[0].createSQL())
+	stmts = append(stmts, eventIndexes(m)[0].createSQL(dial))
 	return append(stmts, dial.partitionSQL(t, regions)...)
 }
 
@@ -346,7 +346,7 @@ func esArchiveSQL(d *DB, m *model) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, clause)}
-	stmts = append(stmts, eventIndexes(m)[1].createSQL())
+	stmts = append(stmts, eventIndexes(m)[1].createSQL(dial))
 	if d.partModel(m) {
 		stmts = append(stmts, dial.partitionSQL(t, d.regionPlacements())...)
 	}

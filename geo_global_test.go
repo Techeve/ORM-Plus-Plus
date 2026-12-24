@@ -272,7 +272,7 @@ func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
 	stmts := map[string]string{}
 	for _, ix := range modelIndexes(m, false) {
 		if ix.unique {
-			stmts[ix.name] = ix.createSQL()
+			stmts[ix.name] = ix.createSQL(db.dial)
 		}
 	}
 	if len(stmts) != 1 {

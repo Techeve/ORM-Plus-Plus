@@ -273,6 +273,7 @@ type ProviderAccount struct {
 |---|---|
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
 | `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
+| `prefix` | Index für die Suche nach Wortanfang (`orm.Prefix`); nur `string`-Felder ohne `json` und `encrypted`. `OrderBy` auf dem Feld sortiert dann ohne Unterscheidung von A–Z und a–z, alle übrigen Zeichen nach ihren Bytes (`Ä` hinter `z`) |
 | `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte (v1; Untertabellen in Stufe 2) |
 | `version` | Spalte für optimistisches Locking bei `Update` |
@@ -473,6 +474,7 @@ type QueryBuilder[T any] interface {
 orm.Eq(field, v)   orm.Ne(field, v)
 orm.Gt(field, v)   orm.Gte(field, v)   orm.Lt(field, v)   orm.Lte(field, v)
 orm.Like(field, pattern)               orm.In(field, vs...)
+orm.Prefix(field, text)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
@@ -480,6 +482,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 Diese Bedingungen verhalten sich auf allen Backends gleich:
 
 - `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
+- `Prefix` findet Werte, die mit dem Suchtext beginnen, ohne Groß- und Kleinschreibung zu unterscheiden, auch nicht bei Umlauten. `%` und `_` sind hier gewöhnliche Zeichen, ein leerer Text trifft alle belegten Felder. Nur auf `string`-Feldern ohne `json` und `encrypted`. Mit dem Tag `prefix` trägt ein Index die Suche, ohne Tag ist das Ergebnis dasselbe. Beginnt der Suchtext mit einem Nicht-ASCII-Zeichen, hilft der Index nur beim Tenant. Treffer mitten im Wert findet nur `Like`.
 - `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht.
 - Beim Sortieren zählt ein leeres Feld als größter Wert: aufsteigend am Ende, absteigend am Anfang.
 - Zeiten vergleicht die Datenbank auf die Nanosekunde genau.

@@ -36,7 +36,7 @@ type indexState struct {
 }
 
 func (st indexState) fits(s indexSpec) bool {
-	return st.table == s.table && st.unique == s.unique && st.valid && st.placed && slices.Equal(st.cols, s.cols)
+	return st.table == s.table && st.unique == s.unique && st.valid && st.placed && slices.Equal(st.cols, s.catalogCols())
 }
 
 // scanIndexes liest eine Zeile je Index-Spalte, in Spaltenreihenfolge.
@@ -71,7 +71,7 @@ func swapName(name string) string { return "ixn_" + indexHash(name) }
 // partIndexName benennt den Teil-Index einer Partition: Partition, Spalten, Hash
 // des Index. Ein früherer Tausch hat den Namen vielleicht schon vergeben.
 func partIndexName(partition string, s indexSpec, have map[string]indexState) string {
-	cols := "_" + clipName(strings.Join(s.cols, "_"), partColsMax)
+	cols := "_" + clipName(strings.Join(s.columns(), "_"), partColsMax)
 	for n := 1; ; n++ {
 		suffix := cols
 		if n > 1 {

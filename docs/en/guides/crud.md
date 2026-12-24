@@ -49,10 +49,15 @@ list, err := accounts.Query(ctx).
 	All()
 ```
 
-Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `IsNull`,
-`NotNull`, `And`, `Or`, `Not`. Field names are the struct's **Go field
+Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
+`IsNull`, `NotNull`, `And`, `Or`, `Not`. Field names are the struct's **Go field
 names**; unknown fields ⇒ error at build time, not at runtime. The tenant
 filter (and geo scope) is **always** injected automatically.
+
+For search-as-you-type there is `orm.Prefix("Name", text)`: matches at the start
+of a value, case-insensitively. With the `orm:"prefix"` tag an index carries the
+search as long as the text starts with an ASCII character. Matches in the middle
+stay with `Like`.
 
 More terminators: `All()`, `Iter()` (cursor streaming instead of memory),
 `First()`, `Count()`, `Exists()`, `UpdateSet(...)`, `Delete()`.

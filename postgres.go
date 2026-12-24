@@ -282,6 +282,9 @@ func (pgDialect) forUpdate() string { return " FOR UPDATE" }
 
 func (pgDialect) like(col string) string { return fmt.Sprintf(`%q ILIKE ?`, col) }
 
+// Sortierfolge "C": Bytefolge wie in SQLite, und nur so trägt ein Index den Bereich.
+func (pgDialect) prefixKey(col string) string { return fmt.Sprintf(`lower(%q COLLATE "C")`, col) }
+
 func (pgDialect) nullsLargest(bool) string { return "" } // Standard, und nur so nutzt ein Index die Sortierung
 
 // readSnapshotSQL: DEFERRABLE, weil YugabyteDB sonst mitten im Lesen mit

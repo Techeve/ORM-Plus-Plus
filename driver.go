@@ -65,6 +65,9 @@ type dialect interface {
 	// like ist der Mustervergleich einer Spalte mit einem Platzhalter, ohne
 	// Unterscheidung von Groß- und Kleinschreibung.
 	like(col string) string
+	// prefixKey ist der Schlüssel, nach dem Prefix sucht, OrderBy sortiert und
+	// der Index zum Tag "prefix" aufgebaut ist: nur ASCII klein, nach Bytes.
+	prefixKey(col string) string
 	// nullsLargest ergänzt ORDER BY so, dass NULL als größter Wert zählt.
 	nullsLargest(desc bool) string
 	// readSnapshotSQL macht aus der laufenden Tx einen festen Lesestand

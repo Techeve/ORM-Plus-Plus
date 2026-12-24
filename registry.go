@@ -44,6 +44,7 @@ type field struct {
 
 	pk         bool
 	indexed    bool
+	prefix     bool // Index für die Suche nach Wortanfang
 	unique     bool
 	json       bool
 	version    bool
@@ -397,6 +398,8 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 				f.indexed = true
 			case "unique":
 				f.unique = true
+			case "prefix":
+				f.prefix = true
 			case "json":
 				f.json = true
 			case "version":
@@ -507,8 +510,20 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 			return nil, fmt.Errorf("lookup nur auf string-Feldern (normalisierter Gleichheits-Index)")
 		}
 	}
+	if f.prefix && !f.isText() {
+		return nil, fmt.Errorf("prefix nur auf string-Feldern ohne encrypted und json")
+	}
 	f.dk = decKindOf(f)
 	return f, nil
+}
+
+// isText: die Spalte trägt den Text des Feldes selbst.
+func (f *field) isText() bool {
+	base := f.goType
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	return base.Kind() == reflect.String && !f.json && !f.encrypted
 }
 
 // resolve löst Referenzen auf und validiert modellübergreifende Regeln.

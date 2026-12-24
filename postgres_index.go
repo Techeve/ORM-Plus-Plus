@@ -151,7 +151,7 @@ func (p pgDialect) buildIndex(ctx context.Context, q queryer, s indexSpec) error
 		err = p.buildPartitioned(ctx, q, s)
 	} else {
 		// CONCURRENTLY muss allein in seinem Aufruf stehen.
-		err = execOn(ctx, q, tmp.sqlOn("CONCURRENTLY ", strconv.Quote(tmp.table)))
+		err = execOn(ctx, q, tmp.sqlOn(p, "CONCURRENTLY ", strconv.Quote(tmp.table)))
 	}
 	if err != nil {
 		return err
@@ -164,7 +164,7 @@ func (p pgDialect) buildIndex(ctx context.Context, q queryer, s indexSpec) error
 func (p pgDialect) buildPartitioned(ctx context.Context, q queryer, s indexSpec) error {
 	tmp := s
 	tmp.name = swapName(s.name)
-	if err := lockedDDL(ctx, q, tmp.sqlOn("", "ONLY "+strconv.Quote(tmp.table))); err != nil {
+	if err := lockedDDL(ctx, q, tmp.sqlOn(p, "", "ONLY "+strconv.Quote(tmp.table))); err != nil {
 		return err
 	}
 	parts, err := partitionsWithout(q, tmp.table, tmp.name)
@@ -178,7 +178,7 @@ func (p pgDialect) buildPartitioned(ctx context.Context, q queryer, s indexSpec)
 	for _, part := range parts {
 		child := tmp
 		child.name = partIndexName(part.table, s, have)
-		stmt := child.sqlOn("CONCURRENTLY ", strconv.Quote(part.table))
+		stmt := child.sqlOn(p, "CONCURRENTLY ", strconv.Quote(part.table))
 		if part.tablespace != "" {
 			stmt += " TABLESPACE " + strconv.Quote(part.tablespace)
 		}

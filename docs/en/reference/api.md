@@ -273,6 +273,7 @@ type ProviderAccount struct {
 |---|---|
 | `pk` | Primary key (exactly one; `orm.ID` is UUIDv7) |
 | `index` | Secondary index; in tenant-bound models `tenant_id` comes first |
+| `prefix` | Index for searching by the start of a value (`orm.Prefix`); `string` fields without `json` and `encrypted` only. `OrderBy` on the field then sorts without telling A–Z from a–z, all other characters by their bytes (`Ä` after `z`) |
 | `unique` | Unique per tenant: index with `tenant_id` first (across regions the engine checks) |
 | `json` | Nested values as a JSON(B) column (v1; sub-tables in stage 2) |
 | `version` | Column for optimistic locking on `Update` |
@@ -473,6 +474,7 @@ type QueryBuilder[T any] interface {
 orm.Eq(field, v)   orm.Ne(field, v)
 orm.Gt(field, v)   orm.Gte(field, v)   orm.Lt(field, v)   orm.Lte(field, v)
 orm.Like(field, pattern)               orm.In(field, vs...)
+orm.Prefix(field, text)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
@@ -480,6 +482,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 These conditions behave the same on every backend:
 
 - `Like` is case-insensitive, for non-ASCII letters too. `%` and `_` are wildcards, a preceding `\` takes that away.
+- `Prefix` finds values starting with the search text, case-insensitively, for non-ASCII letters too. `%` and `_` are ordinary characters here, an empty text matches every field that is set. `string` fields without `json` and `encrypted` only. With the `prefix` tag an index carries the search, without it the result is the same. If the search text starts with a non-ASCII character, the index only helps with the tenant. Matches in the middle of a value need `Like`.
 - `Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set; `nil` inside `In` matches empty fields as well. `Ne` with a value does not match empty fields.
 - When sorting, an empty field counts as the largest value: last when ascending, first when descending.
 - The database compares times with nanosecond precision.

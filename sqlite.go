@@ -118,6 +118,9 @@ func (sqliteDialect) forUpdate() string { return "" }
 // die Geo-Spalte trägt weiter das deklarierte Daten-Geo.
 func (sqliteDialect) partitionClause() string { return "" }
 
+// NOCASE faltet wie lower() mit der Sortierfolge "C" auf den Servern nur ASCII.
+func (sqliteDialect) prefixKey(col string) string { return fmt.Sprintf(`%q COLLATE NOCASE`, col) }
+
 // LIKE faltet in SQLite nur ASCII, "Ä" und "ä" blieben verschieden.
 func (sqliteDialect) like(col string) string {
 	return fmt.Sprintf(`ormpp_lower(%q) LIKE ormpp_lower(?) ESCAPE '\'`, col)
@@ -155,9 +158,11 @@ func (sqliteDialect) incomingFKs(queryer, string) ([][2]string, error) { return 
 func (sqliteDialect) tableIndexes(queryer, string) ([]string, error) { return nil, nil }
 
 // indexes: nur selbst angelegte (mit SQL-Text); Schlüssel-Indizes der Tabelle fehlen.
+// Ein Präfix-Schlüssel (NOCASE) zählt wie auf den Servern als Ausdruck.
 func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
 	return scanIndexes(q, `
-		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1, COALESCE(x.name, '')
+		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1,
+			CASE WHEN x.coll = 'NOCASE' THEN '' ELSE COALESCE(x.name, '') END
 		FROM sqlite_master m
 		JOIN pragma_index_list(m.tbl_name) l ON l.name = m.name
 		JOIN pragma_index_xinfo(m.name) x
@@ -166,13 +171,13 @@ func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
 }
 
 // swapIndex: die Transaktion hält die Eindeutigkeit, ein Zwischenname ist nicht nötig.
-func (sqliteDialect) swapIndex(ctx ctxType, d *DB, s indexSpec) error {
+func (p sqliteDialect) swapIndex(ctx ctxType, d *DB, s indexSpec) error {
 	tx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, stmt := range []string{fmt.Sprintf(`DROP INDEX IF EXISTS %q`, s.name), s.createSQL()} {
+	for _, stmt := range []string{fmt.Sprintf(`DROP INDEX IF EXISTS %q`, s.name), s.createSQL(p)} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}

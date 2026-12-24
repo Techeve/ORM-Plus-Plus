@@ -6,6 +6,7 @@ import (
 	"iter"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -162,10 +163,14 @@ func (q *queryBuilder[T]) build() (where string, args []any, tail string, err er
 			if o.dir == Desc {
 				dir = "DESC"
 			}
-			if !q.r.m.fieldByName(o.field).notNull {
+			f, key := q.r.m.fieldByName(o.field), strconv.Quote(col)
+			if f.prefix {
+				key = q.r.h.db().dial.prefixKey(col)
+			}
+			if !f.notNull {
 				dir += q.r.h.db().dial.nullsLargest(o.dir == Desc)
 			}
-			terms = append(terms, fmt.Sprintf("%q %s", col, dir))
+			terms = append(terms, key+" "+dir)
 		}
 		fmt.Fprintf(&t, " ORDER BY %s", strings.Join(terms, ", "))
 	}
@@ -194,7 +199,7 @@ func (q *queryBuilder[T]) column(fieldName string) (string, error) {
 
 func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 	switch c.op {
-	case "cmp", "like", "in", "null", "notnull":
+	case "cmp", "like", "prefix", "in", "null", "notnull":
 		f := q.r.m.fieldByName(c.field)
 		if f == nil {
 			return "", nil, fmt.Errorf("orm: %s: unbekanntes Feld %q in Query", q.r.m.name, c.field)
@@ -224,6 +229,13 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 			return fmt.Sprintf("%q %s ?", col, c.cmp), []any{v}, nil
 		case "like":
 			return q.r.h.db().dial.like(col), []any{c.value}, nil
+		case "prefix":
+			if !f.isText() {
+				return "", nil, fmt.Errorf("orm: %s.%s: Prefix geht nur auf string-Feldern ohne json", q.r.m.name, f.name)
+			}
+			text, _ := c.value.(string)
+			expr, args := prefixSQL(q.r.h.db().dial, col, text)
+			return expr, args, nil
 		case "in":
 			if len(c.values) == 0 {
 				return "1 = 0", nil, nil
@@ -328,8 +340,8 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		return fmt.Sprintf("%q IS NULL", col), nil, nil
 	case "notnull":
 		return fmt.Sprintf("%q IS NOT NULL", col), nil, nil
-	default: // like
-		return "", nil, fmt.Errorf("orm: %s.%s ist encrypted,lookup — nur Gleichheit (Eq/Ne/In), kein LIKE",
+	default: // like, prefix
+		return "", nil, fmt.Errorf("orm: %s.%s ist encrypted,lookup — nur Gleichheit (Eq/Ne/In), kein Like/Prefix",
 			q.r.m.name, f.name)
 	}
 }

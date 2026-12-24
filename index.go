@@ -14,24 +14,49 @@ import (
 type indexSpec struct {
 	name, table string
 	cols        []string
+	prefix      string // Spalte, deren Präfix-Schlüssel hinter cols folgt
 	unique      bool
 }
 
-func (s indexSpec) createSQL() string { return s.sqlOn("", strconv.Quote(s.table)) }
+// columns sind alle Spalten, auf denen der Index liegt.
+func (s indexSpec) columns() []string {
+	if s.prefix == "" {
+		return s.cols
+	}
+	return append(slices.Clip(s.cols), s.prefix)
+}
+
+// catalogCols sind sie, wie der Katalog sie nennt: "" für den Ausdruck.
+func (s indexSpec) catalogCols() []string {
+	if s.prefix == "" {
+		return s.cols
+	}
+	return append(slices.Clip(s.cols), "")
+}
+
+func (s indexSpec) createSQL(dial dialect) string { return s.sqlOn(dial, "", strconv.Quote(s.table)) }
 
 // sqlOn: how steht vor dem Namen (CONCURRENTLY), on ist das fertige Ziel.
-func (s indexSpec) sqlOn(how, on string) string {
+func (s indexSpec) sqlOn(dial dialect, how, on string) string {
 	kind := "INDEX"
 	if s.unique {
 		kind = "UNIQUE INDEX"
 	}
-	return fmt.Sprintf("CREATE %s %s%q ON %s (%s)", kind, how, s.name, on, quoteAll(s.cols...))
+	keys := quoteAll(s.cols...)
+	if s.prefix != "" {
+		if keys != "" {
+			keys += ", "
+		}
+		// ASC: steht der Ausdruck vorn, hashte YugabyteDB ihn sonst.
+		keys += dial.prefixKey(s.prefix) + " ASC"
+	}
+	return fmt.Sprintf("CREATE %s %s%q ON %s (%s)", kind, how, s.name, on, keys)
 }
 
-func createIndexSQL(specs []indexSpec) []string {
+func createIndexSQL(dial dialect, specs []indexSpec) []string {
 	stmts := make([]string, len(specs))
 	for i, s := range specs {
-		stmts[i] = s.createSQL()
+		stmts[i] = s.createSQL(dial)
 	}
 	return stmts
 }
@@ -40,13 +65,13 @@ func createIndexSQL(specs []indexSpec) []string {
 func modelIndexes(m *model, part bool) []indexSpec {
 	unique := uniqueIndexes(m, part)
 	lookup, single, refs := fieldIndexes(m)
-	sets := setIndexes(m)
-	others := slices.Concat(unique, lookup, single, sets)
+	sets, prefixes := setIndexes(m), prefixIndexes(m)
+	others := slices.Concat(unique, lookup, single, sets, prefixes)
 	// Ein Verweis, mit dem schon ein Schlüssel beginnt, braucht keinen eigenen Index.
 	refs = slices.DeleteFunc(refs, func(ref indexSpec) bool {
 		return ref.cols[0] == m.pkColumn() || anyStartsWith(others, ref.cols[0])
 	})
-	all := slices.Concat(unique, lookup, single, refs, sets)
+	all := slices.Concat(unique, lookup, single, refs, sets, prefixes)
 	if m.tenanted() && !anyStartsWith(all, "tenant_id") {
 		all = append(all, indexOn(m, []string{"tenant_id"}, "tenant_id", m.pkColumn()))
 	}
@@ -108,6 +133,19 @@ func setIndexes(m *model) []indexSpec {
 	return out
 }
 
+// prefixIndexes: Tenant voran, dann der Präfix-Schlüssel der Spalte.
+func prefixIndexes(m *model) []indexSpec {
+	var out []indexSpec
+	for _, f := range m.fields {
+		if f.prefix {
+			out = append(out, indexSpec{
+				name: "px_" + m.table + "_" + f.column, table: m.table, cols: tenantFirst(m), prefix: f.column,
+			})
+		}
+	}
+	return out
+}
+
 // indexOn ist ein nicht eindeutiger Index über cols, benannt nach key.
 func indexOn(m *model, key []string, cols ...string) indexSpec {
 	return indexSpec{name: "ix_" + m.table + "_" + strings.Join(key, "_"), table: m.table, cols: cols}
@@ -121,7 +159,9 @@ func tenantFirst(m *model, cols ...string) []string {
 }
 
 func anyStartsWith(specs []indexSpec, col string) bool {
-	return slices.ContainsFunc(specs, func(s indexSpec) bool { return s.cols[0] == col })
+	return slices.ContainsFunc(specs, func(s indexSpec) bool {
+		return len(s.cols) > 0 && s.cols[0] == col
+	})
 }
 
 // asCatalogNames wirft doppelte Namen weg (der erste gewinnt) und kürzt wie
