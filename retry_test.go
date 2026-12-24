@@ -19,6 +19,19 @@ import (
 
 func pgFehler(code string) error { return &pgconn.PgError{Code: code, Message: "injiziert"} }
 
+func TestGeloeschterIndexIstWiederholbar(t *testing.T) {
+	t.Parallel()
+	for msg, want := range map[string]bool{
+		"The object 'x.zone_idx' does not exist: OBJECT_NOT_FOUND":                           true,
+		"LookupByIdRpc(tablet: 6997, num_attempts: 1) failed: Tablet deleted: Table deleted": true,
+		"internal error": false,
+	} {
+		if got := isRetryable(&pgconn.PgError{Code: "XX000", Message: msg}); got != want {
+			t.Errorf("%q: %v", msg, got)
+		}
+	}
+}
+
 func TestTxWiederholtBeiSerialisierungsfehler(t *testing.T) {
 	t.Parallel()
 	for _, code := range []string{"40001", "40P01"} {

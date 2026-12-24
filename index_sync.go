@@ -175,12 +175,16 @@ func (d *DB) syncIndexes(ctx context.Context, want []indexSpec) error {
 	return errors.Join(errs...)
 }
 
-// syncStep versucht einen Abgleich; nur eine Instanz baut zur selben Zeit.
+// syncStep versucht einen Abgleich; nur eine Instanz baut zur selben Zeit, und
+// keine, solange eine ältere Ausgabe lebt: YugabyteDB bräche deren Abfragen ab.
 // fertig: nichts ist mehr zu tun.
 func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err error) {
 	todo, err := d.pendingIndexes(d.q(), want)
 	if err != nil || len(todo) == 0 {
 		return err == nil, err
+	}
+	if old, _, err := d.livingInstance(ctx, "format", formatRepeatsRead); err != nil || old != "" {
+		return false, err
 	}
 	ok, err := d.acquireLease(ctx, indexLease, migrationLeaseTTL)
 	if err != nil || !ok {

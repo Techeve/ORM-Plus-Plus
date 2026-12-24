@@ -50,14 +50,15 @@ func (d *DB) pruneInstancesBatch(ctx context.Context) (int, error) {
 	return int(n), err
 }
 
-// Was eine Instanz mit gespeicherten Werten kann. Andere richten sich danach,
+// Was eine Instanz verträgt und mit gespeicherten Werten kann. Andere richten sich danach,
 // solange sie im Register steht; ältere Bibliotheksstände melden 0.
 const (
 	formatFixedTime   = 1 // schreibt Zeiten mit fester Breite
 	formatReadsBound  = 2 // liest gebundenen Ciphertext
 	formatWritesBound = 3 // schreibt ihn auch
+	formatRepeatsRead = 4 // wiederholt Abfragen, die der Index-Tausch einer anderen abbricht
 
-	currentFormat = formatWritesBound
+	currentFormat = formatRepeatsRead
 )
 
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.

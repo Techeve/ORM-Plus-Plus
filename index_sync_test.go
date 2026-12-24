@@ -470,6 +470,30 @@ func TestIndexAbgleichAppend(t *testing.T) {
 	}
 }
 
+// Eine ältere Ausgabe wiederholt keine abgebrochenen Abfragen: solange eine
+// lebt, bleibt der Tausch aus.
+func TestIndexAbgleichWartetAufAeltereInstanz(t *testing.T) {
+	brauchtServer(t)
+	t.Parallel()
+	store := newTestStore(t)
+	db := syncDB(t, store, nil)
+	alterNameIndex(t, db)
+	alt := NewID().String()
+	now := nowUTC().Format(timeFormat)
+	mustExec(t, db, `INSERT INTO ormpp_instances
+		(instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format)
+		VALUES (?, 'alt', '', 0, '', 1, ?, ?, ?)`, alt, now, now, formatRepeatsRead-1)
+	db.Close()
+
+	db2 := syncDB(t, store, nil)
+	time.Sleep(time.Second)
+	if h := indexHealth(t, db2); !slices.Equal(h.Pending, []string{"ix_sync_konto_name"}) || h.Err != "" {
+		t.Fatalf("Health: %+v", h)
+	}
+	mustExec(t, db2, `DELETE FROM ormpp_instances WHERE instance_id = ?`, alt)
+	waitIndexes(t, db2)
+}
+
 // Migriert gerade eine neuere Ausgabe, gehören die Indizes ihr.
 func TestIndexAbgleichWartetBeiNeuererVersion(t *testing.T) {
 	t.Parallel()
