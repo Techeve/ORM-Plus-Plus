@@ -365,13 +365,8 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 	if m.tenanted() {
 		tenantCol = "tenant_id"
 	}
-	top := func(scope string) string {
-		return fmt.Sprintf(`SELECT aggregate_seq, geo, %s FROM %q WHERE aggregate_id = ?%s
-		ORDER BY aggregate_seq DESC LIMIT 1`, tenantCol, ev, scope)
-	}
-	es.sqlTop = top("")
-	es.sqlTopHome = top(" AND geo = ?")
-	es.sqlGeoSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE geo = ?`, ev)
+	es.sqlTop = fmt.Sprintf(`SELECT aggregate_seq, geo, %s FROM %q WHERE aggregate_id = ?`, tenantCol, ev)
+	es.sqlLastSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE `, ev)
 	cols, kinds := logColumns(m)
 	es.rows = insertPlan{table: ev, cols: append(cols, "seq"), kinds: append(kinds, kInt)}
 	es.sqlInsert = es.rows.one()

@@ -138,8 +138,9 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 			args = append(args, tenant.String())
 		}
 		if geo != "" {
-			query += ` AND geo = ?`
-			args = append(args, geo)
+			var cond string
+			cond, args = d.geoIs(geo, args)
+			query += ` AND ` + cond
 		}
 		if upToSeq > 0 {
 			query += ` AND aggregate_seq <= ?`
@@ -177,8 +178,9 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		args = append(args, tenant.String())
 	}
 	if geo != "" {
-		query += ` AND geo = ?`
-		args = append(args, geo)
+		var cond string
+		cond, args = d.geoIs(geo, args)
+		query += ` AND ` + cond
 	}
 	if upToSeq > 0 {
 		query += ` AND aggregate_seq <= ?`
@@ -511,9 +513,11 @@ func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend
 	if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
 		return err
 	}
-	if err := q.QueryRowContext(ctx, m.es.sqlGeoSeq, p.geo).Scan(&p.lastSeq); err != nil {
+	last, err := d.lastGeoSeq(ctx, q, m, p.geo)
+	if err != nil {
 		return err
 	}
+	p.lastSeq = last
 	for i := range p.events {
 		row, err := a.logRow(p, i)
 		if err != nil {
@@ -535,6 +539,13 @@ func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend
 	return d.upsertReadModelRow(ctx, q, m, state)
 }
 
+// lastGeoSeq liest die letzte Geo-Sequenz einer Region.
+func (d *DB) lastGeoSeq(ctx context.Context, q queryer, m *model, geo string) (last int64, err error) {
+	cond, args := d.geoIs(geo, nil)
+	err = q.QueryRowContext(ctx, m.es.sqlLastSeq+cond, args...).Scan(&last)
+	return last, err
+}
+
 type logPos struct {
 	version     int64
 	geo, tenant string
@@ -546,17 +557,18 @@ type logPos struct {
 // es in allen Regionen gesucht: sonst legte der Append es in der falschen
 // Region neu an und das Geo-Pinning risse.
 func (a *Aggregate) logTop(ctx context.Context, q queryer) (top logPos, found bool, err error) {
-	m := a.rt.m
-	query, args := m.es.sqlTop, []any{a.id.String()}
-	if home, ok := a.rt.h.db().homeGeo(ctx, m); ok {
-		query, args = m.es.sqlTopHome, append(args, home)
+	d, m := a.rt.h.db(), a.rt.m
+	read := func(scope string) error {
+		return q.QueryRowContext(ctx, m.es.sqlTop+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, a.id.String()).
+			Scan(&top.version, &top.geo, &top.tenant)
 	}
-	read := func(query string, args ...any) error {
-		return q.QueryRowContext(ctx, query, args...).Scan(&top.version, &top.geo, &top.tenant)
+	scope := ""
+	if home, ok := d.homeGeo(ctx, m); ok {
+		scope = ` AND "geo" = ` + sqlLit(home)
 	}
-	err = read(query, args...)
-	if err == sql.ErrNoRows && a.version > 0 && len(args) > 1 {
-		err = read(m.es.sqlTop, a.id.String())
+	err = read(scope)
+	if err == sql.ErrNoRows && a.version > 0 && scope != "" {
+		err = read("")
 	}
 	if err == sql.ErrNoRows {
 		return top, false, nil // neues Aggregat, Geo bleibt das aus dem Context

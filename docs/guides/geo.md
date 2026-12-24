@@ -49,7 +49,9 @@ Unique-Prüfungen sowie bei Event-Sourcing `Load`, `Refresh`, `AtVersion`,
 `History`, `Stream`/`Watch` und `Append`. Die Abfrage trägt `geo = '<Heimat>'`;
 Postgres/YugabyteDB lesen dann nur diese Partition. Fällt eine fremde Region
 aus, antworten die Abfragen des Tenants unverändert schnell — ohne die
-Beschneidung liefe jede Abfrage ohne Regionsfilter in den Timeout.
+Beschneidung liefe jede Abfrage ohne Regionsfilter in den Timeout. Auch eine
+Sperre auf der Partition einer fremden Region, etwa bei Wartungsarbeiten, hält
+sie nicht auf.
 
 Folge: **die Zeilen eines Tenants gehören in die Heimatregion des Kontexts.**
 Liegt ein Datensatz woanders (per `SetGeo` oder weil er unter einem anderen

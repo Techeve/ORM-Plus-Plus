@@ -451,8 +451,8 @@ func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, ten
 		if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
 			return err
 		}
-		var top int64
-		if err := tx.q().QueryRowContext(ctx, m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
+		top, err := d.lastGeoSeq(ctx, tx.q(), m, geo)
+		if err != nil {
 			return err
 		}
 		for i := range rows[m] {

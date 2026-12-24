@@ -109,9 +109,8 @@ type esInfo struct {
 	prefix string // CloudEvents-Typ-Präfix, gesetzt bei Migrate
 
 	// Vorgebaute Append-Statements (compileES) — Hot Path ohne Sprintf.
-	sqlTop     string // Log-Spitze eines Aggregats
-	sqlTopHome string // dasselbe, auf die Heimatregion des Tenants beschnitten
-	sqlGeoSeq  string // letzte Geo-Sequenz einer Region
+	sqlTop     string // Log-Spitze eines Aggregats, ohne Region und Sortierung
+	sqlLastSeq string // letzte Geo-Sequenz, die Region folgt
 	sqlInsert  string // ein Event: logColumns, dann seq
 	rows       insertPlan
 }

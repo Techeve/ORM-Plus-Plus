@@ -18,7 +18,9 @@ func pgTestDSN(t *testing.T) string {
 	if b := os.Getenv("ORMPP_TEST_BACKEND"); b != "postgres" && b != "yugabyte" {
 		t.Skip("braucht PostgreSQL oder YugabyteDB")
 	}
-	return os.Getenv("ORMPP_TEST_DSN")
+	dsn := os.Getenv("ORMPP_TEST_DSN")
+	mussOk(t, warteAufBackend(dsn))
+	return dsn
 }
 
 func TestPoolVorgaben(t *testing.T) {

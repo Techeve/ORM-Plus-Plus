@@ -72,8 +72,9 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 	for _, geo := range geos {
 		for {
 			// Streams lesen transparent Hot + Archiv (alte Positionen).
-			query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ?`, esEventSelect(m), esEventsFrom(m, true))
-			args := []any{geo, delivered[geo]}
+			inGeo, args := d.geoIs(geo, nil)
+			query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ?`, esEventSelect(m), esEventsFrom(m, true), inGeo)
+			args = append(args, delivered[geo])
 			if m.tenanted() {
 				query += ` AND tenant_id = ?`
 				args = append(args, tenant.String())
