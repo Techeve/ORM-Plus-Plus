@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -105,22 +106,24 @@ func catalog(t *testing.T, db *DB) map[string]indexState {
 func neuAnlegen(t *testing.T, db *DB, name, createSQL string) {
 	t.Helper()
 	db.stopIndexSync()
-	aufEinerVerbindung(t, db, `DROP INDEX "`+name+`"`, createSQL)
+	aufEinerVerbindung(t, db, `DROP INDEX IF EXISTS "`+name+`"`, createSQL)
 }
 
 // aufEinerVerbindung: im Verbund kennt eine andere Verbindung eine DDL erst
 // nach einem Moment — auch die Instanz, die der Test danach öffnet.
 func aufEinerVerbindung(t *testing.T, db *DB, stmts ...string) {
 	t.Helper()
-	conn, err := db.sql.Conn(context.Background())
+	bg := context.Background()
+	err := db.onConn(bg, func(q queryer) error {
+		for _, stmt := range stmts {
+			if err := db.execDDL(bg, q, stmt); err != nil {
+				return fmt.Errorf("%s: %w", stmt, err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	for _, stmt := range stmts {
-		if _, err := conn.ExecContext(context.Background(), stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
-		}
 	}
 	katalogVerteilen()
 }

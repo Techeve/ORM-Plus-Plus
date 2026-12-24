@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -12,6 +13,8 @@ import (
 // Index-Katalog und Tausch im laufenden Betrieb auf PostgreSQL und YugabyteDB.
 
 const swapPause = 100 * time.Millisecond
+
+var errIndexForm = errors.New("orm: Index steht nicht in der erwarteten Form")
 
 // indexes: eine Abfrage für alle Tabellen des aktuellen Schemas.
 func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
@@ -55,7 +58,7 @@ func (p pgDialect) swapIndex(ctx context.Context, d *DB, s indexSpec) error {
 // Durchgang liest ihn neu.
 func swapAgain(err error) bool {
 	msg := err.Error()
-	return isTransientConflict(err) ||
+	return isTransientConflict(err) || errors.Is(err, errIndexForm) ||
 		strings.Contains(msg, "already exists") || strings.Contains(msg, "does not exist")
 }
 
@@ -93,7 +96,7 @@ func (p pgDialect) swapOn(ctx context.Context, q queryer, s indexSpec) error {
 func (p pgDialect) expectIndex(q queryer, s indexSpec) error {
 	have, err := p.indexes(q)
 	if err == nil && !have[s.name].fits(s) {
-		err = fmt.Errorf("orm: Index %s steht nicht in der erwarteten Form (%+v)", s.name, have[s.name])
+		err = fmt.Errorf("%w: %s (%+v)", errIndexForm, s.name, have[s.name])
 	}
 	return err
 }
@@ -126,8 +129,13 @@ func lockedDDL(ctx context.Context, q queryer, stmt string) error {
 	return execOn(ctx, q, "SET LOCAL lock_timeout = '3s'; "+stmt)
 }
 
+// execOn: meldet YugabyteDB ein CREATE als "existiert bereits" (es wiederholt
+// selbst), entscheidet der Katalog, der danach gelesen wird.
 func execOn(ctx context.Context, q queryer, stmt string) error {
 	_, err := q.ExecContext(ctx, stmt)
+	if err != nil && alreadyApplied(stmt, err) {
+		return nil
+	}
 	return err
 }
 
