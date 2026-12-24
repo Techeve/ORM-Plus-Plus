@@ -97,6 +97,32 @@ rund 30 % des Durchsatzes, ein einzelner Insert dauerte 23 statt 7 ms.
 - **Der eingebaute Connection Manager** kostet eine Zwischenstation (rund 10 %).
   Er hilft erst, wenn sehr viele Prozesse je eigene Verbindungen halten.
 
+## Indizes
+
+ORM++ stellt den Tenant in jedem Index voran, denn jede Abfrage fragt zuerst nach
+ihm. Verweisspalten (`ref`) bekommen einen eigenen Index, sonst liest das Löschen
+des Ziels die ganze Tabelle.
+
+| Abfrage | Vorher | Nachher |
+|---|---|---|
+| Liste eines Tenants, PostgreSQL, 1 Mio. Zeilen | 48 ms | 2,8 ms |
+| Liste eines Tenants, YugabyteDB, 200.000 Zeilen | 101 ms | 8,9 ms |
+| Ziel mit `ondelete=cascade` löschen, PostgreSQL | 34 ms | 0,1 ms |
+
+- **`index` und `orm.Index`** nur für Felder, nach denen gefiltert oder sortiert
+  wird: Jeder Index macht das Schreiben teurer, auf YugabyteDB um bis zu 20 %.
+- **Reihenfolge:** erst die Felder mit `Eq`, dann das Feld, nach dem sortiert wird.
+- **Suche beim Tippen:** `prefix` und `orm.Prefix`. Auf YugabyteDB dauerte sie bei
+  200.000 Zeilen 3 statt 236 ms mit `Like`.
+
+**Umbau im Betrieb.** Ändert sich die Form eines Index, baut ORM++ ihn nach dem
+Start im Hintergrund neu, sobald keine ältere Ausgabe mehr läuft. PostgreSQL
+brauchte für drei Indizes auf einer Million Zeilen drei Sekunden, ohne messbare
+Wirkung auf laufende Anfragen. YugabyteDB brauchte für vier Indizes einer nach
+Regionen geteilten Tabelle mit 100.000 Zeilen gut eine Minute; einzelne Anfragen
+dauerten dabei bis zu einer Sekunde. Lange Transaktionen halten den Umbau dort
+auf. Den Stand zeigt `Health().Indexes`.
+
 ## Im Code
 
 | Statt | Besser | Gewinn |
