@@ -93,6 +93,11 @@ type dialect interface {
 	incomingFKs(q queryer, table string) ([][2]string, error)
 	// tableIndexes liefert die Indexnamen einer Tabelle (inkl. PK-Index).
 	tableIndexes(q queryer, table string) ([]string, error)
+	// indexes liest alle Indizes des Schemas, Schlüssel ist der Indexname.
+	indexes(q queryer) (map[string]indexState, error)
+	// swapIndex legt s an oder ersetzt den Index gleichen Namens, ohne die
+	// Eindeutigkeit zu lösen.
+	swapIndex(ctx ctxType, d *DB, s indexSpec) error
 	// lockGeoSeq serialisiert die Vergabe der Geo-Sequenz eines Event-Logs
 	// bis zum Ende der laufenden Transaktion. Ohne das lesen zwei parallele
 	// Appends dasselbe MAX(seq) und kollidieren auf dem Unique-Index.

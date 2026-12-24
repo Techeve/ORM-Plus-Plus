@@ -22,6 +22,7 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 ```
 
 - **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt (Auto-Diff).
+- **Indizes** gleicht ORM++ nach jedem Start ab, ohne Schreibzugriffe anzuhalten; reine Index-Änderungen brauchen keine neue `SchemaVersion`. Stand: `Health().Indexes`.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum).
 

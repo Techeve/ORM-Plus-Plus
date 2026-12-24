@@ -1,0 +1,235 @@
+package orm
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Index-Katalog und Tausch im laufenden Betrieb auf PostgreSQL und YugabyteDB.
+
+const swapPause = 100 * time.Millisecond
+
+// indexes: eine Abfrage für alle Tabellen des aktuellen Schemas.
+func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
+	return scanIndexes(q, `
+		SELECT c.relname, t.relname, x.indisunique, x.indisvalid AND x.indisready,
+			EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid),
+			NOT EXISTS (SELECT 1 FROM pg_inherits h
+				JOIN pg_class ci ON ci.oid = h.inhrelid
+				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
+				JOIN pg_class ct ON ct.oid = cx.indrelid
+				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			COALESCE(a.attname, '')
+		FROM pg_index x
+		JOIN pg_class c ON c.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+		WHERE t.relnamespace = current_schema()::regnamespace AND k.ord <= x.indnkeyatts
+		ORDER BY c.relname, k.ord`)
+}
+
+// swapIndex baut den Ersatz unter einem Zwischennamen und tauscht ihn ein, alles
+// auf einer Verbindung.
+func (p pgDialect) swapIndex(ctx context.Context, d *DB, s indexSpec) error {
+	return d.onConn(ctx, func(q queryer) error {
+		for attempt := 1; ; attempt++ {
+			err := p.swapOn(ctx, q, s)
+			if err == nil || attempt == ddlConflictAttempts || !swapAgain(err) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * swapPause):
+			}
+		}
+	})
+}
+
+// swapAgain: ein Konflikt, oder der Katalog stand anders als gelesen. Der nächste
+// Durchgang liest ihn neu.
+func swapAgain(err error) bool {
+	msg := err.Error()
+	return isTransientConflict(err) ||
+		strings.Contains(msg, "already exists") || strings.Contains(msg, "does not exist")
+}
+
+// swapOn ist ein Durchgang. Er beginnt beim Stand des Katalogs und setzt damit
+// auch einen abgebrochenen Tausch fort; Erfolg ist erst, was der Katalog zeigt.
+func (p pgDialect) swapOn(ctx context.Context, q queryer, s indexSpec) error {
+	have, err := p.indexes(q)
+	if err != nil {
+		return err
+	}
+	if have[s.name].fits(s) {
+		return p.dropRests(ctx, q, s.name, "")
+	}
+	tmp := s
+	tmp.name = swapName(s.name)
+	ready, keep := have[tmp.name].fits(tmp), ""
+	if ready {
+		keep = tmp.name
+	}
+	if err := p.dropRests(ctx, q, s.name, keep); err != nil {
+		return err
+	}
+	if !ready {
+		if err := p.buildIndex(ctx, q, s); err != nil {
+			_ = p.dropRests(ctx, q, s.name, "") // nach Möglichkeit; sonst räumt der nächste Lauf
+			return err
+		}
+	}
+	if err := p.takeName(ctx, q, tmp.name, s); err != nil {
+		return err
+	}
+	return p.expectIndex(q, s)
+}
+
+func (p pgDialect) expectIndex(q queryer, s indexSpec) error {
+	have, err := p.indexes(q)
+	if err == nil && !have[s.name].fits(s) {
+		err = fmt.Errorf("orm: Index %s steht nicht in der erwarteten Form (%+v)", s.name, have[s.name])
+	}
+	return err
+}
+
+// dropRests räumt weg, was ein abgebrochener Tausch liegen ließ: den
+// Zwischenindex samt seinen Teilen und Teile, die an keinem Index hängen.
+func (p pgDialect) dropRests(ctx context.Context, q queryer, name, keep string) error {
+	have, err := p.indexes(q)
+	if err != nil {
+		return err
+	}
+	var rests []string
+	for n, st := range have {
+		if n != keep && !st.attached && strings.HasSuffix(n, "_"+indexHash(name)) {
+			rests = append(rests, n)
+		}
+	}
+	slices.Sort(rests)
+	for _, n := range rests {
+		if err := lockedDDL(ctx, q, fmt.Sprintf(`DROP INDEX IF EXISTS %q`, n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lockedDDL wartet auf seine Sperre nur kurz: eine wartende Sperre hielte auch
+// alle folgenden Anweisungen der Anwendung auf.
+func lockedDDL(ctx context.Context, q queryer, stmt string) error {
+	return execOn(ctx, q, "SET LOCAL lock_timeout = '3s'; "+stmt)
+}
+
+func execOn(ctx context.Context, q queryer, stmt string) error {
+	_, err := q.ExecContext(ctx, stmt)
+	return err
+}
+
+// buildIndex legt den Zwischenindex von s an und prüft ihn im Katalog.
+func (p pgDialect) buildIndex(ctx context.Context, q queryer, s indexSpec) error {
+	tmp := s
+	tmp.name = swapName(s.name)
+	kind, err := p.tableKind(q, s.table)
+	if err != nil {
+		return err
+	}
+	if kind == 'p' {
+		err = p.buildPartitioned(ctx, q, s)
+	} else {
+		// CONCURRENTLY muss allein in seinem Aufruf stehen.
+		err = execOn(ctx, q, tmp.sqlOn("CONCURRENTLY ", strconv.Quote(tmp.table)))
+	}
+	if err != nil {
+		return err
+	}
+	return p.expectIndex(q, tmp)
+}
+
+// buildPartitioned: auf einer partitionierten Tabelle geht CONCURRENTLY nur je
+// Partition. Die Hülle wird gültig, sobald jede ihren Teil hat.
+func (p pgDialect) buildPartitioned(ctx context.Context, q queryer, s indexSpec) error {
+	tmp := s
+	tmp.name = swapName(s.name)
+	if err := lockedDDL(ctx, q, tmp.sqlOn("", "ONLY "+strconv.Quote(tmp.table))); err != nil {
+		return err
+	}
+	parts, err := partitionsWithout(q, tmp.table, tmp.name)
+	if err != nil {
+		return err
+	}
+	have, err := p.indexes(q)
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		child := tmp
+		child.name = partIndexName(part.table, s, have)
+		stmt := child.sqlOn("CONCURRENTLY ", strconv.Quote(part.table))
+		if part.tablespace != "" {
+			stmt += " TABLESPACE " + strconv.Quote(part.tablespace)
+		}
+		if err := execOn(ctx, q, stmt); err != nil {
+			return err
+		}
+		if err := lockedDDL(ctx, q, fmt.Sprintf(`ALTER INDEX %q ATTACH PARTITION %q`, tmp.name, child.name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type tablePartition struct{ table, tablespace string }
+
+// partitionsWithout nennt die Partitionen, die noch keinen Teil von parent tragen
+// (eine inzwischen angelegte bekommt ihn von selbst).
+func partitionsWithout(q queryer, table, parent string) ([]tablePartition, error) {
+	rows, err := q.QueryContext(bgCtx(), `
+		SELECT c.relname, COALESCE(ts.spcname, '')
+		FROM pg_inherits h
+		JOIN pg_class c ON c.oid = h.inhrelid
+		JOIN pg_class t ON t.oid = h.inhparent
+		LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
+		WHERE t.relname = ? AND t.relnamespace = current_schema()::regnamespace
+			AND NOT EXISTS (SELECT 1 FROM pg_inherits ih
+				JOIN pg_class i ON i.oid = ih.inhparent
+				JOIN pg_index x ON x.indexrelid = ih.inhrelid
+				WHERE i.relname = ? AND i.relnamespace = t.relnamespace AND x.indrelid = c.oid)
+		ORDER BY c.relname`, table, parent)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []tablePartition
+	for rows.Next() {
+		var p tablePartition
+		if err := rows.Scan(&p.table, &p.tablespace); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// takeName ersetzt den alten Index durch den fertigen neuen. Zwischen beiden
+// Schritten fehlt der Name, nicht der Index: die Eindeutigkeit hält tmp.
+func (p pgDialect) takeName(ctx context.Context, q queryer, tmp string, s indexSpec) error {
+	kind, err := p.tableKind(q, s.table)
+	if err != nil {
+		return err
+	}
+	if p.n == "postgres" && kind != 'p' {
+		err = execOn(ctx, q, fmt.Sprintf(`DROP INDEX CONCURRENTLY IF EXISTS %q`, s.name))
+	} else {
+		err = lockedDDL(ctx, q, fmt.Sprintf(`DROP INDEX IF EXISTS %q`, s.name))
+	}
+	if err != nil {
+		return err
+	}
+	return lockedDDL(ctx, q, fmt.Sprintf(`ALTER INDEX %q RENAME TO %q`, tmp, s.name))
+}

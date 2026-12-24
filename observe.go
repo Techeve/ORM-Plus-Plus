@@ -99,6 +99,14 @@ type Health struct {
 	Instances   []InstanceInfo  // lebende und kürzlich gesehene Instanzen
 	Projections []ProjectionLag // Rückstand je Konsument/Region
 	Regions     []RegionInfo    // Topologie-Status
+	Indexes     IndexHealth     // Abgleich der Indizes
+}
+
+// IndexHealth ist der Stand des Index-Abgleichs.
+type IndexHealth struct {
+	Declared int      // Indizes laut Models
+	Pending  []string // noch nicht in der deklarierten Form
+	Err      string   // letzter Fehler des Abgleichs dieser Instanz
 }
 
 // InstanceInfo ist eine Zeile des Instanzregisters.
@@ -222,5 +230,6 @@ func (d *DB) Health(ctx context.Context) (Health, error) {
 	if len(h.Regions) == 0 {
 		h.Regions = []RegionInfo{{Name: "local", Status: "active"}}
 	}
-	return h, nil
+	h.Indexes, err = d.indexHealth()
+	return h, err
 }

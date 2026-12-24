@@ -34,7 +34,8 @@ type ProviderAccount struct {
 | Tag | Meaning |
 |---|---|
 | `pk` | Primary key (exactly one; `orm.ID` is UUIDv7) |
-| `index`, `unique` | Secondary / unique index |
+| `index` | Secondary index; in tenant-bound models `tenant_id` comes first |
+| `unique` | Unique per tenant: index with `tenant_id` first (across regions the engine checks) |
 | `json` | Nested values as a JSON(B) column |
 | `version` | Column for optimistic locking on `Update` |
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |

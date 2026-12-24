@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Aggregate wird in ES-Modelle eingebettet und bringt Identität, Version
@@ -700,7 +702,16 @@ func classifyAppendErr(err error, eventsTable string) error {
 // zwei parallele Appends verschiedener Aggregate; wiederholbar.
 func isSeqCollision(err error, eventsTable string) bool {
 	msg := err.Error()
-	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo")
+	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo") ||
+		violatesPartIndex(err, eventsTable, "geo_seq")
+}
+
+// violatesPartIndex: bei langen Tabellennamen kürzt der Name eines Teil-Index
+// die Tabelle; der Fehler nennt dann noch die Partition.
+func violatesPartIndex(err error, table, marker string) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "23505" &&
+		strings.HasPrefix(pg.TableName, table) && strings.Contains(pg.ConstraintName, marker)
 }
 
 // fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.

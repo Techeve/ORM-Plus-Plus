@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Testmodell: ein event-sourced Ticket.
@@ -949,5 +951,20 @@ func TestReconcileProjection(t *testing.T) {
 	got, err := Query[Ticket](db, ctx).Where(Eq("Title", "zurueck")).First()
 	if err != nil || got.Status != "closed" || got.Version() != 2 {
 		t.Fatalf("zurueckliegende Zeile nicht nachgezogen: %+v (%v)", got, err)
+	}
+}
+
+// Nach einem Index-Tausch ist der Tabellenname im Namen des Partitions-Index
+// bei langen Namen gekürzt; die Partition nennt der Fehler trotzdem.
+func TestSeqKollisionBeiLangemTabellennamen(t *testing.T) {
+	t.Parallel()
+	const table = "provider_conversation_message_audit_events"
+	err := &pgconn.PgError{
+		Code: "23505", TableName: table + "_geo_eu-central",
+		ConstraintName: "provider_conversatio_0a1b2c3d_geo_seq_0123456789abcdef",
+		Message:        "duplicate key value violates unique constraint",
+	}
+	if !isSeqCollision(fmt.Errorf("orm: Append: %w", err), table) {
+		t.Fatal("Sequenzkollision nicht erkannt")
 	}
 }

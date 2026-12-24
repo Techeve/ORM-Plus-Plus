@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type IdxZiel struct {
@@ -191,6 +192,7 @@ func regionTestDB(t *testing.T, store func() Driver, regions ...RegionDecl) (*DB
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
+	db.indexRetry = 200 * time.Millisecond
 	Register[Ticket](db, EventSourced(), ticketEvents())
 	Register[GeoFirma](db, CRUD())
 	Register[GeoVertrag](db, CRUD())
@@ -280,4 +282,65 @@ func TestIndexInDerRegion(t *testing.T) {
 		}
 	}
 	checkIndexPlacement(t, db2)
+	indexeVerlegen(t, db2, store, regions[0], regions[1], Region("local", Placement(regions[1].placement)))
+}
+
+// indexeVerlegen: liegen Partitions-Indizes in der Vorgabe, holt der Abgleich
+// sie zurück, auch ein zweites Mal für denselben Index.
+func indexeVerlegen(t *testing.T, db *DB, store func() Driver, regions ...RegionDecl) {
+	t.Helper()
+	const events = "ux_ticket_events_geo_seq"
+	neuAnlegen(t, db, "ux_geo_firma_name",
+		`CREATE UNIQUE INDEX "ux_geo_firma_name" ON "geo_firma" ("tenant_id", "name", "geo")`)
+	neuAnlegen(t, db, events, `CREATE UNIQUE INDEX "`+events+`" ON "ticket_events" ("geo", "seq")`)
+	got := indexHealth(t, db).Pending
+	if !slices.Equal(slices.Sorted(slices.Values(got)), []string{"ux_geo_firma_name", "ux_ticket_events_geo_seq"}) {
+		t.Fatalf("Pending: %v", got)
+	}
+	db.Close()
+
+	db2, _ := regionTestDB(t, store, regions...)
+	waitIndexes(t, db2)
+	checkIndexPlacement(t, db2)
+
+	var child string
+	if err := db2.q().QueryRowContext(context.Background(), `
+		SELECT c.relname FROM pg_inherits h
+		JOIN pg_class c ON c.oid = h.inhrelid JOIN pg_class p ON p.oid = h.inhparent
+		WHERE p.relname = ? AND p.relnamespace = current_schema()::regnamespace AND c.reltablespace <> 0
+		LIMIT 1`, events).Scan(&child); err != nil {
+		t.Fatalf("Teil von %s: %v", events, err)
+	}
+	mustExec(t, db2, `ALTER INDEX "`+child+`" SET TABLESPACE pg_default`)
+	db2.Close()
+
+	db3, _ := regionTestDB(t, store, regions...)
+	waitIndexes(t, db3)
+	checkIndexPlacement(t, db3)
+}
+
+// Die Teile eines Tauschs tragen den Hash des Index; ein zweiter Tausch weicht
+// den Namen des ersten aus, lange Namen behalten Tabelle und Spalten.
+func TestPartIndexName(t *testing.T) {
+	t.Parallel()
+	s := indexSpec{name: "ux_x_events_geo_seq", cols: []string{"geo", "seq"}}
+	tail := "_" + indexHash(s.name)
+	first := partIndexName("x_events_geo_na", s, map[string]indexState{})
+	if first != "x_events_geo_na_geo_seq"+tail {
+		t.Errorf("erster Name %q", first)
+	}
+	second := partIndexName("x_events_geo_na", s, map[string]indexState{first: {}})
+	if second == first || !strings.HasSuffix(second, tail) {
+		t.Errorf("zweiter Name %q", second)
+	}
+	long := strings.Repeat("l", 25) + "_events_geo_eu-"
+	seen := map[string]bool{}
+	for _, partition := range []string{long + "central", long + "southwest"} {
+		got := partIndexName(partition, s, map[string]indexState{})
+		if len(got) > pgMaxName || !strings.HasPrefix(got, partition[:20]) ||
+			!strings.HasSuffix(got, "_geo_seq"+tail) || seen[got] {
+			t.Errorf("%s: %q", partition, got)
+		}
+		seen[got] = true
+	}
 }

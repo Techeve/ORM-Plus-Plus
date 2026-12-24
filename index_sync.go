@@ -1,0 +1,248 @@
+package orm
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Der Abgleich bringt die Indizes der Datenbank in die deklarierte Form. Er läuft
+// nach Migrate und hält den Betrieb nicht auf; fremde Indizes bleiben unberührt.
+
+const (
+	indexLease   = "indexes"
+	partColsMax  = 24 // Anteil der Spalten im Namen eines Teil-Index
+	indexRetryIn = time.Minute
+)
+
+// indexState ist ein Index, wie ihn der Katalog kennt.
+type indexState struct {
+	table    string
+	cols     []string // "" für einen Ausdruck
+	unique   bool
+	valid    bool // fertig gebaut
+	attached bool // Teil eines Index der partitionierten Tabelle
+	placed   bool // jeder Partitions-Index liegt im Tablespace seiner Partition
+}
+
+func (st indexState) fits(s indexSpec) bool {
+	return st.table == s.table && st.unique == s.unique && st.valid && st.placed && slices.Equal(st.cols, s.cols)
+}
+
+// scanIndexes liest eine Zeile je Index-Spalte, in Spaltenreihenfolge.
+func scanIndexes(q queryer, query string) (map[string]indexState, error) {
+	rows, err := q.QueryContext(bgCtx(), query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]indexState{}
+	for rows.Next() {
+		var name, col string
+		var st indexState
+		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &col); err != nil {
+			return nil, err
+		}
+		st.cols = append(out[name].cols, col)
+		out[name] = st
+	}
+	return out, rows.Err()
+}
+
+// indexHash kennzeichnet alles, was beim Tausch eines Index entsteht.
+func indexHash(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:8])
+}
+
+// swapName ist der Zwischenname, unter dem der Ersatz für name entsteht.
+func swapName(name string) string { return "ixn_" + indexHash(name) }
+
+// partIndexName benennt den Teil-Index einer Partition: Partition, Spalten, Hash
+// des Index. Ein früherer Tausch hat den Namen vielleicht schon vergeben.
+func partIndexName(partition string, s indexSpec, have map[string]indexState) string {
+	cols := "_" + clipName(strings.Join(s.cols, "_"), partColsMax)
+	for n := 1; ; n++ {
+		suffix := cols
+		if n > 1 {
+			suffix += "_" + strconv.Itoa(n)
+		}
+		suffix += "_" + indexHash(s.name)
+		head := partition
+		if len(head)+len(suffix) > pgMaxName {
+			head = hashedName(partition, pgMaxName-len(suffix))
+		}
+		if _, taken := have[head+suffix]; !taken {
+			return head + suffix
+		}
+	}
+}
+
+// indexSync ist der Zustand des Abgleichs einer Instanz.
+type indexSync struct {
+	mu   sync.Mutex // schützt want und err
+	want []indexSpec
+	err  string
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func (x *indexSync) declare(want []indexSpec) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.want, x.err = want, ""
+}
+
+func (x *indexSync) note(err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.err = ""
+	if err != nil {
+		x.err = err.Error()
+		slog.Warn("orm: Abgleich der Indizes gescheitert", "fehler", err)
+	}
+}
+
+func (x *indexSync) state() ([]indexSpec, string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.want, x.err
+}
+
+// wantedIndexes sind die Indizes aller Models samt Event-Log und Archiv.
+func (d *DB) wantedIndexes() ([]indexSpec, error) {
+	var want []indexSpec
+	for _, m := range d.reg.ordered {
+		part, err := d.physicallyPartitioned(m)
+		if err != nil {
+			return nil, err
+		}
+		want = append(want, modelIndexes(m, part)...)
+		if m.kind == kindEventSourced {
+			want = append(want, eventIndexes(m)...)
+		}
+	}
+	return want, nil
+}
+
+// pendingIndexes nennt die Indizes, die nicht in der deklarierten Form stehen
+// oder von deren Tausch noch ein Zwischenindex liegt.
+func (d *DB) pendingIndexes(q queryer, want []indexSpec) ([]indexSpec, error) {
+	have, err := d.dial.indexes(q)
+	if err != nil {
+		return nil, fmt.Errorf("orm: Indizes lesen: %w", err)
+	}
+	var todo []indexSpec
+	for _, s := range want {
+		if _, rest := have[swapName(s.name)]; rest || !have[s.name].fits(s) {
+			todo = append(todo, s)
+		}
+	}
+	return todo, nil
+}
+
+// syncIndexes tauscht, was abweicht. Ein Fehlschlag hält die übrigen nicht auf.
+// Migriert eine neuere Ausgabe, gehören die Indizes ihr.
+func (d *DB) syncIndexes(ctx context.Context, want []indexSpec) error {
+	st, err := d.readSchemaState(ctx)
+	if err != nil || max(st.current, st.target) > d.schemaVersion {
+		return err
+	}
+	todo, err := d.pendingIndexes(d.q(), want)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, s := range todo {
+		if err := d.dial.swapIndex(ctx, d, s); err != nil {
+			errs = append(errs, fmt.Errorf("orm: Index %s auf %s: %w", s.name, s.table, constraintErr(err, ErrInvalidReference)))
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// syncStep versucht einen Abgleich; nur eine Instanz baut zur selben Zeit.
+// fertig: nichts ist mehr zu tun.
+func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err error) {
+	todo, err := d.pendingIndexes(d.q(), want)
+	if err != nil || len(todo) == 0 {
+		return err == nil, err
+	}
+	ok, err := d.acquireLease(ctx, indexLease, migrationLeaseTTL)
+	if err != nil || !ok {
+		return false, err
+	}
+	held, release := d.holdLease(ctx, indexLease, migrationLeaseTTL)
+	defer release()
+	err = d.syncIndexes(held, todo)
+	return err == nil, err
+}
+
+func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
+	for {
+		done, err := d.syncStep(ctx, want)
+		if ctx.Err() != nil {
+			return
+		}
+		d.indexes.note(err)
+		if done {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(d.indexRetry):
+		}
+	}
+}
+
+// startIndexSync steht am Ende von Migrate. SQLite gleicht sofort ab, die
+// Server-Backends im Hintergrund.
+func (d *DB) startIndexSync(ctx context.Context) error {
+	// Vor der Goroutine gesammelt: danach werden die Models nicht mehr gelesen.
+	want, err := d.wantedIndexes()
+	if err != nil {
+		return err
+	}
+	d.indexes.declare(want)
+	if d.dial.name() == "sqlite" {
+		d.indexes.note(d.syncIndexes(ctx, want))
+		return nil
+	}
+	// Eigener Context: der von Migrate endet mit dem Aufruf.
+	bg, cancel := context.WithCancel(context.Background())
+	d.indexes.cancel = cancel
+	d.indexes.wg.Go(func() { d.syncUntilDone(bg, want) })
+	return nil
+}
+
+func (d *DB) stopIndexSync() {
+	if d.indexes.cancel == nil {
+		return
+	}
+	d.indexes.cancel()
+	d.indexes.wg.Wait()
+	d.indexes.cancel = nil
+}
+
+func (d *DB) indexHealth() (IndexHealth, error) {
+	want, last := d.indexes.state()
+	h := IndexHealth{Declared: len(want), Err: last}
+	todo, err := d.pendingIndexes(d.qr(), want)
+	for _, s := range todo {
+		h.Pending = append(h.Pending, s.name)
+	}
+	return h, err
+}

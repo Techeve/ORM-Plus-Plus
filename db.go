@@ -39,6 +39,8 @@ type DB struct {
 	regions       map[string]bool // deklarierte Topologie; leer = implizit "local"
 	regionDecls   []RegionDecl    // inkl. Placement — persistiert in ormpp_geo_regions
 	migrated      bool
+	indexes       indexSync
+	indexRetry    time.Duration // Abstand der Versuche des Index-Abgleichs
 
 	// Migration (Phase 3):
 	instanceID    ID
@@ -93,6 +95,18 @@ func (d *DB) qr() queryer {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
 	return dialq{q: failover{d.sql}, dial: d.dial}
+}
+
+// onConn führt fn auf einer festen Verbindung aus, für zusammengehörige DDL: im
+// Verbund verteilt der Pool die Anweisungen auf Knoten, und ein Knoten kennt die
+// DDL eines anderen erst nach einem Moment.
+func (d *DB) onConn(ctx context.Context, fn func(q queryer) error) error {
+	conn, err := d.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return fn(dialq{q: autocommit{conn}, dial: d.dial})
 }
 
 // readQ wählt den richtigen Lese-Queryer für ein Handle.
@@ -182,6 +196,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
 		beatEvery:     heartbeatEvery,
+		indexRetry:    indexRetryIn,
 	}
 	d.tenants = newTenantRegistry(d)
 	return d, nil
@@ -190,6 +205,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 // Close stoppt die Worker, meldet die Instanz im Register ab (Leases werden
 // freigegeben) und schließt den Verbindungspool.
 func (d *DB) Close() error {
+	d.stopIndexSync()
 	if d.workerCancel != nil {
 		d.workerCancel()
 		d.workerWG.Wait()
@@ -513,6 +529,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkIntegrityKey(); err != nil {
 		return err
 	}
+	d.stopIndexSync()
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
 	}
@@ -628,7 +645,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	d.migrated = true
-	return nil
+	return d.startIndexSync(ctx)
 }
 
 // execDDL fuehrt eine Schema-Anweisung aus und wiederholt sie bei einem

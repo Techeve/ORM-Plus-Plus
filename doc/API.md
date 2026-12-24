@@ -278,7 +278,7 @@ Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Str
 ```go
 orm.Register[Record](db, orm.CRUD(),
     orm.Unique("ProjectID", "Name"),       // Unique-Constraint über mehrere Spalten
-    orm.Index("Status", "CreatedAt"),      // zusammengesetzter Sekundärindex
+    orm.Index("Status", "CreatedAt"),      // zusammengesetzter Sekundärindex, tenant_id steht vorn
 )
 ```
 
@@ -319,11 +319,12 @@ type ProviderAccount struct {
 | Tag | Bedeutung |
 |---|---|
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
-| `index`, `unique` | Sekundär-/Unique-Index |
+| `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte (v1; Untertabellen in Stufe 2) |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
-| `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4) |
+| `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4). Die Verweisspalte bekommt einen eigenen Index ohne `tenant_id` (das Löschen des Ziels sucht nur nach ihr), außer ein Schlüssel beginnt schon mit ihr |
 | `enum=a\|b\|c` | Wertemenge für String-Felder: CHECK-Constraint wo nativ, engine-seitig geprüft überall — ungültiger Wert ⇒ `orm.ErrInvalidValue` |
 | `default=…` | Default-Wert, wenn das Feld beim Insert den Zero-Value hat (String-, Zahl- und Bool-Felder; nicht kombinierbar mit `required`) |
 | `encrypted` | Feld wird verschlüsselt gespeichert (Abschnitt 5.5) |
@@ -847,7 +848,8 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 )
 ```
 
-- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`. Der Drift-Schutz bemerkt eine reine Index-Änderung nicht: ohne neue Version entsteht der Index nicht. Indizes auf bestehenden Tabellen baut die Migration nach dem Backfill; stehen dann noch Dubletten unter einem neuen `unique`, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen.
+- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`; reine Index-Änderungen brauchen auch die nicht (Index-Abgleich). Ein neues `unique` auf einer bestehenden Tabelle baut eine Migration nach dem Backfill: stehen dann noch Dubletten darunter, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen. Ohne neue Version entsteht es erst im Abgleich, Dubletten stehen dann in `Health().Indexes.Err`.
+- **Index-Abgleich:** Nach `Migrate` bringt ORM++ die Indizes in die deklarierte Form (Spalten, Reihenfolge, Eindeutigkeit, Region), auch ohne neue `SchemaVersion`. Fehlende entstehen, abweichende gleichen Namens werden ersetzt, ohne Schreibzugriffe anzuhalten und ohne die Eindeutigkeit zu lösen. Fremde Indizes und solche, deren Deklaration entfallen ist, bleiben stehen. PostgreSQL/YugabyteDB bauen im Hintergrund, eine Instanz zur selben Zeit; Fehlschläge werden jede Minute wiederholt, `Close` bricht ab und der nächste Start setzt fort. SQLite gleicht direkt in `Migrate` ab. Solange eine neuere `SchemaVersion` migriert, lässt eine ältere Instanz die Indizes stehen. Stand und letzter Fehler: `Health().Indexes`.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).
 - **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`/`enum`-Constraints des Ziel-Models gelten auch im Backfill. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).
@@ -948,6 +950,7 @@ h, err := db.Health(ctx)
 // h.Instances        lebende Instanzen (Geo, Rolle, App-/Schema-Version, Heartbeat)
 // h.Projections      Lag je Projektion/Region (Events hinter dem Log)
 // h.Regions          Topologie-Status (active/bootstrapping/draining)
+// h.Indexes          Index-Abgleich: Declared, Pending (Namen), Err
 ```
 
 Beide liefern reine Datenstrukturen — Anbindung an Logging/Metrics/Health-Endpoints ist Sache der App.

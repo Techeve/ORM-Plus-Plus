@@ -154,6 +154,32 @@ func (sqliteDialect) incomingFKs(queryer, string) ([][2]string, error) { return 
 
 func (sqliteDialect) tableIndexes(queryer, string) ([]string, error) { return nil, nil }
 
+// indexes: nur selbst angelegte (mit SQL-Text); Schlüssel-Indizes der Tabelle fehlen.
+func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
+	return scanIndexes(q, `
+		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1, COALESCE(x.name, '')
+		FROM sqlite_master m
+		JOIN pragma_index_list(m.tbl_name) l ON l.name = m.name
+		JOIN pragma_index_xinfo(m.name) x
+		WHERE m.type = 'index' AND m.sql IS NOT NULL AND x."key" = 1
+		ORDER BY m.name, x.seqno`)
+}
+
+// swapIndex: die Transaktion hält die Eindeutigkeit, ein Zwischenname ist nicht nötig.
+func (sqliteDialect) swapIndex(ctx ctxType, d *DB, s indexSpec) error {
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, stmt := range []string{fmt.Sprintf(`DROP INDEX IF EXISTS %q`, s.name), s.createSQL()} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // SQLite schreibt mit genau einer Verbindung (MaxOpenConns=1) — die Vergabe
 // ist bereits serialisiert.
 func (sqliteDialect) lockGeoSeq(ctxType, queryer, string, string) error { return nil }

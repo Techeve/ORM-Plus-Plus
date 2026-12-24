@@ -34,7 +34,8 @@ type ProviderAccount struct {
 | Tag | Bedeutung |
 |---|---|
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
-| `index`, `unique` | Sekundär-/Unique-Index |
+| `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |

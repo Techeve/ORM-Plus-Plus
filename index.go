@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -16,12 +17,15 @@ type indexSpec struct {
 	unique      bool
 }
 
-func (s indexSpec) createSQL() string {
+func (s indexSpec) createSQL() string { return s.sqlOn("", strconv.Quote(s.table)) }
+
+// sqlOn: how steht vor dem Namen (CONCURRENTLY), on ist das fertige Ziel.
+func (s indexSpec) sqlOn(how, on string) string {
 	kind := "INDEX"
 	if s.unique {
 		kind = "UNIQUE INDEX"
 	}
-	return fmt.Sprintf("CREATE %s %q ON %q (%s)", kind, s.name, s.table, quoteAll(s.cols...))
+	return fmt.Sprintf("CREATE %s %s%q ON %s (%s)", kind, how, s.name, on, quoteAll(s.cols...))
 }
 
 func createIndexSQL(specs []indexSpec) []string {

@@ -526,47 +526,20 @@ func (d *DB) ensureDeclaredIndexes(ctx context.Context, m *model) error {
 	return fmt.Errorf("orm: Indizes auf %s werden nicht gültig: %s", m.table, strings.Join(slices.Sorted(maps.Keys(stmts)), ", "))
 }
 
-// unusableIndexes nennt die deklarierten Indizes, die fehlen oder (PostgreSQL-
-// Katalog) nicht gültig und bereit sind.
+// unusableIndexes nennt die deklarierten Indizes, die fehlen oder nicht fertig
+// gebaut sind.
 func (d *DB) unusableIndexes(m *model, declared map[string]string) ([]string, error) {
-	have, err := d.dial.tableIndexes(d.q(), m.table)
+	have, err := d.dial.indexes(d.q())
 	if err != nil {
 		return nil, err
 	}
-	bad := map[string]bool{}
-	present := map[string]bool{}
-	for _, ix := range have {
-		present[ix] = true
-	}
-	for ix := range declared {
-		if !present[ix] {
-			bad[ix] = true
+	var bad []string
+	for _, name := range slices.Sorted(maps.Keys(declared)) {
+		if st := have[name]; st.table != m.table || !st.valid {
+			bad = append(bad, name)
 		}
 	}
-	if _, ok := d.dial.(pgDialect); ok {
-		rows, err := d.q().QueryContext(bgCtx(), `
-			SELECT c.relname FROM pg_index i
-			JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class t ON t.oid = i.indrelid
-			WHERE t.relname = ? AND t.relnamespace = current_schema()::regnamespace
-			  AND (NOT i.indisvalid OR NOT i.indisready)`, m.table)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				return nil, err
-			}
-			if _, ok := declared[name]; ok {
-				bad[name] = true
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return slices.Sorted(maps.Keys(bad)), nil
+	return bad, nil
 }
 
 // restoreIncomingFKs legt die Fremdschlüssel der Kindtabellen auf das jetzt

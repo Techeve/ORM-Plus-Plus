@@ -230,19 +230,25 @@ func (d *DB) withIndexes(m *model, create string, part bool) []string {
 	return stmts
 }
 
-// addMissingIndexes legt nachträglich deklarierte Indizes auf bestehenden
-// Tabellen an. Erst nach dem Backfill: ein neues unique-Feld trägt vorher in
-// allen Zeilen denselben Leerwert.
+// addMissingIndexes legt fehlende eindeutige Indizes an: die Regel gilt, bevor
+// Migrate endet. Erst nach dem Backfill: ein neues unique-Feld trägt vorher in
+// allen Zeilen denselben Leerwert. Alles andere holt der Abgleich nach.
 func (d *DB) addMissingIndexes(ctx context.Context) error {
+	have, err := d.dial.indexes(d.q())
+	if err != nil {
+		return err
+	}
 	for _, m := range d.reg.ordered {
 		part, err := d.physicallyPartitioned(m)
 		if err != nil {
 			return err
 		}
-		for _, stmt := range createIndexSQL(modelIndexes(m, part)) {
-			stmt = strings.Replace(stmt, "INDEX ", "INDEX IF NOT EXISTS ", 1)
-			if err := d.execDDL(ctx, stmt); err != nil {
-				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), stmt)
+		for _, s := range modelIndexes(m, part) {
+			if !s.unique || have[s.name].valid {
+				continue
+			}
+			if err := d.dial.swapIndex(ctx, d, s); err != nil {
+				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), s.createSQL())
 			}
 		}
 	}
