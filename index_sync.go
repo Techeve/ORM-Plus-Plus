@@ -21,6 +21,8 @@ const (
 	indexLease   = "indexes"
 	partColsMax  = 24 // Anteil der Spalten im Namen eines Teil-Index
 	indexRetryIn = time.Minute
+	// indexRetryMax: so viele Abstände liegen höchstens zwischen zwei Versuchen.
+	indexRetryMax = 60
 )
 
 // indexState ist ein Index, wie ihn der Katalog kennt.
@@ -190,7 +192,10 @@ func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err e
 	return err == nil, err
 }
 
+// syncUntilDone wartet nach jedem Fehlschlag länger: ein Aufbau, der an Dubletten
+// scheitert, liest jedes Mal die ganze Tabelle.
 func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
+	pause := d.indexRetry
 	for {
 		done, err := d.syncStep(ctx, want)
 		if ctx.Err() != nil {
@@ -203,7 +208,12 @@ func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(d.indexRetry):
+		case <-time.After(pause):
+		}
+		if err != nil {
+			pause = min(2*pause, indexRetryMax*d.indexRetry)
+		} else {
+			pause = d.indexRetry
 		}
 	}
 }
