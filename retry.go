@@ -47,11 +47,11 @@ func retryConflicts(ctx context.Context, op func() error) error {
 	}
 }
 
-// autocommit führt Anweisungen außerhalb einer Transaktion aus und
-// wiederholt Schreibzugriffe bei Konfliktabbrüchen. Eine einzelne Anweisung
-// ist von selbst atomar — die Wiederholung ist daher immer sicher. Lesende
-// Aufrufe laufen unverändert durch: ein Cursor lässt sich nicht
-// wiederaufnehmen.
+// autocommit führt Anweisungen außerhalb einer Transaktion aus und wiederholt
+// sie bei Konfliktabbrüchen. Eine einzelne Anweisung ist von selbst atomar, die
+// Wiederholung daher immer sicher. YugabyteDB bricht unter gleichzeitiger DDL
+// auch Abfragen ab; pgx meldet das vor der ersten Zeile, ein Cursor ist dann
+// noch nicht unterwegs.
 type autocommit struct{ queryer }
 
 func (a autocommit) ExecContext(ctx ctxType, query string, args ...any) (res sql.Result, err error) {
@@ -60,4 +60,21 @@ func (a autocommit) ExecContext(ctx ctxType, query string, args ...any) (res sql
 		return err
 	})
 	return res, err
+}
+
+func (a autocommit) QueryContext(ctx ctxType, query string, args ...any) (rows *sql.Rows, err error) {
+	err = retryConflicts(ctx, func() (err error) {
+		rows, err = a.queryer.QueryContext(ctx, query, args...)
+		return err
+	})
+	return rows, err
+}
+
+// QueryRowContext: den Fehler trägt die Zeile selbst.
+func (a autocommit) QueryRowContext(ctx ctxType, query string, args ...any) (row *sql.Row) {
+	_ = retryConflicts(ctx, func() error {
+		row = a.queryer.QueryRowContext(ctx, query, args...)
+		return row.Err()
+	})
+	return row
 }

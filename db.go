@@ -94,7 +94,7 @@ func (d *DB) qr() queryer {
 	if d.sqlRead != nil {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
-	return dialq{q: failover{d.sql}, dial: d.dial}
+	return dialq{q: failover{autocommit{d.sql}}, dial: d.dial}
 }
 
 // onConn führt fn auf einer festen Verbindung aus, für zusammengehörige DDL: im

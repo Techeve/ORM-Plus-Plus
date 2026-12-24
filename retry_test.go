@@ -107,6 +107,25 @@ func (f *fakeExec) ExecContext(context.Context, string, ...any) (sql.Result, err
 	return nil, nil
 }
 
+func (f *fakeExec) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	if f.calls.Add(1) <= f.failures {
+		return nil, pgFehler(f.code)
+	}
+	return nil, nil
+}
+
+func TestAbfrageWiederholtBeiKonflikt(t *testing.T) {
+	t.Parallel()
+	f := &fakeExec{failures: 2, code: "40001"}
+	if _, err := (failover{autocommit{f}}).QueryContext(context.Background(), "SELECT 1"); err != nil || f.calls.Load() != 3 {
+		t.Fatalf("Query: err=%v, Aufrufe=%d, erwartet 3", err, f.calls.Load())
+	}
+	g := &fakeExec{failures: 100, code: "42P01"}
+	if _, err := (failover{autocommit{g}}).QueryContext(context.Background(), "SELECT 1"); err == nil || g.calls.Load() != 1 {
+		t.Fatalf("Query mit Fehler: err=%v, Aufrufe=%d, erwartet 1", err, g.calls.Load())
+	}
+}
+
 func TestEinzelneAnweisungWiederholtBeiKonflikt(t *testing.T) {
 	t.Parallel()
 	f := &fakeExec{failures: 2, code: "40001"}
