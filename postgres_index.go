@@ -14,6 +14,14 @@ import (
 
 const swapPause = 100 * time.Millisecond
 
+// YugabyteDB wartet beim Aufbau, bis alle Verbindungen der Datenbank den neuen
+// Katalog kennen, ab Werk bis zu 15 Minuten. Zwei gleichzeitige Aufbauten warten
+// dabei aufeinander: der Tausch gibt nach einer Minute nach und beginnt neu.
+const (
+	ybCatalogWait    = "yb_wait_for_backends_catalog_version_timeout"
+	ybCatalogWaitErr = "waiting for postgres backends to catch up"
+)
+
 var errIndexForm = errors.New("orm: Index steht nicht in der erwarteten Form")
 
 // indexes: eine Abfrage für alle Tabellen des aktuellen Schemas.
@@ -40,6 +48,11 @@ func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
 // auf einer Verbindung.
 func (p pgDialect) swapIndex(ctx context.Context, d *DB, s indexSpec) error {
 	return d.onConn(ctx, func(q queryer) error {
+		if p.n == "yugabyte" {
+			// Kennt eine ältere Ausgabe die Einstellung nicht, bleibt es bei ihrer Frist.
+			_, _ = q.ExecContext(ctx, "SET "+ybCatalogWait+" = 60000")
+			defer func() { _, _ = q.ExecContext(context.WithoutCancel(ctx), "RESET "+ybCatalogWait) }()
+		}
 		for attempt := 1; ; attempt++ {
 			err := p.swapOn(ctx, q, s)
 			if err == nil || attempt == ddlConflictAttempts || !swapAgain(err) {
@@ -54,11 +67,12 @@ func (p pgDialect) swapIndex(ctx context.Context, d *DB, s indexSpec) error {
 	})
 }
 
-// swapAgain: ein Konflikt, oder der Katalog stand anders als gelesen. Der nächste
-// Durchgang liest ihn neu.
+// swapAgain: ein Konflikt, eine zu lange Wartezeit, oder der Katalog stand anders
+// als gelesen. Der nächste Durchgang liest ihn neu.
 func swapAgain(err error) bool {
 	msg := err.Error()
 	return isTransientConflict(err) || errors.Is(err, errIndexForm) ||
+		strings.Contains(msg, ybCatalogWaitErr) ||
 		strings.Contains(msg, "already exists") || strings.Contains(msg, "does not exist")
 }
 
