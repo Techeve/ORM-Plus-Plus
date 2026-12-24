@@ -58,7 +58,11 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 		_ = sdb.Close()
 		return nil, nil, fmt.Errorf("orm: %s erreichen: %w", which, err)
 	}
-	d := pgDialect{advisory: advisoryLocksAvailable(ctx, sdb)}
+	cfg, err := p.poolConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	d := pgDialect{advisory: advisoryLocksAvailable(ctx, sdb), conns: int(cfg.MaxConns)}
 	if p.yb {
 		d.n = "yugabyte"
 	} else {
@@ -190,7 +194,10 @@ func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) bool {
 type pgDialect struct {
 	n        string
 	advisory bool
+	conns    int
 }
+
+func (d pgDialect) maxConns() int { return d.conns }
 
 // serializesAppends: ohne Advisory-Sperren wird die Geo-Sequenz nicht
 // gesperrt, sondern eine Kollision erkannt und der Append wiederholt.

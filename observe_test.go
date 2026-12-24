@@ -102,7 +102,7 @@ func TestHealthInstancesLagAndRegions(t *testing.T) {
 	}
 
 	// Projektion aufholen lassen ⇒ Lag 0.
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 	h, _ = db.Health(bg)

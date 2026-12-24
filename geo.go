@@ -50,7 +50,11 @@ const (
 
 // aggregateGeo liest die gepinnte Heimatregion eines Aggregats aus dem
 // Event-Log — aus dem Hot-Log, sonst aus dem Archiv (alles archiviert).
-func (d *DB) aggregateGeo(ctx context.Context, m *model, aggID string) (string, error) {
+// Ein Worker mit fester Region kennt sie schon.
+func (d *DB) aggregateGeo(ctx context.Context, m *model, aggID, region string) (string, error) {
+	if region != "" {
+		return region, nil
+	}
 	for _, t := range []string{esEventsTable(m), esArchiveTable(m)} {
 		var geo string
 		err := d.q().QueryRowContext(ctx, fmt.Sprintf(

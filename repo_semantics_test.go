@@ -565,7 +565,7 @@ func TestModelOptionen(t *testing.T) {
 		}
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.maybeSnapshot(bg, m); err != nil {
+	if err := db.maybeSnapshot(bg, m, ""); err != nil {
 		t.Fatal(err)
 	}
 	var n int

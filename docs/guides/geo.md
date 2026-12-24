@@ -67,8 +67,9 @@ Nicht beschnitten wird:
 - `GeoFlexible`-Modelle (die Heimat steht je Datensatz fest, der Kontext kennt
   sie nicht; Replikate sind noch reine Metadaten),
 - `GeoGlobal`-Modelle (nicht partitioniert),
-- Export, Import, `MoveTenant`, `SetGeo`, Worker und Projektionen: sie lesen
-  bewusst über alle Partitionen.
+- Export, Import, `MoveTenant`, `SetGeo` und `RebuildProjection`: sie lesen
+  bewusst über alle Partitionen. Die Worker lesen dagegen je Region nur deren
+  Partition.
 
 Die Regel hängt an der Topologie, nicht am Backend: SQLite beschneidet
 genauso (Verhaltensgleichheit).

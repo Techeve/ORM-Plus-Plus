@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"path"
 	"reflect"
@@ -84,6 +83,23 @@ func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model) error {
 	return err
 }
 
+// andRegion beschneidet die Abfrage eines Workers auf seine Region ("" = alle). Der
+// Wert steht fest im Text, siehe geoIs.
+func andRegion(col, region string) string {
+	if region == "" {
+		return ""
+	}
+	return ` AND ` + col + ` = ` + sqlLit(region)
+}
+
+// workGeos liefert die Regionen eines Workers: seine eigene oder, ohne, alle.
+func (d *DB) workGeos(ctx context.Context, m *model, region string) ([]string, error) {
+	if region != "" {
+		return []string{region}, nil
+	}
+	return d.eventGeos(ctx, m)
+}
+
 // eventGeos liefert die Regionen, in denen ein Model Events führen kann.
 // Auf partitionierten Backends sind das die deklarierten Regionen: die Frage
 // an den Log selbst ginge über ALLE Partitionen und hinge an der
@@ -121,220 +137,12 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 	return out, rows.Err()
 }
 
-// eachRegion führt work für jede Region des Models aus, jede mit eigener
-// Frist: eine Region, die scheitert oder hängt, hält die übrigen nicht
-// auf. Die Fehler kommen gesammelt zurück. Zwischen den Regionen wird die
-// Lease erneuert; hat sie eine andere Instanz übernommen, endet der Lauf.
-func (d *DB) eachRegion(ctx context.Context, m *model, lease, task string, work func(ctx context.Context, geo string) error) error {
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, geo := range geos {
-		if !d.tryLease(ctx, lease) {
-			break
-		}
-		err := d.bounded(ctx, task+"|"+geo, func(ctx context.Context) error {
-			if d.faultHook != nil {
-				if err := d.faultHook(ctx, geo); err != nil {
-					return err
-				}
-			}
-			return work(ctx, geo)
-		})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("orm: %s, Region %s: %w", task, geo, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// paused meldet, ob eine Worker-Aufgabe nach einem Fehler pausiert.
-func (d *DB) paused(key string) bool { return time.Now().Before(d.pausedUntil[key]) }
-
-// bounded führt eine Worker-Aufgabe mit eigener Frist aus. Scheitert sie,
-// setzt sie für regionPause aus: der nächste Durchlauf zahlt die Frist einer
-// toten Region nicht noch einmal. (Nur vom Worker-Goroutine berührt.)
-func (d *DB) bounded(ctx context.Context, key string, work func(ctx context.Context) error) error {
-	if d.paused(key) {
-		return nil
-	}
-	wctx, cancel := context.WithTimeout(ctx, d.regionTimeout)
-	defer cancel()
-	err := work(wctx)
-	if err != nil && ctx.Err() == nil {
-		d.pausedUntil[key] = time.Now().Add(d.regionPause)
-		slog.Warn("orm: Worker-Aufgabe gescheitert, pausiert", "aufgabe", key, "pause", d.regionPause, "fehler", err)
-	}
-	return err
-}
-
-// --- Worker ---
-
-func (d *DB) wakeWorker() {
-	select {
-	case d.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (d *DB) workerLoop(ctx context.Context) {
-	defer d.workerWG.Done()
-	tick := time.NewTicker(200 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		d.processOnce(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-d.wake:
-			// Burst-Koaleszierung: kurz sammeln, damit EINE Projektions-
-			// Transaktion viele Events abdeckt — sonst schiebt sich auf
-			// SQLite zwischen jedes Append ein Worker-Commit (fsync).
-			// Kostet Read-your-writes höchstens diese Spanne.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(15 * time.Millisecond):
-			}
-		case <-tick.C:
-		}
-	}
-}
-
-// heartbeatLoop hält das Lebenszeichen der Instanz — eigene Schleife, damit
-// eine hängende Aufgabe den Herzschlag nicht anhält (sonst gälte die Instanz
-// nach instanceTTL als beendet und FinalizeMigration sähe sie nicht mehr).
-func (d *DB) heartbeatLoop(ctx context.Context) {
-	defer d.beatWG.Done()
-	tick := time.NewTicker(d.beatEvery)
-	defer tick.Stop()
-	lastPrune := time.Now()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = d.heartbeat(bctx)
-			if time.Since(lastPrune) >= instancePruneEvery {
-				_ = d.pruneInstances(bctx)
-				lastPrune = time.Now()
-			}
-			cancel()
-		}
-	}
-}
-
-// workerLeaseTTL: Aufgaben-Leases der Worker; Failover nach Ablauf.
-const workerLeaseTTL = 15 * time.Second
-
-// leaseRetryEvery: Abstand der Versuche, solange eine andere Instanz die
-// Lease hält; jeder Versuch ist ein Schreibzugriff.
-const leaseRetryEvery = time.Second
-
-// Snapshots und Archiv lesen den ganzen Log: nach neuen Events höchstens
-// jede Sekunde, sonst (SnapshotMaxAge) alle zehn.
-const (
-	maintainBusy = time.Second
-	maintainIdle = 10 * time.Second
-)
-
-// maintenanceDue meldet, ob Snapshots und Archiv eines Models wieder dran sind.
-func (d *DB) maintenanceDue(m *model) bool {
-	wait := maintainIdle
-	if d.projected[m] {
-		wait = maintainBusy
-	}
-	if time.Since(d.maintained[m]) < wait {
-		return false
-	}
-	d.maintained[m], d.projected[m] = time.Now(), false
-	return true
-}
-
-// Frist einer Worker-Aufgabe je Region (Projektion, Reaktor, Snapshot,
-// Archiv) und Pause nach einem Fehler.
-const (
-	workerTaskTimeout = 30 * time.Second
-	workerTaskPause   = 10 * time.Second
-)
-
-// tryLease nimmt/erneuert eine Worker-Lease. Der Halter merkt sich die
-// Gültigkeit im Speicher und erneuert erst nach TTL/2 — eine Lease-
-// Erneuerung ist eine SCHREIB-Transaktion und darf nicht bei jedem
-// Worker-Durchlauf mit den Appends um den Schreiber konkurrieren.
-// Failover unverändert: stirbt der Halter, übernimmt eine andere Instanz
-// nach TTL-Ablauf; Close gibt Leases sofort frei. (leaseUntil wird nur
-// vom Worker-Goroutine berührt.)
-func (d *DB) tryLease(ctx context.Context, name string) bool {
-	if until, ok := d.leaseUntil[name]; ok && time.Now().Before(until) {
-		return true
-	}
-	if time.Now().Before(d.leaseRetry[name]) {
-		return false
-	}
-	ok, err := d.acquireLease(ctx, name, workerLeaseTTL)
-	if err != nil || !ok {
-		delete(d.leaseUntil, name)
-		d.leaseRetry[name] = time.Now().Add(leaseRetryEvery)
-		return false
-	}
-	d.leaseUntil[name] = time.Now().Add(workerLeaseTTL / 2)
-	return true
-}
-
-// processOnce fährt einen Verarbeitungsdurchlauf: Projektionen, Snapshots, Archivierung, Reaktoren, Dual-Write-Nachlauf. Jede Aufgabe ist
-// lease-koordiniert — clusterweit arbeitet genau eine Instanz daran. Fehler
-// werden geschluckt und im nächsten Durchlauf erneut versucht (Checkpoints
-// bleiben stehen — at-least-once).
-func (d *DB) processOnce(ctx context.Context) {
-	if !d.migrated {
-		return
-	}
-	for _, m := range d.reg.ordered {
-		if m.kind != kindEventSourced {
-			continue
-		}
-		if !d.tryLease(ctx, "worker:es:"+m.table) {
-			continue
-		}
-		if !d.reconciled[m] {
-			// Erst wenn die Nachprojektion durch ist, gilt sie als erledigt —
-			// ein Fehler (Netz, Sperre) wird im nächsten Durchlauf erneut versucht.
-			err := d.bounded(ctx, "reconcile:"+m.table, func(ctx context.Context) error {
-				return d.reconcileProjection(ctx, m)
-			})
-			d.reconciled[m] = err == nil && !d.paused("reconcile:"+m.table)
-		}
-		_ = d.processProjection(ctx, m)
-		if !d.maintenanceDue(m) {
-			continue
-		}
-		_ = d.bounded(ctx, "snapshot:"+m.table, func(ctx context.Context) error { return d.maybeSnapshot(ctx, m) })
-		_ = d.bounded(ctx, "archive:"+m.table, func(ctx context.Context) error { return d.maybeArchive(ctx, m) })
-	}
-	d.reactorMu.Lock()
-	reactors := append([]*reactor(nil), d.reactors...)
-	d.reactorMu.Unlock()
-	for _, r := range reactors {
-		if !d.tryLease(ctx, "worker:view:"+r.name) {
-			continue
-		}
-		_ = d.processReactor(ctx, r)
-	}
-	if d.tryLease(ctx, "worker:dualwrite") {
-		_ = d.drainDualWrite(ctx, func() bool { return d.tryLease(ctx, "worker:dualwrite") })
-	}
-}
-
 // --- Eingebaute Projektion (Read-Model) ---
 
-func (d *DB) processProjection(ctx context.Context, m *model) error {
+func (w *regionWorker) processProjection(ctx context.Context, m *model) error {
 	consumer := "projection:" + m.table
-	return d.eachRegion(ctx, m, "worker:es:"+m.table, consumer, func(ctx context.Context, geo string) error {
-		return d.projectRegion(ctx, m, consumer, geo)
+	return w.eachRegion(ctx, m, "worker:es:"+m.table, consumer, func(ctx context.Context, geo string) error {
+		return w.projectRegion(ctx, m, consumer, geo)
 	})
 }
 
@@ -345,9 +153,9 @@ const projectBatch = 1000
 
 // projectRegion bringt das Read-Model einer Region auf den Stand des Logs,
 // in Stapeln von projectBatch Events.
-func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
+func (w *regionWorker) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
 	for {
-		done, err := d.projectRegionBatch(ctx, m, consumer, geo)
+		done, err := w.projectRegionBatch(ctx, m, consumer, geo)
 		if errors.Is(err, errCheckpointMoved) {
 			continue
 		}
@@ -357,8 +165,8 @@ func (d *DB) projectRegion(ctx context.Context, m *model, consumer, geo string) 
 	}
 }
 
-func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
-	cp, err := readCheckpoint(ctx, d.qr(), consumer, geo)
+func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
+	cp, err := readCheckpoint(ctx, w.qr(), consumer, geo)
 	if err != nil {
 		return false, err
 	}
@@ -373,10 +181,10 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	if m.tenanted() {
 		sel = `"aggregate_id", "tenant_id", "seq"`
 	}
-	inGeo, args := d.geoIs(geo, nil)
+	inGeo, args := w.geoIs(geo, nil)
 	query := fmt.Sprintf(`SELECT %s FROM %q WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
 		sel, esEventsTable(m), inGeo, projectBatch)
-	rows, err := d.qr().QueryContext(ctx, query, append(args, cp.seq)...)
+	rows, err := w.qr().QueryContext(ctx, query, append(args, cp.seq)...)
 	if err != nil {
 		return false, err
 	}
@@ -408,10 +216,10 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	if events == 0 {
 		return true, nil
 	}
-	d.projected[m] = true
-	err = d.Tx(ctx, func(tx Tx) error {
+	w.projected[m] = true
+	err = w.Tx(ctx, func(tx Tx) error {
 		for _, t := range order {
-			if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
+			if err := w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
 				return err
 			}
 		}
@@ -420,7 +228,7 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	return events < projectBatch, err
 }
 
-// projectAggregate faltet ein Aggregat und schreibt es ins Read-Model.
+// projectAggregate faltet ein Aggregat der Region geo und schreibt es ins Read-Model.
 func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
@@ -428,7 +236,7 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, q, m, agg, tenant, "", 0, nil); err != nil {
+	if err := d.foldInto(ctx, q, m, agg, tenant, geo, 0, nil); err != nil {
 		return err
 	}
 	if agg.version == 0 {
@@ -573,8 +381,8 @@ func (d *DB) readModelConflict(m *model, cols []string) string {
 // (inline), der Worker zieht nach. Bleibt trotzdem etwas liegen — ein
 // übersprungener Checkpoint, ein Rebuild, das abbrach —, holt dieser
 // Durchlauf es nach, statt es dauerhaft zu verlieren. Er läuft einmal je
-// Instanz und Model, sobald sie die Projektions-Lease hält.
-func (d *DB) reconcileProjection(ctx context.Context, m *model) error {
+// Instanz, Model und Region, sobald sie die Projektions-Lease hält.
+func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) error {
 	ev := esEventsTable(m)
 	sel := `e."aggregate_id", '' AS tenant_id, MAX(e."aggregate_seq")`
 	group := `e."aggregate_id", r."aggregate_seq"`
@@ -582,9 +390,9 @@ func (d *DB) reconcileProjection(ctx context.Context, m *model) error {
 		sel = `e."aggregate_id", e."tenant_id", MAX(e."aggregate_seq")`
 		group = `e."aggregate_id", e."tenant_id", r."aggregate_seq"`
 	}
-	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"
-		GROUP BY %s HAVING r."aggregate_seq" IS NULL OR r."aggregate_seq" < MAX(e."aggregate_seq")`,
-		sel, ev, m.table, group)
+	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"%s
+		WHERE 1 = 1%s GROUP BY %s HAVING r."aggregate_seq" IS NULL OR r."aggregate_seq" < MAX(e."aggregate_seq")`,
+		sel, ev, m.table, andRegion("r.geo", region), andRegion("e.geo", region), group)
 	type behind struct {
 		id     string
 		tenant ID
@@ -615,7 +423,7 @@ func (d *DB) reconcileProjection(ctx context.Context, m *model) error {
 		return err
 	}
 	for _, b := range todo {
-		geo, err := d.aggregateGeo(ctx, m, b.id)
+		geo, err := d.aggregateGeo(ctx, m, b.id, region)
 		if err != nil {
 			return err
 		}
@@ -678,14 +486,14 @@ func OnEvent[T any](d *DB, pattern string, fn func(ctx context.Context, ce Cloud
 	d.reactorMu.Unlock()
 }
 
-func (d *DB) processReactor(ctx context.Context, r *reactor) error {
-	m := d.reg.models[r.typ]
+func (w *regionWorker) processReactor(ctx context.Context, r *reactor) error {
+	m := w.reg.models[r.typ]
 	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
 		return nil
 	}
 	consumer := "view:" + r.name
-	return d.eachRegion(ctx, m, "worker:view:"+r.name, consumer, func(ctx context.Context, geo string) error {
-		return d.reactRegion(ctx, m, r, consumer, geo)
+	return w.eachRegion(ctx, m, "worker:view:"+r.name, consumer, func(ctx context.Context, geo string) error {
+		return w.reactRegion(ctx, m, r, consumer, geo)
 	})
 }
 
@@ -736,7 +544,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 // maybeSnapshot erzeugt Snapshots nach der Model-Politik: alle n Events pro
 // Aggregat oder spätestens nach SnapshotMaxAge; Aufbewahrung KeepLast.
 // Läuft asynchron im Worker — nie im Schreibpfad.
-func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
+func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 	if m.opts.snapshotDisabled {
 		return nil
 	}
@@ -764,7 +572,8 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
 			sel = `"aggregate_id", "tenant_id", MAX("aggregate_seq"), MIN("occurred_at")`
 			group = `"aggregate_id", "tenant_id"`
 		}
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT %s FROM %q GROUP BY %s`, sel, ev, group))
+		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT %s FROM %q WHERE 1 = 1%s GROUP BY %s`,
+			sel, ev, andRegion("geo", region), group))
 		if err != nil {
 			return err
 		}
@@ -799,7 +608,8 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
 	snaps := map[string]snapState{}
 	{
 		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
-			`SELECT "aggregate_id", MAX("aggregate_seq"), MAX("taken_at") FROM %q GROUP BY "aggregate_id"`, sn))
+			`SELECT "aggregate_id", MAX("aggregate_seq"), MAX("taken_at") FROM %q WHERE 1 = 1%s GROUP BY "aggregate_id"`,
+			sn, andRegion("geo", region)))
 		if err != nil {
 			return err
 		}
@@ -839,21 +649,21 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
 		if !need {
 			continue
 		}
-		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant); err != nil {
+		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant, region); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID) error {
+func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID, region string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
 		return err
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, "", 0, nil); err != nil {
+	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, region, 0, nil); err != nil {
 		return err
 	}
 	if agg.version == 0 {
@@ -861,7 +671,7 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	}
 	// Der Snapshot residiert wie sein Aggregat: das Geo kommt aus dem
 	// Event-Log (Hot, sonst Archiv) — gepinnt seit dem ersten Event.
-	geo, err := d.aggregateGeo(ctx, m, aggID)
+	geo, err := d.aggregateGeo(ctx, m, aggID, region)
 	if err != nil {
 		return err
 	}
@@ -890,10 +700,11 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 	if _, err := q.ExecContext(ctx, query, vals...); err != nil {
 		return err
 	}
-	prune := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq NOT IN
-		(SELECT aggregate_seq FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT %d)`,
-		sn, sn, max(m.opts.snapshotKeepLast, 1))
-	_, err = q.ExecContext(ctx, prune, aggID, aggID)
+	inGeo, args := d.geoIs(geo, []any{aggID})
+	prune := fmt.Sprintf(`DELETE FROM %[1]q WHERE aggregate_id = ? AND %[2]s AND aggregate_seq NOT IN
+		(SELECT aggregate_seq FROM %[1]q WHERE aggregate_id = ? AND %[2]s ORDER BY aggregate_seq DESC LIMIT %[3]d)`,
+		sn, inGeo, max(m.opts.snapshotKeepLast, 1))
+	_, err = q.ExecContext(ctx, prune, append(args, args...)...)
 	return err
 }
 
@@ -904,7 +715,7 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 // Projektions-Checkpoint hinaus (das Read-Model liest nur den Hot-Log).
 // Laden bleibt korrekt: Der Normalpfad faltet Snapshot + Hot-Events;
 // Historie/Zeitreisen/Rebuilds lesen transparent Hot + Archiv.
-func (d *DB) maybeArchive(ctx context.Context, m *model) error {
+func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
 	if m.opts.snapshotDisabled {
 		return nil // ohne Snapshots keine sichere Archiv-Grenze
 	}
@@ -919,8 +730,8 @@ func (d *DB) maybeArchive(ctx context.Context, m *model) error {
 	{
 		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`
 			SELECT s.aggregate_id, MAX(s.aggregate_seq) FROM %q s
-			WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %q s2 WHERE s2.aggregate_id = s.aggregate_id)
-			GROUP BY s.aggregate_id`, sn, sn))
+			WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %q s2 WHERE s2.aggregate_id = s.aggregate_id%s)%s
+			GROUP BY s.aggregate_id`, sn, sn, andRegion("s2.geo", region), andRegion("s.geo", region)))
 		if err != nil {
 			return err
 		}
@@ -943,7 +754,7 @@ func (d *DB) maybeArchive(ctx context.Context, m *model) error {
 
 	// Projektions-Checkpoints je Geo (Obergrenze der Log-Sequenz).
 	cps := map[string]int64{}
-	geos, err := d.eventGeos(ctx, m)
+	geos, err := d.workGeos(ctx, m, region)
 	if err != nil {
 		return err
 	}
@@ -959,11 +770,12 @@ func (d *DB) maybeArchive(ctx context.Context, m *model) error {
 	if m.tenanted() {
 		cols += `, "tenant_id"`
 	}
+	inRegion := andRegion("geo", region)
 	for _, b := range bounds {
 		// Heimat-Geo des Aggregats (Geo-Pinning) für die Checkpoint-Grenze.
 		var geo string
 		switch err := d.qr().QueryRowContext(ctx,
-			fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT 1`, ev),
+			fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ?%s ORDER BY aggregate_seq DESC LIMIT 1`, ev, inRegion),
 			b.id).Scan(&geo); err {
 		case nil:
 		case sql.ErrNoRows:
@@ -977,12 +789,12 @@ func (d *DB) maybeArchive(ctx context.Context, m *model) error {
 		}
 		err := d.Tx(ctx, func(tx Tx) error {
 			move := fmt.Sprintf(`INSERT INTO %q (%s) SELECT %s FROM %q
-				WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ? ON CONFLICT DO NOTHING`,
-				arch, cols, cols, ev)
+				WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s ON CONFLICT DO NOTHING`,
+				arch, cols, cols, ev, inRegion)
 			if _, err := tx.q().ExecContext(ctx, move, b.id, b.seq, cp); err != nil {
 				return err
 			}
-			del := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?`, ev)
+			del := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s`, ev, inRegion)
 			_, err := tx.q().ExecContext(ctx, del, b.id, b.seq, cp)
 			return err
 		})

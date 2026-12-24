@@ -155,7 +155,7 @@ func TestMoveTenant(t *testing.T) {
 	if err := Repo[Note](db).Insert(fremd, nFremd); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,7 +265,7 @@ func TestSetGeoAggregat(t *testing.T) {
 	if _, err := bleibt.Append(WithGeo(ctx, "eu-central"), TicketOpened{Title: "bleibt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -745,7 +745,7 @@ func TestBestandsUmbau(t *testing.T) {
 	if _, err := tk.Append(ctx1, TicketOpened{Title: "Altbestand"}, NoteAdded{Note: "vor dem Umbau"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant); err != nil {
+	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	// Bestands-Form simulieren: Snapshots älterer Versionen hatten keine
@@ -822,7 +822,7 @@ func TestSnapshotResidiertBeimAggregat(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant); err != nil {
+	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatal(err)
 	}
 	var geo string
@@ -886,7 +886,7 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		TicketOpened{Title: "schon da"}, NoteAdded{Note: "belegt seq 1+2"}); err != nil {
 		t.Fatal(err)
 	}
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	vorher := len(gesehen)
 	mu.Unlock()
@@ -903,7 +903,7 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		t.Fatalf("MoveTenant: %v", err)
 	}
 
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(gesehen) != 4 {

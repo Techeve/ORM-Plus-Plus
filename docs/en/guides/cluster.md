@@ -17,13 +17,23 @@ Coordination via **leases with fencing** in the DB — per task exactly one
 instance works cluster-wide, sticky; if it fails (lease TTL or `Close`) another
 takes over. `ctx` cancellation or `db.Close()` stops the workers cleanly.
 
-**A dead region does not hold up the others.** Projection and reactors work
-per region with their own deadline (30 s); if a region fails or hangs, the
-worker carries on with the others, pauses that region's task for 10 s (so the
-next pass does not pay the deadline again) and reports it through `log/slog`
-(warning). Regions come from the declared topology, not from a query across
+**A dead region does not hold up the others.** On Postgres/YugabyteDB every
+declared region has its own worker for projection, reactors, snapshots and
+archive, which reads only that region's partitions. If a region fails or hangs,
+only its own task pauses: 30 s deadline, then a 10 s pause and a warning through
+`log/slog`. The others carry on without delay, and the failed region catches up
+on everything once it is back. Together the workers use at most half of the
+connection pool; with fewer than four connections (`pool_max_conns`) they run one
+after another and do wait for each other. Events from before the topology
+(`geo = 'local'`) are only processed if you also declare `orm.Region("local")`. Regions come from the declared topology, not from a query across
 all partitions. The instance heartbeat runs in its own loop and does not stall
 while work hangs.
+
+On YugabyteDB one single wait remains possible: the engine's own tables
+(`ormpp_*`) are replicated across all regions. If the failed region held the
+leader of one of them, access waits until another replica takes over (13 to 15 s
+measured). To avoid that, keep the leaders in the region that matters most with
+`yb-admin set_preferred_zones`.
 
 ## Deployment patterns
 

@@ -125,10 +125,13 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 // foldInto lädt Snapshot + Restevents und faltet sie durch Apply in agg.self.
 // upToSeq > 0 begrenzt auf eine Aggregat-Sequenz, upToTime auf einen Zeitpunkt.
 //
-// geo beschneidet die Zugriffe auf die Heimatregion ("" = alle Regionen):
-// die Aufrufer aus der Anwendung übergeben d.homeGeo, Worker und Import
-// lesen bewusst über alle Partitionen.
+// geo beschneidet die Zugriffe auf eine Region ("" = alle): die Anwendung
+// übergibt d.homeGeo, Worker und Import die Region, die sie bearbeiten. Fehlt dort
+// der Anfang des Aggregats (Umzug läuft noch), wird über alle Regionen gefaltet.
 func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	if len(d.regions) == 0 {
+		geo = "" // eine Region: nichts zu beschneiden
+	}
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
 	if upToTime == nil && !m.opts.snapshotDisabled {
 		query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?`, esSnapsTable(m))
@@ -160,7 +163,22 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 			return err
 		}
 	}
-	return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
+	err := d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
+	if errors.Is(err, errGeoGap) {
+		agg.reset()
+		return d.foldInto(ctx, q, m, agg, tenant, "", upToSeq, upToTime)
+	}
+	return err
+}
+
+// errGeoGap: In der gelesenen Region fehlt der Anfang des Aggregats.
+var errGeoGap = errors.New("orm: Aggregat liegt nicht vollständig in der Region")
+
+// reset setzt den Zustand auf leer, wie vor dem ersten Event.
+func (a *Aggregate) reset() {
+	self, rt, id := a.self, a.rt, a.id
+	reflect.ValueOf(self).Elem().SetZero()
+	a.self, a.rt, a.id = self, rt, id
 }
 
 // foldEvents faltet die Events ab agg.version in agg.self.
@@ -200,6 +218,9 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		var data []byte
 		if err := rows.Scan(&seq, &occurred, &typeID, &data); err != nil {
 			return err
+		}
+		if geo != "" && seq != agg.version+1 {
+			return errGeoGap
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {

@@ -62,7 +62,7 @@ func TestProjektionUeberspringtScheiterndeRegion(t *testing.T) {
 		return nil
 	})
 	ereignisse(t, db, ctx, "aa", "bb")
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 	if cp := checkpointVon(t, db, "projection:ticket", "bb"); cp != 1 {
 		t.Fatalf("Checkpoint bb = %d, erwartet 1 — die tote Region aa hat bb aufgehalten", cp)
 	}
@@ -85,7 +85,7 @@ func TestReaktorStelltGesundeRegionZuObwohlEineAusfaellt(t *testing.T) {
 		return nil
 	}, Named("region-view"))
 	ereignisse(t, db, ctx, "aa", "bb")
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) != 1 || got[0] != "bb" {
@@ -106,7 +106,7 @@ func TestHaengendeRegionHatEigeneFrist(t *testing.T) {
 	db.regionTimeout = 2 * time.Second
 	ereignisse(t, db, ctx, "aa", "bb")
 	start := time.Now()
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 	if d := time.Since(start); d > 10*time.Second {
 		t.Fatalf("Durchlauf dauerte %v — die hängende Region hält ihn fest", d)
 	}
@@ -132,8 +132,9 @@ func TestScheiterndeRegionPausiert(t *testing.T) {
 	})
 	db.regionPause = time.Hour
 	ereignisse(t, db, ctx, "aa", "bb")
-	db.processOnce(context.Background())
-	db.processOnce(context.Background())
+	w := db.newRegionWorker("")
+	w.processOnce(context.Background())
+	w.processOnce(context.Background())
 	mu.Lock()
 	defer mu.Unlock()
 	if calls != 1 {
@@ -186,7 +187,7 @@ func TestProjektionArbeitetRueckstandInStapelnAb(t *testing.T) {
 	if _, err := tk.Append(WithGeo(ctx, "aa"), notes...); err != nil {
 		t.Fatal(err)
 	}
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 	want := int64(len(notes) + 1)
 	if cp := checkpointVon(t, db, "projection:ticket", "aa"); cp != want {
 		t.Fatalf("Checkpoint = %d, erwartet %d", cp, want)

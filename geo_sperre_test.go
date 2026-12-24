@@ -68,14 +68,16 @@ func TestSperreInFremderRegionHaeltHeimatNichtAuf(t *testing.T) {
 	}
 }
 
-// sperreRegion hält jede Partition einer Region bis zum Testende exklusiv.
-func sperreRegion(t *testing.T, db *DB, region string) {
+// sperreRegion hält jede Partition einer Region exklusiv, bis frei gerufen wird,
+// spätestens bis zum Testende.
+func sperreRegion(t *testing.T, db *DB, region string) (frei func()) {
 	t.Helper()
 	tx, err := db.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tx.Rollback() })
+	frei = func() { _ = tx.Rollback() }
+	t.Cleanup(frei)
 	rows, err := tx.Query(`SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE $1`, "%\\_geo\\_"+region)
 	if err != nil {
 		t.Fatal(err)
@@ -96,4 +98,5 @@ func sperreRegion(t *testing.T, db *DB, region string) {
 			t.Fatal(err)
 		}
 	}
+	return frei
 }

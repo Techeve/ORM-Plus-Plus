@@ -79,7 +79,8 @@ DB-Details.
 | `aggregate.go` | `orm.Aggregate`: `New`/`Load`/`Append`/`Refresh`/`AtVersion`/`AtTime`/`History`, Fold-Kern |
 | `append_queue.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region) |
 | `upcast.go` | `orm.Upcast`, Dekodierung mit Upcaster-Kette, Migrate-Validierung |
-| `projection.go` | Worker-Loop (lease-koordiniert), Checkpoints, eingebaute Projektion, `OnEvent`/`Named`, Snapshots, Archivierung, `RebuildProjection`/`RebuildView`, WaitFor |
+| `worker.go` | Hintergrundarbeit: ein Worker je Region, Leases, Fristen und Pausen, Herzschlag, Dual-Write-Nachlauf |
+| `projection.go` | Checkpoints, eingebaute Projektion, `OnEvent`/`Named`, Snapshots, Archivierung, `RebuildProjection`/`RebuildView`, WaitFor |
 | `stream.go` | `Stream`, `Watch`, In-Process-Live-Hub |
 | `migration.go` | Deklarations-API: `MigrationPlan`/`RowsPerSecond`, `MigrationTo`, `ReplaceModel[Old,New]` (V-Suffix-Konvention), `BatchScript`/`Batch` (Checkpoints) |
 | `migrator.go` | Zustandsmaschine idle→expanding→backfill→dual-write→finalizing, Backfill (checkpointed/drosselbar), Dual-Write-Trigger + Queue-Drain, `FinalizeMigration`, deprecated-Verwaltung |

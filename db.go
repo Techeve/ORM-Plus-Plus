@@ -48,13 +48,14 @@ type DB struct {
 	migrations    map[int][]MigrationStep // Version → Schritte (MigrationTo)
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
-	pausedUntil   map[string]time.Time        // pausierte Worker-Aufgaben (nur Worker-Goroutine)
-	leaseRetry    map[string]time.Time        // nächster Versuch bei fremder Lease (nur Worker-Goroutine)
-	maintained    map[*model]time.Time        // letzter Snapshot-/Archivlauf (nur Worker-Goroutine)
-	projected     map[*model]bool             // seitdem neue Events projiziert (nur Worker-Goroutine)
 	drainMu       sync.Mutex                  // ein Dual-Write-Nachlauf je Instanz
-	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
-	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
+
+	// Hintergrundarbeit:
+	workMu     sync.Mutex // workers, leaseUntil, leaseRetry
+	workers    []*regionWorker
+	leaseUntil map[string]time.Time // Lease-Gültigkeit im Speicher
+	leaseRetry map[string]time.Time // nächster Versuch bei fremder Lease
+	workSlots  chan struct{}        // begrenzt gleichzeitige Aufgaben auf den halben Pool
 
 	// Event Sourcing (Phase 2):
 	esTypes   *typeDict                   // Typ-Wörterbuch, geladen bei Migrate
@@ -65,7 +66,6 @@ type DB struct {
 	reactors  []*reactor
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
-	wake      chan struct{} // weckt den Worker nach Append
 
 	macKeys sync.Map // Hauptschlüssel → *macKeys (Verified)
 
@@ -183,16 +183,12 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		upcasters:     map[string]map[int]upcaster{},
 		watchers:      map[*watcher]struct{}{},
 		appends:       map[appendKey]*appendQueue{},
-		wake:          make(chan struct{}, 1),
 		instanceID:    NewID(),
 		hostname:      host,
 		migrations:    map[int][]MigrationStep{},
 		leaseUntil:    map[string]time.Time{},
-		pausedUntil:   map[string]time.Time{},
 		leaseRetry:    map[string]time.Time{},
-		maintained:    map[*model]time.Time{},
-		projected:     map[*model]bool{},
-		reconciled:    map[*model]bool{},
+		workSlots:     make(chan struct{}, max(dial.maxConns()/2, 1)),
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
 		beatEvery:     heartbeatEvery,
@@ -389,7 +385,7 @@ func (d *DB) defaultGeo() (string, error) {
 
 // StartWorkers startet die Hintergrund-Verarbeitung dieser Instanz:
 // eingebaute Projektionen, OnEvent-Reaktoren und Snapshot-Erzeugung.
-// Auf SQLite trivial ein Prozess (Lease-Koordination kommt mit Phase 3/4).
+// Mit partitionierten Regionen arbeitet je Region ein eigener Worker.
 // ctx-Abbruch oder Close stoppt die Worker sauber.
 func (d *DB) StartWorkers(ctx context.Context) error {
 	if d.workerCancel != nil {
@@ -400,8 +396,14 @@ func (d *DB) StartWorkers(ctx context.Context) error {
 	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
-	d.workerWG.Add(1)
-	go d.workerLoop(wctx)
+	workers := d.regionWorkers()
+	d.workMu.Lock()
+	d.workers = workers
+	d.workMu.Unlock()
+	for _, w := range workers {
+		d.startLoop(wctx, w.wake, w.processOnce)
+	}
+	d.startLoop(wctx, nil, d.processDualWrite)
 	return nil
 }
 
