@@ -231,7 +231,7 @@ Registration happens at startup, before `Migrate`. The registry validates the st
 ```go
 orm.Register[Record](db, orm.CRUD(),
     orm.Unique("ProjectID", "Name"),       // unique constraint across several columns
-    orm.Index("Status", "CreatedAt"),      // composite secondary index
+    orm.Index("Status", "CreatedAt"),      // composite secondary index, tenant_id first
 )
 ```
 
@@ -272,11 +272,13 @@ type ProviderAccount struct {
 | Tag | Meaning |
 |---|---|
 | `pk` | Primary key (exactly one; `orm.ID` is UUIDv7) |
-| `index`, `unique` | Secondary/unique index |
+| `index` | Secondary index; in tenant-bound models `tenant_id` comes first |
+| `prefix` | Index for searching by the start of a value (`orm.Prefix`); `string` fields without `json` and `encrypted` only. `OrderBy` on the field then sorts without telling A–Z from a–z, all other characters by their bytes (`Ä` after `z`). `Gt`/`Lt` still compare the value itself: page with `Limit`/`Offset`, not from the last name |
+| `unique` | Unique per tenant: index with `tenant_id` first (across regions the engine checks) |
 | `json` | Nested values as a JSON(B) column (v1; sub-tables in stage 2) |
 | `version` | Column for optimistic locking on `Update` |
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |
-| `ref=Model[,ondelete=…]` | Reference to another model (Section 5.4) |
+| `ref=Model[,ondelete=…]` | Reference to another model (Section 5.4). The reference column gets its own index without `tenant_id` (deleting the target searches by it alone), unless a key already starts with it |
 | `enum=a\|b\|c` | Value set for string fields: native CHECK constraint where supported, engine-checked everywhere — invalid value ⇒ `orm.ErrInvalidValue` |
 | `default=…` | Default value when the field holds the zero value at insert (string, number and bool fields; not combinable with `required`) |
 | `encrypted` | Field is stored encrypted (Section 5.5) |
@@ -472,6 +474,7 @@ type QueryBuilder[T any] interface {
 orm.Eq(field, v)   orm.Ne(field, v)
 orm.Gt(field, v)   orm.Gte(field, v)   orm.Lt(field, v)   orm.Lte(field, v)
 orm.Like(field, pattern)               orm.In(field, vs...)
+orm.Prefix(field, text)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
@@ -479,6 +482,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 These conditions behave the same on every backend:
 
 - `Like` is case-insensitive, for non-ASCII letters too. `%` and `_` are wildcards, a preceding `\` takes that away.
+- `Prefix` finds values starting with the search text, case-insensitively, for non-ASCII letters too. `%` and `_` are ordinary characters here, an empty text matches every field that is set. `string` fields without `json` and `encrypted` only. With the `prefix` tag an index carries the search, without it the result is the same. If the search text starts with a non-ASCII character, the index only helps with the tenant. Matches in the middle of a value need `Like`.
 - `Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set; `nil` inside `In` matches empty fields as well. `Ne` with a value does not match empty fields.
 - When sorting, an empty field counts as the largest value: last when ascending, first when descending.
 - The database compares times with nanosecond precision.
@@ -743,7 +747,8 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 )
 ```
 
-- **Additive changes** (new column/index/model) need no step — auto-diff when `SchemaVersion` is raised. Drift protection does not notice an index-only change: without a new version the index is not created. Indexes on existing tables are built after the backfill; if a new `unique` still finds duplicates, `Migrate` ends with `ErrUniqueConflict` and can be continued once they are cleaned up.
+- **Additive changes** (new column/index/model) need no step — auto-diff when `SchemaVersion` is raised; the tags `index`, `unique` and `prefix` do not even need that (index sync), while `orm.Index` and `orm.Unique` do. A new `unique` on an existing table is built by a migration after the backfill: if duplicates remain, `Migrate` ends with `ErrUniqueConflict` and can be continued once they are cleaned up. Without a new version it is built by the sync, and duplicates show up in `Health().Indexes.Err`.
+- **Index sync:** After `Migrate`, ORM++ brings the indexes into the declared form (columns, order, uniqueness, region), also without a new `SchemaVersion`. Missing ones are created, differing ones of the same name are replaced without stopping writes and without ever lifting uniqueness. Foreign indexes and those whose declaration was removed stay; if another table already uses the name, the index takes one of its own. PostgreSQL/YugabyteDB build in the background, one instance at a time, and only once no instance with an older ORM++ release is alive; failures are retried, first after a minute, then at growing intervals of up to an hour, `Close` aborts and the next start continues. SQLite syncs within `Migrate`. While a newer `SchemaVersion` is migrating, an older instance leaves the indexes alone. State and last error: `Health().Indexes`.
 - **Dropped fields** are marked `deprecated`, never deleted automatically. The column is dropped by `FinalizeMigration` of the version in which the field was also removed from the struct.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum comparison).
 - **`ReplaceModel` conventions:** the Go name of the old struct is the former model name plus a version suffix — `ZoneV2` reads the table of the former model `Zone` (the `V<n>` suffix is stripped for table derivation). Tenant, geo and — unless the transform sets its own — the ID survive the rebuild. `required`/`enum` constraints of the target model apply during backfill too. The target must be a CRUD model (ES rebuilds go via events/upcasters).
@@ -843,6 +848,7 @@ h, err := db.Health(ctx)
 // h.Instances        live instances (geo, role, app/schema version, heartbeat)
 // h.Projections      lag per projection/region (events behind the log)
 // h.Regions          topology status (active/bootstrapping/draining)
+// h.Indexes          index sync: Declared, Pending (names), Err
 ```
 
 Both return plain data structures — wiring them to logging/metrics/health endpoints is the app's job.

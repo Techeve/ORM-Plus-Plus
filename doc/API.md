@@ -278,7 +278,7 @@ Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Str
 ```go
 orm.Register[Record](db, orm.CRUD(),
     orm.Unique("ProjectID", "Name"),       // Unique-Constraint über mehrere Spalten
-    orm.Index("Status", "CreatedAt"),      // zusammengesetzter Sekundärindex
+    orm.Index("Status", "CreatedAt"),      // zusammengesetzter Sekundärindex, tenant_id steht vorn
 )
 ```
 
@@ -319,11 +319,13 @@ type ProviderAccount struct {
 | Tag | Bedeutung |
 |---|---|
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
-| `index`, `unique` | Sekundär-/Unique-Index |
+| `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
+| `prefix` | Index für die Suche nach Wortanfang (`orm.Prefix`); nur `string`-Felder ohne `json` und `encrypted`. `OrderBy` auf dem Feld sortiert dann ohne Unterscheidung von A–Z und a–z, alle übrigen Zeichen nach ihren Bytes (`Ä` hinter `z`). `Gt`/`Lt` vergleichen weiter den Wert selbst: seitenweise mit `Limit`/`Offset` blättern, nicht ab dem letzten Namen |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte (v1; Untertabellen in Stufe 2) |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
-| `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4) |
+| `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4). Die Verweisspalte bekommt einen eigenen Index ohne `tenant_id` (das Löschen des Ziels sucht nur nach ihr), außer ein Schlüssel beginnt schon mit ihr |
 | `enum=a\|b\|c` | Wertemenge für String-Felder: CHECK-Constraint wo nativ, engine-seitig geprüft überall — ungültiger Wert ⇒ `orm.ErrInvalidValue` |
 | `default=…` | Default-Wert, wenn das Feld beim Insert den Zero-Value hat (String-, Zahl- und Bool-Felder; nicht kombinierbar mit `required`) |
 | `encrypted` | Feld wird verschlüsselt gespeichert (Abschnitt 5.5) |
@@ -565,6 +567,7 @@ type QueryBuilder[T any] interface {
 orm.Eq(field, v)   orm.Ne(field, v)
 orm.Gt(field, v)   orm.Gte(field, v)   orm.Lt(field, v)   orm.Lte(field, v)
 orm.Like(field, pattern)               orm.In(field, vs...)
+orm.Prefix(field, text)
 orm.IsNull(field)  orm.NotNull(field)
 orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 ```
@@ -572,6 +575,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 Diese Bedingungen verhalten sich auf allen Backends gleich:
 
 - `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
+- `Prefix` findet Werte, die mit dem Suchtext beginnen, ohne Groß- und Kleinschreibung zu unterscheiden, auch nicht bei Umlauten. `%` und `_` sind hier gewöhnliche Zeichen, ein leerer Text trifft alle belegten Felder. Nur auf `string`-Feldern ohne `json` und `encrypted`. Mit dem Tag `prefix` trägt ein Index die Suche, ohne Tag ist das Ergebnis dasselbe. Beginnt der Suchtext mit einem Nicht-ASCII-Zeichen, hilft der Index nur beim Tenant. Treffer mitten im Wert findet nur `Like`.
 - `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht.
 - Beim Sortieren zählt ein leeres Feld als größter Wert: aufsteigend am Ende, absteigend am Anfang.
 - Zeiten vergleicht die Datenbank auf die Nanosekunde genau.
@@ -647,7 +651,7 @@ Rollback bei Fehler-Rückgabe oder Panic. Verschachtelte `Tx` gibt es nicht: ein
 
 **Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
 eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
-Commit), führt `Tx` den Rückruf bis zu fünfmal mit wachsender Wartezeit und
+Commit), führt `Tx` den Rückruf bis zu zehnmal mit wachsender Wartezeit und
 Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
 deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
 gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb
@@ -847,7 +851,8 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 )
 ```
 
-- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`. Der Drift-Schutz bemerkt eine reine Index-Änderung nicht: ohne neue Version entsteht der Index nicht. Indizes auf bestehenden Tabellen baut die Migration nach dem Backfill; stehen dann noch Dubletten unter einem neuen `unique`, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen.
+- **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`; die Tags `index`, `unique` und `prefix` brauchen auch die nicht (Index-Abgleich), `orm.Index` und `orm.Unique` dagegen schon. Ein neues `unique` auf einer bestehenden Tabelle baut eine Migration nach dem Backfill: stehen dann noch Dubletten darunter, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen. Ohne neue Version entsteht es erst im Abgleich, Dubletten stehen dann in `Health().Indexes.Err`.
+- **Index-Abgleich:** Nach `Migrate` bringt ORM++ die Indizes in die deklarierte Form (Spalten, Reihenfolge, Eindeutigkeit, Region), auch ohne neue `SchemaVersion`. Fehlende entstehen, abweichende gleichen Namens werden ersetzt, ohne Schreibzugriffe anzuhalten und ohne die Eindeutigkeit zu lösen. Fremde Indizes und solche, deren Deklaration entfallen ist, bleiben stehen; trägt eine andere Tabelle den Namen schon, weicht der Index auf einen eigenen aus. PostgreSQL/YugabyteDB bauen im Hintergrund, eine Instanz zur selben Zeit, und erst, wenn keine Instanz mit einer älteren ORM++-Ausgabe mehr lebt; Fehlschläge werden wiederholt, zuerst nach einer Minute, dann in wachsenden Abständen bis zu einer Stunde, `Close` bricht ab und der nächste Start setzt fort. SQLite gleicht direkt in `Migrate` ab. Solange eine neuere `SchemaVersion` migriert, lässt eine ältere Instanz die Indizes stehen. Stand und letzter Fehler: `Health().Indexes`.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).
 - **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`/`enum`-Constraints des Ziel-Models gelten auch im Backfill. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).
@@ -948,6 +953,7 @@ h, err := db.Health(ctx)
 // h.Instances        lebende Instanzen (Geo, Rolle, App-/Schema-Version, Heartbeat)
 // h.Projections      Lag je Projektion/Region (Events hinter dem Log)
 // h.Regions          Topologie-Status (active/bootstrapping/draining)
+// h.Indexes          Index-Abgleich: Declared, Pending (Namen), Err
 ```
 
 Beide liefern reine Datenstrukturen — Anbindung an Logging/Metrics/Health-Endpoints ist Sache der App.

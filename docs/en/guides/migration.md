@@ -22,6 +22,7 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 ```
 
 - **Additive changes** (new column/index/model) need no step (auto-diff).
+- **Indexes** are synced by ORM++ after every start without stopping writes; the tags `index`, `unique` and `prefix` need no new `SchemaVersion`. State: `Health().Indexes`.
 - **Dropped fields** are marked `deprecated`, never deleted automatically.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum).
 

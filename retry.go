@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,15 +17,26 @@ import (
 // 40P01. Beides sagt "noch einmal versuchen" — das übernimmt ORM++, damit
 // die Anwendung keinen 500er daraus macht.
 const (
-	retryAttempts = 5 // Versuche insgesamt, der erste eingerechnet
-	retryBackoff  = 10 * time.Millisecond
+	retryAttempts   = 10 // Versuche insgesamt, der erste eingerechnet
+	retryBackoff    = 10 * time.Millisecond
+	retryBackoffMax = 160 * time.Millisecond
 )
 
 // isRetryable erkennt Serialisierungs- und Deadlock-Abbrüche am SQLSTATE
-// des Treiberfehlers, nicht am Text.
+// des Treiberfehlers, nicht am Text. Nur für einen Zugriff auf einen eben
+// gelöschten Index hat YugabyteDB keinen eigenen Code; auch er brach alles ab.
 func isRetryable(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	switch pgErr.Code {
+	case "40001", "40P01":
+		return true
+	case "XX000":
+		return strings.Contains(pgErr.Message, "OBJECT_NOT_FOUND") || strings.Contains(pgErr.Message, "Tablet deleted")
+	}
+	return false
 }
 
 // retryConflicts führt op aus und wiederholt es bei Konfliktabbrüchen mit
@@ -36,7 +48,7 @@ func retryConflicts(ctx context.Context, op func() error) error {
 		if err == nil || !isRetryable(err) || attempt >= retryAttempts {
 			return err
 		}
-		wait := retryBackoff << (attempt - 1)
+		wait := min(retryBackoff<<(attempt-1), retryBackoffMax)
 		wait = wait/2 + rand.N(wait/2+1)
 		select {
 		case <-ctx.Done():
@@ -46,11 +58,11 @@ func retryConflicts(ctx context.Context, op func() error) error {
 	}
 }
 
-// autocommit führt Anweisungen außerhalb einer Transaktion aus und
-// wiederholt Schreibzugriffe bei Konfliktabbrüchen. Eine einzelne Anweisung
-// ist von selbst atomar — die Wiederholung ist daher immer sicher. Lesende
-// Aufrufe laufen unverändert durch: ein Cursor lässt sich nicht
-// wiederaufnehmen.
+// autocommit führt Anweisungen außerhalb einer Transaktion aus und wiederholt
+// sie bei Konfliktabbrüchen. Eine einzelne Anweisung ist von selbst atomar, die
+// Wiederholung daher immer sicher. YugabyteDB bricht unter gleichzeitiger DDL
+// auch Abfragen ab; pgx meldet das vor der ersten Zeile, ein Cursor ist dann
+// noch nicht unterwegs.
 type autocommit struct{ queryer }
 
 func (a autocommit) ExecContext(ctx ctxType, query string, args ...any) (res sql.Result, err error) {
@@ -59,4 +71,21 @@ func (a autocommit) ExecContext(ctx ctxType, query string, args ...any) (res sql
 		return err
 	})
 	return res, err
+}
+
+func (a autocommit) QueryContext(ctx ctxType, query string, args ...any) (rows *sql.Rows, err error) {
+	err = retryConflicts(ctx, func() (err error) {
+		rows, err = a.queryer.QueryContext(ctx, query, args...)
+		return err
+	})
+	return rows, err
+}
+
+// QueryRowContext: den Fehler trägt die Zeile selbst.
+func (a autocommit) QueryRowContext(ctx ctxType, query string, args ...any) (row *sql.Row) {
+	_ = retryConflicts(ctx, func() error {
+		row = a.queryer.QueryRowContext(ctx, query, args...)
+		return row.Err()
+	})
+	return row
 }

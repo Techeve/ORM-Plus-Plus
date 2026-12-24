@@ -61,6 +61,9 @@ DB-Details.
 | `dial.go`, `dial_linux.go`, `dial_other.go` | Fristen für verstummte Server, Wiederholung von Lesezugriffen nach Verbindungsabbruch |
 | `db.go` | `DB`-Struct, `Open`, `Register[T]`, `Migrate` (Erstinstallation/No-op/Upgrade), `Tx`, `Topology`, `Tenants`, `StartWorkers`/`Close` |
 | `schema.go` | DDL-Generierung (CRUD + ES-Read-Model/Events/Snapshots), additiver Diff |
+| `index.go` | `indexSpec`: Indizes als Daten (Tenant voran, Verweise, Eindeutigkeit, Präfix-Schlüssel), Namen, `CREATE INDEX` |
+| `index_sync.go`, `postgres_index.go` | Index-Abgleich nach `Migrate`: Soll gegen Katalog, Tausch im laufenden Betrieb unter der Lease `indexes`, `Health().Indexes` |
+| `prefix.go` | `orm.Prefix` und der Tag `prefix`: Suche nach Wortanfang mit gleichem Ergebnis auf allen Backends |
 | `values.go` | Typ-Konversionen, `scanModelRows[T]` (inkl. Aggregat-Verdrahtung bei ES) |
 | `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |

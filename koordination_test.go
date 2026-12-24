@@ -95,7 +95,7 @@ func TestGleichzeitigeDDLIstSichtbar(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := db.execDDL(bg, step.stmt); err != nil {
+				if err := db.execDDL(bg, db.q(), step.stmt); err != nil {
 					t.Errorf("%s: %v", step.stmt, err)
 					return
 				}

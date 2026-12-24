@@ -49,10 +49,15 @@ list, err := accounts.Query(ctx).
 	All()
 ```
 
-Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `IsNull`,
-`NotNull`, `And`, `Or`, `Not`. Feldnamen sind die **Go-Feldnamen** des Structs;
+Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
+`IsNull`, `NotNull`, `And`, `Or`, `Not`. Feldnamen sind die **Go-Feldnamen** des Structs;
 unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit. Der Tenant-Filter
 (und Geo-Scope) wird **immer** automatisch injiziert.
+
+Für die Suche beim Tippen gibt es `orm.Prefix("Name", text)`: Treffer am
+Wortanfang, ohne Unterscheidung von Groß- und Kleinschreibung. Mit dem Tag
+`orm:"prefix"` trägt ein Index die Suche, solange der Text mit einem
+ASCII-Zeichen beginnt. Teiltreffer in der Mitte bleiben bei `Like`.
 
 Weitere Terminatoren: `All()`, `Iter()` (Cursor-Streaming statt Speicher),
 `First()`, `Count()`, `Exists()`, `UpdateSet(...)`, `Delete()`.
@@ -93,7 +98,7 @@ Event-Appends dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen
 
 **Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
 eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
-Commit), führt `Tx` den Rückruf bis zu fünfmal mit wachsender Wartezeit und
+Commit), führt `Tx` den Rückruf bis zu zehnmal mit wachsender Wartezeit und
 Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
 deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
 gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb

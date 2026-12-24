@@ -46,7 +46,8 @@ and XFS instead of ext4 made no measurable difference.
   to a second of confirmed changes is missing, the database itself stays intact.
   Turn it on only if that is acceptable.
 - **Connections:** on two cores, about 60 connections across all instances were
-  fastest; more slows things down. The rest is better off waiting in the pool.
+  fastest; more slows things down. The rest is better off waiting in the pool. Allow at
+  least two per instance: a rebuild keeps one of them busy.
 
 ## YugabyteDB
 
@@ -92,6 +93,31 @@ instead of 7 ms.
   then only one node works on them.
 - **The built-in connection manager** adds a hop (about 10%). It helps only when
   very many processes hold connections of their own.
+
+## Indexes
+
+ORM++ puts the tenant first in every index, because every query asks for it first.
+Reference columns (`ref`) get an index of their own; otherwise deleting the target
+reads the whole table.
+
+| Query | Before | After |
+|---|---|---|
+| List of one tenant, PostgreSQL, 1 million rows | 48 ms | 2.8 ms |
+| List of one tenant, YugabyteDB, 200,000 rows | 101 ms | 8.9 ms |
+| Delete a target with `ondelete=cascade`, PostgreSQL | 34 ms | 0.1 ms |
+
+- **`index` and `orm.Index`** only for fields you filter or sort by: every index
+  makes writes more expensive, on YugabyteDB by up to 20%.
+- **Order:** first the fields compared with `Eq`, then the field you sort by.
+- **Search as you type:** `prefix` and `orm.Prefix`. On YugabyteDB with 200,000 rows
+  it took 3 ms instead of 236 ms with `Like`.
+
+**Rebuilding while in use.** When the shape of an index changes, ORM++ rebuilds it in
+the background after the start, once no older release is running any more. PostgreSQL
+took three seconds for three indexes on a million rows, with no measurable effect on
+running requests. YugabyteDB took a good minute for four indexes on a table with
+100,000 rows partitioned by region; single requests took up to a second meanwhile.
+Long transactions hold the rebuild up there. `Health().Indexes` shows the state.
 
 ## In code
 

@@ -49,10 +49,15 @@ list, err := accounts.Query(ctx).
 	All()
 ```
 
-Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `IsNull`,
-`NotNull`, `And`, `Or`, `Not`. Field names are the struct's **Go field
+Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
+`IsNull`, `NotNull`, `And`, `Or`, `Not`. Field names are the struct's **Go field
 names**; unknown fields ⇒ error at build time, not at runtime. The tenant
 filter (and geo scope) is **always** injected automatically.
+
+For search-as-you-type there is `orm.Prefix("Name", text)`: matches at the start
+of a value, case-insensitively. With the `orm:"prefix"` tag an index carries the
+search as long as the text starts with an ASCII character. Matches in the middle
+stay with `Like`.
 
 More terminators: `All()`, `Iter()` (cursor streaming instead of memory),
 `First()`, `Count()`, `Exists()`, `UpdateSet(...)`, `Delete()`.
@@ -94,7 +99,7 @@ transaction as CRUD writes.
 
 **Conflicts are retried:** If the database aborts a transaction because of a
 write conflict or deadlock (SQLSTATE `40001`/`40P01`, also at commit), `Tx`
-runs the callback again, up to five attempts with growing back-off and jitter;
+runs the callback again, up to ten attempts with growing back-off and jitter;
 a cancelled context stops immediately. **The callback must therefore be
 idempotent** — mails, external calls or in-memory counters belong after the
 `Tx`, not inside it. Single write statements outside a transaction (`Insert`,

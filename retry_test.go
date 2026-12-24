@@ -19,6 +19,19 @@ import (
 
 func pgFehler(code string) error { return &pgconn.PgError{Code: code, Message: "injiziert"} }
 
+func TestGeloeschterIndexIstWiederholbar(t *testing.T) {
+	t.Parallel()
+	for msg, want := range map[string]bool{
+		"The object 'x.zone_idx' does not exist: OBJECT_NOT_FOUND":                           true,
+		"LookupByIdRpc(tablet: 6997, num_attempts: 1) failed: Tablet deleted: Table deleted": true,
+		"internal error": false,
+	} {
+		if got := isRetryable(&pgconn.PgError{Code: "XX000", Message: msg}); got != want {
+			t.Errorf("%q: %v", msg, got)
+		}
+	}
+}
+
 func TestTxWiederholtBeiSerialisierungsfehler(t *testing.T) {
 	t.Parallel()
 	for _, code := range []string{"40001", "40P01"} {
@@ -47,14 +60,14 @@ func TestTxWiederholtBeiSerialisierungsfehler(t *testing.T) {
 	}
 }
 
-func TestTxGibtNachFuenfVersuchenAuf(t *testing.T) {
+func TestTxGibtNachZehnVersuchenAuf(t *testing.T) {
 	t.Parallel()
 	db, ctx := testDB(t)
 	var calls int
 	err := db.Tx(ctx, func(Tx) error { calls++; return pgFehler("40001") })
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || calls != 5 {
-		t.Fatalf("Tx: err=%v, Aufrufe=%d, erwartet 5 und den Konfliktfehler", err, calls)
+	if !errors.As(err, &pgErr) || calls != 10 {
+		t.Fatalf("Tx: err=%v, Aufrufe=%d, erwartet 10 und den Konfliktfehler", err, calls)
 	}
 }
 
@@ -105,6 +118,25 @@ func (f *fakeExec) ExecContext(context.Context, string, ...any) (sql.Result, err
 		return nil, pgFehler(f.code)
 	}
 	return nil, nil
+}
+
+func (f *fakeExec) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	if f.calls.Add(1) <= f.failures {
+		return nil, pgFehler(f.code)
+	}
+	return nil, nil
+}
+
+func TestAbfrageWiederholtBeiKonflikt(t *testing.T) {
+	t.Parallel()
+	f := &fakeExec{failures: 2, code: "40001"}
+	if _, err := (failover{autocommit{f}}).QueryContext(context.Background(), "SELECT 1"); err != nil || f.calls.Load() != 3 {
+		t.Fatalf("Query: err=%v, Aufrufe=%d, erwartet 3", err, f.calls.Load())
+	}
+	g := &fakeExec{failures: 100, code: "42P01"}
+	if _, err := (failover{autocommit{g}}).QueryContext(context.Background(), "SELECT 1"); err == nil || g.calls.Load() != 1 {
+		t.Fatalf("Query mit Fehler: err=%v, Aufrufe=%d, erwartet 1", err, g.calls.Load())
+	}
 }
 
 func TestEinzelneAnweisungWiederholtBeiKonflikt(t *testing.T) {

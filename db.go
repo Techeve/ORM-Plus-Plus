@@ -39,6 +39,8 @@ type DB struct {
 	regions       map[string]bool // deklarierte Topologie; leer = implizit "local"
 	regionDecls   []RegionDecl    // inkl. Placement — persistiert in ormpp_geo_regions
 	migrated      bool
+	indexes       indexSync
+	indexRetry    time.Duration // Abstand der Versuche des Index-Abgleichs
 
 	// Migration (Phase 3):
 	instanceID    ID
@@ -92,7 +94,19 @@ func (d *DB) qr() queryer {
 	if d.sqlRead != nil {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
-	return dialq{q: failover{d.sql}, dial: d.dial}
+	return dialq{q: failover{autocommit{d.sql}}, dial: d.dial}
+}
+
+// onConn führt fn auf einer festen Verbindung aus, für zusammengehörige DDL: im
+// Verbund verteilt der Pool die Anweisungen auf Knoten, und ein Knoten kennt die
+// DDL eines anderen erst nach einem Moment.
+func (d *DB) onConn(ctx context.Context, fn func(q queryer) error) error {
+	conn, err := d.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return fn(dialq{q: autocommit{conn}, dial: d.dial})
 }
 
 // readQ wählt den richtigen Lese-Queryer für ein Handle.
@@ -182,6 +196,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
 		beatEvery:     heartbeatEvery,
+		indexRetry:    indexRetryIn,
 	}
 	d.tenants = newTenantRegistry(d)
 	return d, nil
@@ -190,6 +205,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 // Close stoppt die Worker, meldet die Instanz im Register ab (Leases werden
 // freigegeben) und schließt den Verbindungspool.
 func (d *DB) Close() error {
+	d.stopIndexSync()
 	if d.workerCancel != nil {
 		d.workerCancel()
 		d.workerWG.Wait()
@@ -395,7 +411,7 @@ func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 //
 // Bricht die Datenbank die Transaktion wegen eines Schreibkonflikts oder
 // Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
-// fünfmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
+// zehnmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
 // außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
 // gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {
@@ -513,6 +529,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkIntegrityKey(); err != nil {
 		return err
 	}
+	d.stopIndexSync()
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
 	}
@@ -597,7 +614,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	// App-Schema-Version nicht. Idempotent, No-op wenn alles da ist.
 	for _, m := range d.reg.ordered {
 		if m.kind == kindEventSourced {
-			if err := d.ensureESTables(ctx, m); err != nil {
+			// Wiederholbar: YugabyteDB bricht auch Katalogabfragen ab, während
+			// eine andere Instanz Indizes baut.
+			if err := retryConflicts(ctx, func() error { return d.ensureESTables(ctx, m) }); err != nil {
 				return err
 			}
 		}
@@ -628,7 +647,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	d.migrated = true
-	return nil
+	return d.startIndexSync(ctx)
 }
 
 // execDDL fuehrt eine Schema-Anweisung aus und wiederholt sie bei einem
@@ -647,16 +666,16 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 // Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
 // Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
 // legt diese das Objekt an.
-func (d *DB) execDDL(ctx context.Context, stmt string) error {
+func (d *DB) execDDL(ctx context.Context, q queryer, stmt string) error {
 	deadline := time.Now().Add(ddlVisibleTimeout)
 	for conflicts := 0; ; {
-		_, err := d.q().ExecContext(ctx, stmt)
+		_, err := q.ExecContext(ctx, stmt)
 		if err == nil {
 			return nil
 		}
 		pause := ddlVisiblePoll
 		if alreadyApplied(stmt, err) {
-			visible, readErr := d.ddlVisible(stmt)
+			visible, readErr := d.ddlVisible(q, stmt)
 			if visible {
 				return nil
 			}
@@ -689,13 +708,15 @@ const (
 )
 
 var (
+	tablespaceSet   = regexp.MustCompile(`^\s*SET LOCAL default_tablespace = '(?:[^']|'')*';\s*`)
 	createTableStmt = regexp.MustCompile(`^\s*CREATE TABLE (?:IF NOT EXISTS )?"?([^"\s(]+)`)
 	addColumnStmt   = regexp.MustCompile(`^\s*ALTER TABLE "?([^"\s]+)"? ADD COLUMN "?([^"\s]+)`)
 )
 
 // ddlVisible prüft, ob diese Instanz die angelegte Tabelle bzw. Spalte sieht.
 // Andere Objekte (Indizes, Trigger) liest niemand gleich danach.
-func (d *DB) ddlVisible(stmt string) (bool, error) {
+func (d *DB) ddlVisible(q queryer, stmt string) (bool, error) {
+	stmt = ddlBody(stmt)
 	m := createTableStmt.FindStringSubmatch(stmt)
 	if m == nil {
 		m = addColumnStmt.FindStringSubmatch(stmt)
@@ -708,16 +729,20 @@ func (d *DB) ddlVisible(stmt string) (bool, error) {
 			return true, nil // im Katalog gekürzt, unter diesem Namen nicht auffindbar
 		}
 	}
-	cols, err := d.dial.tableColumns(d.q(), m[1])
+	cols, err := d.dial.tableColumns(q, m[1])
 	if len(m) == 2 {
 		return len(cols) > 0, err
 	}
 	return slices.Contains(cols, m[2]), err
 }
 
+// ddlBody ist die Anweisung ohne die Tablespace-Vorgabe davor.
+func ddlBody(stmt string) string { return tablespaceSet.ReplaceAllString(stmt, "") }
+
 // alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
 // ausgeführt hat.
 func alreadyApplied(stmt string, err error) bool {
+	stmt = ddlBody(stmt)
 	msg := err.Error()
 	if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") {
 		return strings.Contains(msg, "already exists")
@@ -843,7 +868,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		)`,
 	}
 	for _, s := range stmts {
-		if err := d.execDDL(ctx, s); err != nil {
+		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 		}
 	}
@@ -862,7 +887,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		if slices.Contains(cols, c.column) {
 			continue
 		}
-		if err := d.execDDL(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
 			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}

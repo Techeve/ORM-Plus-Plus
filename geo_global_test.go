@@ -270,9 +270,9 @@ func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
 	db, _ := globalTestDB(t, newTestStore(t), true, 1)
 	m := db.reg.models[reflect.TypeFor[GeoFirma]()]
 	stmts := map[string]string{}
-	for _, stmt := range indexStmts(m, false) {
-		if g := indexNameRE.FindStringSubmatch(stmt); g != nil && strings.Contains(stmt, "UNIQUE") {
-			stmts[g[1]] = stmt
+	for _, ix := range modelIndexes(m, false) {
+		if ix.unique {
+			stmts[ix.name] = ix.createSQL(db.dial)
 		}
 	}
 	if len(stmts) != 1 {
@@ -288,12 +288,12 @@ func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
 		if _, err := db.q().ExecContext(bg, concurrent); err == nil {
 			t.Fatal("Indexaufbau trotz Dublette erfolgreich")
 		}
-		if bad, err := db.unusableIndexes(m, stmts); err != nil || len(bad) != 1 {
+		if bad, err := db.unusableIndexes(db.q(), m, stmts); err != nil || len(bad) != 1 {
 			t.Fatalf("Vorbedingung: ungültiger Index erwartet, %v (%v)", bad, err)
 		}
 		mustExec(t, db, `DELETE FROM "geo_firma" WHERE "id" = (SELECT min("id") FROM "geo_firma")`)
 	}
-	if err := db.ensureDeclaredIndexes(bg, m); err != nil {
+	if err := db.ensureDeclaredIndexes(bg, db.q(), m); err != nil {
 		t.Fatalf("ensureDeclaredIndexes: %v", err)
 	}
 }

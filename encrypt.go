@@ -164,7 +164,7 @@ func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) err
 			return err
 		}
 		for _, stmt := range stmts {
-			if err := d.execDDL(ctx, stmt); err != nil {
+			if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 				return fmt.Errorf("orm: %s.%s auf Binärtyp bringen: %w", ce.m.table, f.column, err)
 			}
 		}

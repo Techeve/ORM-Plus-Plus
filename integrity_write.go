@@ -302,7 +302,8 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			}
 			return err
 		})
-		if done || err != nil {
+		// Wer den Wettlauf ohne Sperre immer wieder verliert, stellt sich an der Sperre an.
+		if done || err != nil && !isRetryable(err) {
 			return err
 		}
 	}

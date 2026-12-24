@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -54,12 +55,36 @@ func TestPlacementSchliesstColocationAus(t *testing.T) {
 		"postgres": ` TABLESPACE "ts_eu"`,
 	} {
 		d := pgDialect{n: dialect}
+		// Die Vorgabe davor legt die Indizes der Partition in dieselbe Region.
+		const prefix = `SET LOCAL default_tablespace = 'ts_eu'; `
 		stmts := d.partitionSQL("note", regions)
-		if len(stmts) != 3 || !strings.HasSuffix(stmts[1], "('eu')"+want) || strings.Contains(stmts[2], "TABLESPACE") {
+		if len(stmts) != 3 || !strings.HasPrefix(stmts[1], prefix+"CREATE TABLE ") ||
+			!strings.HasSuffix(stmts[1], "('eu')"+want) ||
+			strings.Contains(stmts[0]+stmts[2], "SET LOCAL") || strings.Contains(stmts[2], "TABLESPACE") {
 			t.Errorf("%s: %q", dialect, stmts)
 		}
-		if adopt := d.adoptRegionSQL("note", []string{"id"}, regions[0])[0]; !strings.HasSuffix(adopt, want) {
-			t.Errorf("%s: %q", dialect, adopt)
+		adopt := d.adoptRegionSQL("note", []string{"id"}, regions[0])
+		if !strings.HasSuffix(adopt[0], want) {
+			t.Errorf("%s: %q", dialect, adopt[0])
 		}
+		if attach := adopt[5]; !strings.HasPrefix(attach, prefix+`ALTER TABLE "note" ATTACH PARTITION`) {
+			t.Errorf("%s: %q", dialect, attach)
+		}
+		if frei := d.adoptRegionSQL("note", []string{"id"}, regions[1]); strings.Contains(strings.Join(frei, " "), "SET LOCAL") {
+			t.Errorf("%s: %q", dialect, frei)
+		}
+	}
+}
+
+// Eine gleichzeitig startende Instanz war schneller: auch mit der Vorgabe
+// davor gilt "existiert bereits" als erledigt.
+func TestVorgabeVorDDLWirdUeberlesen(t *testing.T) {
+	t.Parallel()
+	stmt := pgDialect{n: "postgres"}.partitionSQL("note", []regionPlacement{{name: "eu", placement: "ts's;"}})[1]
+	if !alreadyApplied(stmt, errors.New(`relation "note_geo_eu" already exists`)) {
+		t.Errorf("alreadyApplied(%q) = false", stmt)
+	}
+	if g := createTableStmt.FindStringSubmatch(ddlBody(stmt)); g == nil || g[1] != "note_geo_eu" {
+		t.Errorf("Tabelle in %q nicht erkannt: %v", stmt, g)
 	}
 }

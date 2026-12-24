@@ -67,7 +67,7 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		if _, ok := parts[geoDefaultRegion]; !ok || len(parts) != 1 {
 			t.Fatalf("vor der Topologie erwartet: nur die DEFAULT-Partition, ist: %v", parts)
 		}
-		if n, err := db.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 2 {
+		if n, err := db.countGeoRows(bg, db.q(), "ticket_events_geo_default", "local"); err != nil || n != 2 {
 			t.Fatalf("Zeilen in der DEFAULT-Partition = %d (%v)", n, err)
 		}
 	}
@@ -90,10 +90,10 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		}
 		// Die zwei Altzeilen tragen geo='local' und müssen aus der
 		// DEFAULT-Partition in die local-Partition umgezogen sein.
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 0 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_default", "local"); err != nil || n != 0 {
 			t.Fatalf("DEFAULT-Partition hält noch %d local-Zeilen (%v)", n, err)
 		}
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_local", "local"); err != nil || n != 2 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_local", "local"); err != nil || n != 2 {
 			t.Fatalf("local-Partition hält %d Zeilen, erwartet 2 (%v)", n, err)
 		}
 	}
@@ -437,6 +437,27 @@ func TestRemoveRegion(t *testing.T) {
 	}
 }
 
+// placementRegions liest die Regionen samt Tablespace aus ORMPP_TEST_PLACEMENTS.
+func placementRegions(t *testing.T) []RegionDecl {
+	t.Helper()
+	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
+	if spec == "" {
+		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
+	}
+	var regionen []RegionDecl
+	for _, teil := range strings.Split(spec, ",") {
+		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
+		if !ok {
+			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
+		}
+		regionen = append(regionen, Region(r, Placement(ts)))
+	}
+	if len(regionen) < 2 {
+		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	}
+	return regionen
+}
+
 // TestGeoResidenzPhysisch ist der eigentliche Nachweis: er misst nicht den
 // Spaltenwert, sondern wo die Tablets liegen. Er braucht einen echten
 // Mehr-Knoten-Cluster mit mindestens zwei Platzierungen und zwei
@@ -448,23 +469,11 @@ func TestRemoveRegion(t *testing.T) {
 // Aufbau des Clusters und der Tablespaces: docker-compose.geo.yml.
 func TestGeoResidenzPhysisch(t *testing.T) {
 	t.Parallel()
-	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
-	if spec == "" {
-		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
-	}
 	bg := context.Background()
-	var regionen []RegionDecl
+	regionen := placementRegions(t)
 	var namen []string
-	for _, teil := range strings.Split(spec, ",") {
-		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
-		if !ok {
-			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
-		}
-		regionen = append(regionen, Region(r, Placement(ts)))
-		namen = append(namen, r)
-	}
-	if len(regionen) < 2 {
-		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	for _, r := range regionen {
+		namen = append(namen, r.name)
 	}
 	db, ctx := geoTestDB(t, newTestStore(t), regionen...)
 	if !partitioniert(db) {
@@ -611,10 +620,10 @@ func TestCRUDGeoPartitioniert(t *testing.T) {
 
 	if partitioniert(db) {
 		// Die Zeilen liegen physisch in den Partitionen ihrer Region.
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
 			t.Fatalf("eu-Partition: %d Zeilen (%v)", n, err)
 		}
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_na", "na"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_na", "na"); err != nil || n != 1 {
 			t.Fatalf("na-Partition: %d Zeilen (%v)", n, err)
 		}
 	}
