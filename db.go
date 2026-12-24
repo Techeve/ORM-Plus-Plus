@@ -614,7 +614,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	// App-Schema-Version nicht. Idempotent, No-op wenn alles da ist.
 	for _, m := range d.reg.ordered {
 		if m.kind == kindEventSourced {
-			if err := d.ensureESTables(ctx, m); err != nil {
+			// Wiederholbar: YugabyteDB bricht auch Katalogabfragen ab, während
+			// eine andere Instanz Indizes baut.
+			if err := retryConflicts(ctx, func() error { return d.ensureESTables(ctx, m) }); err != nil {
 				return err
 			}
 		}
@@ -664,16 +666,16 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 // Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
 // Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
 // legt diese das Objekt an.
-func (d *DB) execDDL(ctx context.Context, stmt string) error {
+func (d *DB) execDDL(ctx context.Context, q queryer, stmt string) error {
 	deadline := time.Now().Add(ddlVisibleTimeout)
 	for conflicts := 0; ; {
-		_, err := d.q().ExecContext(ctx, stmt)
+		_, err := q.ExecContext(ctx, stmt)
 		if err == nil {
 			return nil
 		}
 		pause := ddlVisiblePoll
 		if alreadyApplied(stmt, err) {
-			visible, readErr := d.ddlVisible(stmt)
+			visible, readErr := d.ddlVisible(q, stmt)
 			if visible {
 				return nil
 			}
@@ -713,7 +715,7 @@ var (
 
 // ddlVisible prüft, ob diese Instanz die angelegte Tabelle bzw. Spalte sieht.
 // Andere Objekte (Indizes, Trigger) liest niemand gleich danach.
-func (d *DB) ddlVisible(stmt string) (bool, error) {
+func (d *DB) ddlVisible(q queryer, stmt string) (bool, error) {
 	stmt = ddlBody(stmt)
 	m := createTableStmt.FindStringSubmatch(stmt)
 	if m == nil {
@@ -727,7 +729,7 @@ func (d *DB) ddlVisible(stmt string) (bool, error) {
 			return true, nil // im Katalog gekürzt, unter diesem Namen nicht auffindbar
 		}
 	}
-	cols, err := d.dial.tableColumns(d.q(), m[1])
+	cols, err := d.dial.tableColumns(q, m[1])
 	if len(m) == 2 {
 		return len(cols) > 0, err
 	}
@@ -866,7 +868,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		)`,
 	}
 	for _, s := range stmts {
-		if err := d.execDDL(ctx, s); err != nil {
+		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 		}
 	}
@@ -885,7 +887,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		if slices.Contains(cols, c.column) {
 			continue
 		}
-		if err := d.execDDL(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
 			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}

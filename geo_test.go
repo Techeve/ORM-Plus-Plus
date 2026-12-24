@@ -67,7 +67,7 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		if _, ok := parts[geoDefaultRegion]; !ok || len(parts) != 1 {
 			t.Fatalf("vor der Topologie erwartet: nur die DEFAULT-Partition, ist: %v", parts)
 		}
-		if n, err := db.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 2 {
+		if n, err := db.countGeoRows(bg, db.q(), "ticket_events_geo_default", "local"); err != nil || n != 2 {
 			t.Fatalf("Zeilen in der DEFAULT-Partition = %d (%v)", n, err)
 		}
 	}
@@ -90,10 +90,10 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		}
 		// Die zwei Altzeilen tragen geo='local' und müssen aus der
 		// DEFAULT-Partition in die local-Partition umgezogen sein.
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 0 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_default", "local"); err != nil || n != 0 {
 			t.Fatalf("DEFAULT-Partition hält noch %d local-Zeilen (%v)", n, err)
 		}
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_local", "local"); err != nil || n != 2 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_local", "local"); err != nil || n != 2 {
 			t.Fatalf("local-Partition hält %d Zeilen, erwartet 2 (%v)", n, err)
 		}
 	}
@@ -620,10 +620,10 @@ func TestCRUDGeoPartitioniert(t *testing.T) {
 
 	if partitioniert(db) {
 		// Die Zeilen liegen physisch in den Partitionen ihrer Region.
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
 			t.Fatalf("eu-Partition: %d Zeilen (%v)", n, err)
 		}
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_na", "na"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_na", "na"); err != nil || n != 1 {
 			t.Fatalf("na-Partition: %d Zeilen (%v)", n, err)
 		}
 	}

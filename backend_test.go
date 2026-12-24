@@ -63,7 +63,13 @@ func newTestStore(t testing.TB) func() Driver {
 			t.Fatalf("Schema anlegen: %v", err)
 		}
 		t.Cleanup(func() {
-			_, _ = admin.Exec(fmt.Sprintf("DROP SCHEMA %q CASCADE", schema))
+			// Liegengebliebene Schemas belegen auf YugabyteDB Tablets.
+			for attempt := 0; attempt < 8; attempt++ {
+				if _, err = admin.Exec(fmt.Sprintf("DROP SCHEMA %q CASCADE", schema)); err == nil || !isTransientConflict(err) {
+					break
+				}
+				time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+			}
 			_ = admin.Close()
 		})
 		sep := "?"

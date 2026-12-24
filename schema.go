@@ -29,7 +29,7 @@ func (d *DB) applySchema(ctx context.Context) error {
 				}
 			}
 			for _, stmt := range createTableSQL(d, m) {
-				if err := d.execDDL(ctx, stmt); err != nil {
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 					return fmt.Errorf("orm: %s anlegen: %w (%s)", m.table, err, stmt)
 				}
 			}
@@ -45,14 +45,14 @@ func (d *DB) applySchema(ctx context.Context) error {
 						ddl = esColumnDDL(d.dial, f)
 					}
 					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, ddl)
-					if err := d.execDDL(ctx, stmt); err != nil {
+					if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 						return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, f.column, err)
 					}
 				}
 			}
 			if m.opts.verified && !have[rowMACColumn] {
 				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, rowMACColumn, d.dial.columnType(kBlob))
-				if err := d.execDDL(ctx, stmt); err != nil {
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 					return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, rowMACColumn, err)
 				}
 			}
@@ -66,7 +66,7 @@ func (d *DB) applySchema(ctx context.Context) error {
 				lc := f.lookupColumn()
 				if !have[lc] {
 					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, lc, d.dial.columnType(kBlob))
-					if err := d.execDDL(ctx, stmt); err != nil {
+					if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
 					}
 				}
@@ -111,7 +111,7 @@ func (d *DB) ensureESTables(ctx context.Context, m *model) error {
 			continue
 		}
 		for _, stmt := range stmts {
-			if err := d.execDDL(ctx, stmt); err != nil {
+			if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 				return fmt.Errorf("orm: %s anlegen: %w (%s)", table, err, stmt)
 			}
 		}
@@ -146,7 +146,7 @@ func (d *DB) ensureSnapshotGeo(ctx context.Context, m *model) error {
 			sn, esEventsTable(m), sn),
 	}
 	for _, s := range stmts {
-		if err := d.execDDL(ctx, s); err != nil {
+		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: %s um geo ergänzen: %w", sn, err)
 		}
 	}

@@ -277,7 +277,7 @@ func TestIndexInDerRegion(t *testing.T) {
 	// Eine zusätzliche Region und eine, die Zeilen aus der DEFAULT-Partition übernimmt.
 	db2, _ := regionTestDB(t, store, regions[0], regions[1], Region("local", Placement(regions[1].placement)))
 	for _, table := range []string{"geo_firma", "geo_vertrag", "ticket_events"} {
-		if n, err := db2.countGeoRows(context.Background(), geoPartName(table, "local"), "local"); err != nil || n != 1 {
+		if n, err := db2.countGeoRows(context.Background(), db2.q(), geoPartName(table, "local"), "local"); err != nil || n != 1 {
 			t.Fatalf("%s: %d Zeilen in der local-Partition (%v)", table, n, err)
 		}
 	}
