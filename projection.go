@@ -373,9 +373,10 @@ func (d *DB) projectRegionBatch(ctx context.Context, m *model, consumer, geo str
 	if m.tenanted() {
 		sel = `"aggregate_id", "tenant_id", "seq"`
 	}
-	query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq LIMIT %d`,
-		sel, esEventsTable(m), projectBatch)
-	rows, err := d.qr().QueryContext(ctx, query, geo, cp.seq)
+	inGeo, args := d.geoIs(geo, nil)
+	query := fmt.Sprintf(`SELECT %s FROM %q WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
+		sel, esEventsTable(m), inGeo, projectBatch)
+	rows, err := d.qr().QueryContext(ctx, query, append(args, cp.seq)...)
 	if err != nil {
 		return false, err
 	}
@@ -697,9 +698,10 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 		}
 		// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
 		// archivierte Events erneut ein.
-		query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ? ORDER BY seq LIMIT 500`,
-			esEventSelect(m), esEventsFrom(m, true))
-		batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp.seq})
+		inGeo, args := d.geoIs(geo, nil)
+		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ? ORDER BY seq LIMIT 500`,
+			esEventSelect(m), esEventsFrom(m, true), inGeo)
+		batch, err := fetchEventRows(ctx, d.qr(), m, query, append(args, cp.seq))
 		if err != nil || len(batch) == 0 {
 			return err
 		}

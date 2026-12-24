@@ -49,7 +49,9 @@ unique checks, and for event sourcing `Load`, `Refresh`, `AtVersion`,
 `History`, `Stream`/`Watch` and `Append`. The query carries
 `geo = '<home>'`, so Postgres/YugabyteDB read that partition only. If an
 unrelated region goes down, the tenant's queries stay as fast as before —
-without pruning, every query without a region filter runs into the timeout.
+without pruning, every query without a region filter runs into the timeout. A
+lock on another region's partition, for instance during maintenance, does not
+hold them up either.
 
 Consequence: **a tenant's rows belong in the home region of the context.** A
 record that lives elsewhere (via `SetGeo`, or written under another `WithGeo`)

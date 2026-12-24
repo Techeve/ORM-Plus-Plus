@@ -360,7 +360,18 @@ func (d *DB) scopeToHome(ctx context.Context, m *model, query string, args []any
 	if !ok {
 		return query, args
 	}
-	return query + ` AND "geo" = ?`, append(args[:len(args):len(args)], geo)
+	cond, args := d.geoIs(geo, args[:len(args):len(args)])
+	return query + ` AND ` + cond, args
+}
+
+// geoIs ist die Bedingung auf eine Region. Mit Topologie steht sie als fester Wert
+// in der Abfrage: Als Parameter bezöge PostgreSQL beim Planen jede Partition ein
+// und wartete auf eine Sperre, die eine fremde Region gerade hält.
+func (d *DB) geoIs(geo string, args []any) (string, []any) {
+	if len(d.regions) == 0 {
+		return `"geo" = ?`, append(args, geo)
+	}
+	return `"geo" = ` + sqlLit(geo), args
 }
 
 // defaultGeo liefert das Daten-Geo, wenn keins im Context steht.

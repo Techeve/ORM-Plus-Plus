@@ -156,8 +156,9 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 	for _, j := range jobs {
 		events, states = append(events, j.events...), append(states, j.state)
 	}
-	query := d.appendSQL(m)
-	args := append(append([]any{geo}, columnArrays(events)...), columnArrays(states)...)
+	inGeo, args := d.geoIs(geo, nil)
+	query := d.appendSQL(m, inGeo)
+	args = append(append(args, columnArrays(events)...), columnArrays(states)...)
 
 	var top int64
 	for attempt := 1; ; attempt++ {
@@ -184,16 +185,16 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 
 // appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger
 // Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran.
-func (d *DB) appendSQL(m *model) string {
+func (d *DB) appendSQL(m *model, inGeo string) string {
 	logCols, logKinds := logColumns(m)
 	stateCols, stateKinds := readModelColumns(m)
-	return fmt.Sprintf(`WITH pos AS (SELECT COALESCE(MAX(seq), 0) AS top FROM %[1]q WHERE geo = ?),
+	return fmt.Sprintf(`WITH pos AS (SELECT COALESCE(MAX(seq), 0) AS top FROM %[1]q WHERE %[8]s),
 log AS (INSERT INTO %[1]q (%[2]s, seq)
 	SELECT %[2]s, pos.top + n FROM pos, %[3]s WITH ORDINALITY AS e(%[2]s, n)),
 state AS (INSERT INTO %[4]q (%[5]s) SELECT * FROM %[6]s%[7]s)
 SELECT top FROM pos`,
 		esEventsTable(m), strings.Join(logCols, ", "), d.dial.unnest(logKinds),
-		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols))
+		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols), inGeo)
 }
 
 // logColumns sind die Spalten eines Events ohne die Geo-Sequenz.
