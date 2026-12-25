@@ -172,11 +172,14 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
   archive and read model together, otherwise geo pinning would break.
 - On partitioned backends the rows move **physically** into the target
   region's partition.
-- Moved events get fresh `seq` values at the tail of the target region (the geo
-  sequence is monotonic per region). Projections there re-apply them as
-  latecomers — at-least-once, idempotent.
+- Moved events, archived ones included, get fresh `seq` values at the tail of
+  the target region (the geo sequence is monotonic per region). Projections
+  there re-apply them as latecomers — at-least-once, idempotent.
 - `MoveTenant` runs in batches and is idempotent: after an abort, calling it
   again resumes.
+- A move runs alongside workers and appends. Switch the home context
+  (`WithGeo`) only after it has returned: until then, access in the target
+  region finds an aggregate not at all or only partly.
 
 ## Geo modes per model
 

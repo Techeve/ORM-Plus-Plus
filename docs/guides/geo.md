@@ -176,11 +176,14 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
   Archiv und Read-Model gemeinsam, sonst risse das Geo-Pinning.
 - Auf partitionierten Backends wandern die Zeilen dabei **physisch** in die
   Partition der Zielregion.
-- Umgezogene Events bekommen neue `seq`-Werte am Ende der Zielregion (die
-  Geo-Sequenz ist pro Region monoton). Projektionen dort wenden sie als
-  Nachzügler erneut an — at-least-once, idempotent.
+- Umgezogene Events, auch archivierte, bekommen neue `seq`-Werte am Ende der
+  Zielregion (die Geo-Sequenz ist pro Region monoton). Projektionen dort wenden
+  sie als Nachzügler erneut an — at-least-once, idempotent.
 - `MoveTenant` läuft batchweise und ist idempotent: nach einem Abbruch setzt
   ein erneuter Aufruf ihn fort.
+- Der Umzug läuft neben Workern und Appends. Den Heimat-Kontext (`WithGeo`)
+  erst umstellen, wenn er zurück ist: Vorher findet ein Zugriff in der
+  Zielregion ein Aggregat noch nicht oder nur zum Teil.
 
 ## Geo-Modi je Modell
 

@@ -387,6 +387,7 @@ func (a *Aggregate) adopt(fresh reflect.Value) {
 type pendingAppend struct {
 	tenant  ID
 	geo     string // aus dem Context, nach checkTop das Heimat-Geo des Aggregats
+	top     int64  // Log-Spitze nach checkTop, 0 bei einem neuen Aggregat
 	now     time.Time
 	events  []stagedEvent
 	applied bool  // Apply lief: der Zustand im Speicher ist dem Log voraus
@@ -422,11 +423,15 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 	return sts, nil
 }
 
+// errHomeMoved: Das Aggregat ist während des Appends umgezogen.
+var errHomeMoved = fmt.Errorf("orm: Aggregat ist umgezogen: %w", ErrVersionConflict)
+
 // checkTop prüft optimistisch gegen die Log-Spitze: Liegt sie über der
 // geladenen Version, war jemand schneller. Kleiner darf sie sein (Events vor dem
 // Snapshot archiviert); Duplikate verhindert der Primärschlüssel. Das Geo klebt
 // ab dem ersten Event am Aggregat, unabhängig vom Context.
 func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) error {
+	p.top = 0
 	top, found, err := a.logTop(ctx, q)
 	if err != nil || !found {
 		return err
@@ -438,7 +443,7 @@ func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) e
 	if top.version > a.version {
 		return ErrVersionConflict
 	}
-	p.geo = top.geo
+	p.geo, p.top = top.geo, top.version
 	return nil
 }
 
@@ -479,11 +484,27 @@ func (a *Aggregate) stateRow(p *pendingAppend) ([]any, error) {
 
 // queueAppend überlässt das Schreiben der Warteschlange der Region.
 func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
-	d, m := a.rt.h.db(), a.rt.m
+	d := a.rt.h.db()
 	if err := a.checkTop(ctx, d.qr(), p); err != nil {
 		return err
 	}
-	job := &appendJob{aggregate: a.id.String(), done: make(chan struct{})}
+	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	for attempt := 1; ; attempt++ {
+		err := a.enqueue(ctx, p)
+		if attempt > appendRetries || !errors.Is(err, errHomeMoved) {
+			return err
+		}
+		if err := a.checkTop(ctx, d.qr(), p); err != nil { // die neue Region
+			return err
+		}
+	}
+}
+
+// enqueue reiht den angewandten Append in seiner Region ein und wartet.
+func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
+	job := &appendJob{aggregate: a.id.String(), top: p.top, done: make(chan struct{})}
 	for i := range p.events {
 		row, err := a.logRow(p, i)
 		if err != nil {
@@ -491,14 +512,11 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 		}
 		job.events = append(job.events, row)
 	}
-	err := a.applyStaged(p)
-	if err != nil {
-		return err
-	}
+	var err error
 	if job.state, err = a.stateRow(p); err != nil {
 		return err
 	}
-	if err := d.appendQueue(m, p.geo).submit(ctx, job); err != nil {
+	if err := a.rt.h.db().appendQueue(a.rt.m, p.geo).submit(ctx, job); err != nil {
 		return err
 	}
 	p.lastSeq = job.lastSeq
@@ -526,12 +544,7 @@ func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 // writeAppend schreibt in der laufenden Transaktion.
 func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend) error {
 	d, m := a.rt.h.db(), a.rt.m
-	if err := a.checkTop(ctx, q, p); err != nil {
-		return err
-	}
-	// Erst sperren, dann die Geo-Sequenz lesen: In der Zwischenzeit kann ein
-	// anderer Append committet haben.
-	if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
+	if err := a.lockHome(ctx, q, p); err != nil {
 		return err
 	}
 	last, err := d.lastGeoSeq(ctx, q, m, p.geo)
@@ -558,6 +571,26 @@ func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend
 		return err
 	}
 	return d.upsertReadModelRow(ctx, q, m, state)
+}
+
+// lockHome bestimmt die Region des Aggregats und sperrt sie. Erst sperren, dann
+// lesen: In der Zwischenzeit kann ein anderer Append committet oder ein Umzug
+// das Aggregat verlegt haben.
+func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	for range appendRetries {
+		if err := a.checkTop(ctx, q, p); err != nil {
+			return err
+		}
+		if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
+			return err
+		}
+		held, err := d.holdHome(ctx, q, m, a.id.String(), p.top, p.geo)
+		if err != nil || held {
+			return err
+		}
+	}
+	return errHomeMoved
 }
 
 // lastGeoSeq liest die letzte Geo-Sequenz einer Region.
