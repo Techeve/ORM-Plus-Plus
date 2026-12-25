@@ -100,7 +100,9 @@ for ev, err := range zone.History(ctx) {  // Event-Strom (Audit) als CloudEvents
 
 **`OnEvent` — der verlässliche Pfad.** Persistent, at-least-once,
 checkpointed, lease-koordiniert, rebuildfähig — für abgeleitete Read-Views,
-Such-Indizes, Benachrichtigungs-Fanout. Handler müssen **idempotent** sein.
+Such-Indizes, Benachrichtigungs-Fanout. Handler müssen **idempotent** sein und
+gleichzeitige Aufrufe vertragen: Mit mehreren Regionen stellt jede ihre Events für
+sich zu, der Reihe nach nur innerhalb der Region.
 
 ```go
 orm.OnEvent[DNSZone](db, "zone.*",

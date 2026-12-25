@@ -207,7 +207,7 @@ func TestProjectionTenantIsolation(t *testing.T) {
 	}
 
 	// Synchron projizieren (ohne Worker).
-	if err := db.processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
 
@@ -234,7 +234,7 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 		}
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.maybeSnapshot(context.Background(), m); err != nil {
+	if err := db.maybeSnapshot(context.Background(), m, ""); err != nil {
 		t.Fatalf("maybeSnapshot: %v", err)
 	}
 
@@ -265,7 +265,7 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 		if _, err := loaded.Append(ctx, NoteAdded{Note: fmt.Sprintf("m%d", i)}); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
-		if err := db.maybeSnapshot(context.Background(), m); err != nil {
+		if err := db.maybeSnapshot(context.Background(), m, ""); err != nil {
 			t.Fatalf("maybeSnapshot: %v", err)
 		}
 	}
@@ -346,7 +346,7 @@ func TestOnEventReactorAndRebuildView(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 	// Synchron verarbeiten (ohne Worker-Timing).
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 
 	mu.Lock()
 	if deliveries != 2 || len(seen) != 2 {
@@ -375,7 +375,7 @@ func TestRebuildProjection(t *testing.T) {
 	if _, err := tk.Append(ctx, TicketOpened{Title: "Rebuild"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := db.processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
 	// Read-Model absichtlich zerstören.
@@ -603,16 +603,16 @@ func TestArchiverMovesOldEventsTransparently(t *testing.T) {
 			t.Fatalf("Append %d: %v", i, err)
 		}
 		// Snapshots entstehen bei 6 und 12 (SnapshotEvery(6)).
-		if err := db.maybeSnapshot(bg, db.reg.byName["Ticket"]); err != nil {
+		if err := db.maybeSnapshot(bg, db.reg.byName["Ticket"], ""); err != nil {
 			t.Fatalf("maybeSnapshot: %v", err)
 		}
 	}
 	m := db.reg.byName["Ticket"]
 	// Projektion vorziehen (Archiv-Grenze ist auch der Projektions-Checkpoint).
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
-	if err := db.maybeArchive(bg, m); err != nil {
+	if err := db.maybeArchive(bg, m, ""); err != nil {
 		t.Fatalf("maybeArchive: %v", err)
 	}
 
@@ -732,7 +732,7 @@ func TestWorkerLeaseCoordination(t *testing.T) {
 	if ok, err := db1.acquireLease(bg, "worker:es:ticket", time.Hour); err != nil || !ok {
 		t.Fatalf("acquireLease: %v/%v", ok, err)
 	}
-	db2.processOnce(bg)
+	db2.newRegionWorker("").processOnce(bg)
 	cp, err := getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 0 {
 		t.Fatalf("Instanz 2 hat trotz fremder Lease projiziert: cp=%d (%v)", cp, err)
@@ -740,7 +740,7 @@ func TestWorkerLeaseCoordination(t *testing.T) {
 	// Lease frei ⇒ Instanz 2 übernimmt.
 	db1.releaseLease(bg, "worker:es:ticket")
 	clear(db2.leaseRetry) // die Wartezeit nach dem Fehlversuch überspringen
-	db2.processOnce(bg)
+	db2.newRegionWorker("").processOnce(bg)
 	cp, err = getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 1 {
 		t.Fatalf("Übernahme nach Freigabe fehlgeschlagen: cp=%d (%v)", cp, err)
@@ -942,7 +942,7 @@ func TestReconcileProjection(t *testing.T) {
 	}
 
 	m := db.reg.models[reflect.TypeFor[Ticket]()]
-	if err := db.reconcileProjection(ctx, m); err != nil {
+	if err := db.reconcileProjection(ctx, m, ""); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	if _, err := Query[Ticket](db, ctx).Where(Eq("Title", "verloren")).First(); err != nil {

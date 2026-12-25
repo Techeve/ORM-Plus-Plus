@@ -111,7 +111,7 @@ func TestReaktorNachArchivierung(t *testing.T) {
 	if err := db.Tenants().Archive(bg, a.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processReactor(bg, db.reactors[0]); err != nil {
+	if err := db.newRegionWorker("").processReactor(bg, db.reactors[0]); err != nil {
 		t.Fatalf("Reaktor: %v", err)
 	}
 	if got, err := repo.Get(ctxA, x.ID); err != nil || got.Name != "erledigt" {

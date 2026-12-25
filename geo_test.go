@@ -5,9 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Die Tests laufen unverändert auf allen drei Backends: SQLite kollabiert
@@ -155,7 +160,7 @@ func TestMoveTenant(t *testing.T) {
 	if err := Repo[Note](db).Insert(fremd, nFremd); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,7 +270,7 @@ func TestSetGeoAggregat(t *testing.T) {
 	if _, err := bleibt.Append(WithGeo(ctx, "eu-central"), TicketOpened{Title: "bleibt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -461,7 +466,7 @@ func placementRegions(t *testing.T) []RegionDecl {
 // TestGeoResidenzPhysisch ist der eigentliche Nachweis: er misst nicht den
 // Spaltenwert, sondern wo die Tablets liegen. Er braucht einen echten
 // Mehr-Knoten-Cluster mit mindestens zwei Platzierungen und zwei
-// vorbereitete Tablespaces:
+// vorbereitete Tablespaces; die DSN nennt möglichst alle Knoten:
 //
 //	ORMPP_TEST_BACKEND=yugabyte ORMPP_TEST_DSN=… \
 //	ORMPP_TEST_PLACEMENTS="eu-central=ts_eu_central,na=ts_na" go test -run TestGeoResidenzPhysisch
@@ -469,7 +474,6 @@ func placementRegions(t *testing.T) []RegionDecl {
 // Aufbau des Clusters und der Tablespaces: docker-compose.geo.yml.
 func TestGeoResidenzPhysisch(t *testing.T) {
 	t.Parallel()
-	bg := context.Background()
 	regionen := placementRegions(t)
 	var namen []string
 	for _, r := range regionen {
@@ -506,48 +510,87 @@ func TestGeoResidenzPhysisch(t *testing.T) {
 	}
 
 	// 2. Und der Tablespace hält die Tablets tatsächlich nur in seiner
-	// Platzierung. yb_local_tablets zeigt je Knoten die dort liegenden
-	// Tablets — die Partition einer Region darf nur auf deren Knoten
-	// auftauchen, die ungebundene DEFAULT-Partition dagegen überall.
-	rows, err := db.q().QueryContext(bg, `
-		SELECT t.table_name, count(*)
-		FROM yb_local_tablets t
-		WHERE t.table_name LIKE 'ticket_events_geo%' OR t.table_name LIKE 'note_geo%'
-		GROUP BY t.table_name ORDER BY t.table_name`)
-	if err != nil {
-		t.Skipf("yb_local_tablets nicht verfügbar (kein YugabyteDB?): %v", err)
-	}
-	defer rows.Close()
-	lokal := map[string]int{}
-	for rows.Next() {
-		var name string
-		var n int
-		if err := rows.Scan(&name, &n); err != nil {
-			t.Fatal(err)
-		}
-		lokal[name] = n
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	// Der Test verbindet sich mit EINEM Knoten. Genau eine der
-	// regionsgebundenen Partitionen je Tabelle darf hier liegen — läge
-	// jede hier, wäre das Placement wirkungslos.
+	// Platzierung: Jeder Knoten zeigt in yb_local_tablets nur die Partitionen
+	// der eigenen Region.
+	gefunden, knoten := lokalePartitionen(t, db)
 	for _, tbl := range []string{"ticket_events", "note"} {
-		var hier []string
 		for _, r := range regionen {
-			if lokal[geoPartName(tbl, r.name)] > 0 {
-				hier = append(hier, r.name)
+			part, soll := geoPartName(tbl, r.name), tablespaceRegion(t, db, r.placement)
+			for ist := range gefunden[part] {
+				if ist != soll {
+					t.Errorf("%s liegt auf einem Knoten in %s, erwartet %s", part, ist, soll)
+				}
+			}
+			if knoten[soll] > 0 && !gefunden[part][soll] {
+				t.Errorf("%s liegt auf keinem der %d Knoten in %s — nennt die DSN alle?", part, knoten[soll], soll)
 			}
 		}
-		if len(hier) == 0 {
-			t.Fatalf("%s: keine regionsgebundene Partition auf diesem Knoten: %v", tbl, lokal)
-		}
-		if len(hier) == len(regionen) {
-			t.Fatalf("%s: alle Regionspartitionen liegen auf demselben Knoten (%v) — das Placement wirkt nicht: %v", tbl, hier, lokal)
-		}
-		t.Logf("%s: auf diesem Knoten liegen die Partitionen der Regionen %v (von %v)", tbl, hier, namen)
 	}
+	t.Logf("Knoten je Region: %v, Partitionen: %v", knoten, gefunden)
+}
+
+// lokalePartitionen fragt jeden Knoten der DSN nach den Partitionen, die er im
+// Schema des Tests hält: Partition → Regionen der Knoten, dazu Knoten je Region.
+func lokalePartitionen(t *testing.T, db *DB) (gefunden map[string]map[string]bool, knoten map[string]int) {
+	t.Helper()
+	bg := context.Background()
+	var schema string
+	if err := db.q().QueryRowContext(bg, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig(os.Getenv("ORMPP_TEST_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adressen := map[string]uint16{cfg.Host: cfg.Port}
+	for _, f := range cfg.Fallbacks {
+		adressen[f.Host] = f.Port
+	}
+	gefunden, knoten = map[string]map[string]bool{}, map[string]int{}
+	for host, port := range adressen {
+		einer := cfg.Copy()
+		einer.Host, einer.Port = host, port
+		einer.Fallbacks = slices.DeleteFunc(einer.Fallbacks, func(f *pgconn.FallbackConfig) bool { return f.Host != host })
+		conn, err := pgx.ConnectConfig(bg, einer)
+		if err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+		var region string
+		var parts []string
+		// Der Katalog führt auch gelöschte Tablets (TOMBSTONED) und fremde Schemata;
+		// YugabyteDB 2024.2 kennt die Spalte state noch nicht.
+		err = conn.QueryRow(bg, `SELECT yb_server_region(), COALESCE(array_agg(DISTINCT table_name)
+				FILTER (WHERE namespace_name = current_database() AND ysql_schema_name = $1
+					AND COALESCE(to_jsonb(t)->>'state', 'TABLET_DATA_READY') = 'TABLET_DATA_READY'), '{}')
+			FROM yb_local_tablets t`, schema).Scan(&region, &parts)
+		_ = conn.Close(bg)
+		if err != nil {
+			t.Fatalf("yb_local_tablets auf %s: %v", host, err)
+		}
+		knoten[region]++
+		for _, p := range parts {
+			if gefunden[p] == nil {
+				gefunden[p] = map[string]bool{}
+			}
+			gefunden[p][region] = true
+		}
+	}
+	return gefunden, knoten
+}
+
+// tablespaceRegion liest die Region aus der Platzierung eines Tablespace.
+func tablespaceRegion(t *testing.T, db *DB, name string) string {
+	t.Helper()
+	var opt string
+	if err := db.q().QueryRowContext(context.Background(),
+		`SELECT array_to_string(spcoptions, ',') FROM pg_tablespace WHERE spcname = ?`, name).Scan(&opt); err != nil {
+		t.Fatalf("Tablespace %s: %v", name, err)
+	}
+	m := regexp.MustCompile(`"region"\s*:\s*"([^"]+)"`).FindStringSubmatch(opt)
+	if m == nil {
+		t.Fatalf("Tablespace %s nennt keine Region: %s", name, opt)
+	}
+	return m[1]
 }
 
 // --- Geo-Residenz als Kernfähigkeit: CRUD-Tabellen ---
@@ -745,7 +788,7 @@ func TestBestandsUmbau(t *testing.T) {
 	if _, err := tk.Append(ctx1, TicketOpened{Title: "Altbestand"}, NoteAdded{Note: "vor dem Umbau"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant); err != nil {
+	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	// Bestands-Form simulieren: Snapshots älterer Versionen hatten keine
@@ -822,7 +865,7 @@ func TestSnapshotResidiertBeimAggregat(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant); err != nil {
+	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatal(err)
 	}
 	var geo string
@@ -886,7 +929,7 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		TicketOpened{Title: "schon da"}, NoteAdded{Note: "belegt seq 1+2"}); err != nil {
 		t.Fatal(err)
 	}
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	vorher := len(gesehen)
 	mu.Unlock()
@@ -903,7 +946,7 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		t.Fatalf("MoveTenant: %v", err)
 	}
 
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(gesehen) != 4 {

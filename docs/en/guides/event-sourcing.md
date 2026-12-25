@@ -99,7 +99,9 @@ for ev, err := range zone.History(ctx) {  // event stream (audit) as CloudEvents
 
 **`OnEvent` — the reliable path.** Persistent, at-least-once, checkpointed,
 lease-coordinated, rebuildable — for derived read views, search indexes,
-notification fan-out. Handlers must be **idempotent**.
+notification fan-out. Handlers must be **idempotent** and safe for concurrent
+calls: with several regions each one delivers its own events, in order only
+within the region.
 
 ```go
 orm.OnEvent[DNSZone](db, "zone.*",

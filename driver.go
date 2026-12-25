@@ -35,6 +35,8 @@ const (
 // alles Verhaltens-Relevante lebt in der Engine.
 type dialect interface {
 	name() string
+	// maxConns ist die Größe des Verbindungspools.
+	maxConns() int
 	// tableColumns liefert die existierenden Spalten einer Tabelle
 	// (leer, wenn die Tabelle nicht existiert).
 	tableColumns(q queryer, table string) ([]string, error)

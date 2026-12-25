@@ -379,7 +379,7 @@ func TestRebuildProjectionErsetztSnapshots(t *testing.T) {
 	if _, err := tk.Append(ctx, TicketOpened{Title: "echt"}, NoteAdded{Note: "n"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.snapshotAggregate(ctx, m, tk.ID().String(), id); err != nil {
+	if err := db.snapshotAggregate(ctx, m, tk.ID().String(), id, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Snapshot und Zeile aus einer früheren, fehlerhaften Fassung von Apply.

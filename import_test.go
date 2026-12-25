@@ -73,7 +73,7 @@ func TestImportRoundTrip(t *testing.T) {
 	if _, err := tk.Append(ctx, TicketOpened{Title: "Vorfall"}, NoteAdded{Note: "erste Notiz"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,7 +190,7 @@ func TestImportWeiterschreiben(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Append nach Import: %v", err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 	frisch, err := Load[Ticket](ctx, db, tk.ID(), WaitFor(pos, 5*time.Second))

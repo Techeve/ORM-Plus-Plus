@@ -127,7 +127,7 @@ orm.Topology(db,
 
 **Geo-Partitionierung ist Kernfähigkeit — sie gilt für alle Tabellen:**
 
-Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant`/Worker lesen sie über alle Regionen. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
+Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant` lesen sie über alle Regionen; die Worker lesen je Region nur deren Partition. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
 
 Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel enthalten muss, sind zwei Dinge nicht mehr nativ darstellbar und wandern in die Engine — **topologie-, nicht backend-gebunden**, damit SQLite sich identisch verhält:
 
@@ -775,7 +775,7 @@ orm.OnEvent[DNSZone](db, "zone.*",
 )
 ```
 
-Handler müssen **idempotent** sein (at-least-once). Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet. Zwei Konsumenten mit demselben Namen lehnt `StartWorkers` ab.
+Handler müssen **idempotent** sein (at-least-once) und gleichzeitige Aufrufe vertragen: Mit mehreren Regionen stellt jede ihre Events für sich zu, der Reihe nach nur innerhalb der Region. Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet. Zwei Konsumenten mit demselben Namen lehnt `StartWorkers` ab.
 
 **`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes. `Watch` meldet nur Events, die **diese Instanz** geschrieben hat, und nicht unbedingt in der Reihenfolge ihrer Sequenz:
 
@@ -895,6 +895,8 @@ err := db.StartWorkers(ctx)
 ```
 
 Startet die Hintergrund-Verarbeitung dieser Instanz: Projektionen, `OnEvent`-Reaktoren, Snapshot- und Archiv-Worker, ggf. Migrations-Shards. Koordination über **Leases mit Fencing** in der DB — pro Aufgabe (Projektion je Model, View, Dual-Write-Nachlauf) arbeitet clusterweit genau eine Instanz, sticky; fällt sie aus (Lease-TTL bzw. `Close`), übernimmt eine andere. `ctx`-Abbruch oder `db.Close()` stoppt die Worker sauber.
+
+Auf PG/YB hat jede deklarierte Region einen eigenen Worker, der nur ihre Partitionen liest: Eine ausgefallene Region hält die übrigen nicht auf und holt nach ihrer Rückkehr alles nach. Zusammen belegen die Worker höchstens den halben Verbindungspool (unter vier Verbindungen arbeiten sie nacheinander).
 
 ### 9.2 Deployment-Muster
 

@@ -219,10 +219,10 @@ func TestTenantExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.maybeSnapshot(bg, m); err != nil {
+	if err := db.maybeSnapshot(bg, m, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -303,10 +303,10 @@ func TestTenantPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.maybeSnapshot(bg, m); err != nil {
+	if err := db.maybeSnapshot(bg, m, ""); err != nil {
 		t.Fatal(err)
 	}
 

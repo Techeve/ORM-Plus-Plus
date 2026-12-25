@@ -72,6 +72,8 @@ type sqliteDialect struct{}
 
 func (sqliteDialect) name() string { return "sqlite" }
 
+func (sqliteDialect) maxConns() int { return 1 }
+
 func (sqliteDialect) rebind(query string) string { return query }
 
 func (sqliteDialect) columnType(k colKind) string {

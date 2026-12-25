@@ -66,8 +66,9 @@ Not pruned:
 - `GeoFlexible` models (the home is set per record and the context does not
   know it; replicas are still metadata only),
 - `GeoGlobal` models (not partitioned),
-- export, import, `MoveTenant`, `SetGeo`, workers and projections, which read
-  across all partitions on purpose.
+- export, import, `MoveTenant`, `SetGeo` and `RebuildProjection`, which read
+  across all partitions on purpose. The workers, by contrast, read only the
+  partition of the region they work on.
 
 The rule hangs on the topology, not the backend: SQLite prunes identically
 (behavioural parity).
