@@ -154,17 +154,19 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 	// Aufrufer mit seinem Kontext, wie lange er wartet.
 	ctx := context.Background()
 	log := esEventsTable(m)
-	var events, states, tops [][]any
+	var events, states [][]any
+	var pinned []string // Aggregate, die es schon gibt, und ihre Log-Spitzen
+	var tops []int64
 	for _, j := range jobs {
 		events, states = append(events, j.events...), append(states, j.state)
 		if j.top > 0 && d.partModel(m) {
-			tops = append(tops, []any{j.aggregate, j.top})
+			pinned, tops = append(pinned, j.aggregate), append(tops, j.top)
 		}
 	}
 	inGeo, args := d.geoIs(geo, nil)
-	query := d.appendSQL(m, inGeo, len(tops) > 0)
-	if len(tops) > 0 {
-		args = append(append(args, columnArrays(tops)...), len(tops))
+	query := d.appendSQL(m, inGeo, len(pinned) > 0)
+	if len(pinned) > 0 {
+		args = append(args, pinned, tops, tops, pinned, len(pinned))
 	}
 	args = append(append(args, columnArrays(events)...), columnArrays(states)...)
 
@@ -197,26 +199,31 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 
 // appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger
 // Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran. Mit
-// pinned schreibt sie nur, wenn jede Log-Spitze noch in der Region liegt, und
-// hält sie bis zum Commit; nach einem Umzug liefert sie keine Zeile.
+// pinned schreibt sie nur, wenn jede Log-Spitze noch in der Region liegt; nach
+// einem Umzug bleibt pos leer und damit alles andere auch.
 func (d *DB) appendSQL(m *model, inGeo string, pinned bool) string {
 	logCols, logKinds := logColumns(m)
 	stateCols, stateKinds := readModelColumns(m)
-	home, atHome := "", ""
+	atHome := ""
 	if pinned {
-		home = fmt.Sprintf(`held AS (SELECT 1 FROM %q WHERE %s AND (aggregate_id, aggregate_seq) IN (SELECT * FROM %s) FOR SHARE),
-home AS (SELECT 1 WHERE (SELECT COUNT(*) FROM held) = ?),
-`, esEventsTable(m), inGeo, d.dial.unnest([]colKind{kText, kInt}))
-		atHome = ` WHERE EXISTS (SELECT 1 FROM home)`
+		hold := "" // die Sperre der Region hält auch den Umzug auf
+		if !d.dial.serializesAppends() {
+			hold = " FOR SHARE"
+		}
+		// Als Listen statt über unnest: Dessen Join bereitet YugabyteDB für
+		// 1024 Zeilen vor, das verdoppelte die Dauer eines Appends.
+		atHome = fmt.Sprintf(` WHERE (SELECT COUNT(*) FROM (SELECT 1 FROM %q WHERE %s
+	AND aggregate_id = ANY(?::text[]) AND aggregate_seq = ANY(?::bigint[])
+	AND aggregate_seq = (?::bigint[])[array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
+			esEventsTable(m), inGeo, hold)
 	}
-	return fmt.Sprintf(`WITH %[9]spos AS (SELECT COALESCE(MAX(seq), 0) AS top FROM %[1]q WHERE %[8]s),
+	return fmt.Sprintf(`WITH pos AS (SELECT (SELECT COALESCE(MAX(seq), 0) FROM %[1]q WHERE %[8]s) AS top%[9]s),
 log AS (INSERT INTO %[1]q (%[2]s, seq)
-	SELECT %[2]s, pos.top + n FROM pos, %[3]s WITH ORDINALITY AS e(%[2]s, n)%[10]s),
-state AS (INSERT INTO %[4]q (%[5]s) SELECT * FROM %[6]s%[10]s%[7]s)
-SELECT top FROM pos%[10]s`,
+	SELECT %[2]s, pos.top + n FROM pos, %[3]s WITH ORDINALITY AS e(%[2]s, n)),
+state AS (INSERT INTO %[4]q (%[5]s) SELECT s.* FROM pos, %[6]s AS s%[7]s)
+SELECT top FROM pos`,
 		esEventsTable(m), strings.Join(logCols, ", "), d.dial.unnest(logKinds),
-		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols), inGeo,
-		home, atHome)
+		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols), inGeo, atHome)
 }
 
 // logColumns sind die Spalten eines Events ohne die Geo-Sequenz.
