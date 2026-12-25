@@ -61,26 +61,49 @@ func advanceCheckpoint(ctx context.Context, q queryer, m *model, consumer, geo s
 	return errCheckpointMoved
 }
 
-// capCheckpoints senkt die Checkpoints eines Models auf die Spitze des Logs.
-// Nach dem Löschen oder Umziehen von Events vergibt die Region deren
-// Sequenzen neu; ein höherer Checkpoint übersprünge die neuen Events. Die
-// Konsumenten stehen in der Tabelle, denn diese Instanz muss sie nicht kennen.
-func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model) error {
-	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
-	args := []any{m.table, "projection:" + m.table}
-	known := ""
-	d.reactorMu.Lock()
-	for _, r := range d.reactors { // Zeilen aus älteren Ständen tragen noch kein Model
-		if r.typ == m.goType {
-			known += ", ?"
-			args = append(args, "view:"+r.name)
+// capCheckpoints senkt die Checkpoints eines Models auf die Spitze des Logs,
+// in den genannten Regionen oder, ohne, in allen. Nach dem Löschen oder
+// Umziehen von Events vergibt die Region deren Sequenzen neu; ein höherer
+// Checkpoint übersprünge die neuen Events. Die Konsumenten stehen in der
+// Tabelle, denn diese Instanz muss sie nicht kennen.
+func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model, geos ...string) error {
+	consumers := d.consumersOf(m)
+	// Ein Konsument, der in einer Region seinen ersten Stapel liest, hat dort
+	// noch keine Zeile, an deren epoch er scheitern könnte.
+	for _, geo := range geos {
+		for _, c := range consumers {
+			if _, err := q.ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model)
+				VALUES (?, ?, 0, ?) ON CONFLICT (consumer, geo) DO NOTHING`, c, geo, m.table); err != nil {
+				return err
+			}
 		}
 	}
-	d.reactorMu.Unlock()
+	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
+	args := []any{m.table}
+	for _, c := range consumers { // Zeilen aus älteren Ständen tragen noch kein Model
+		args = append(args, c)
+	}
+	where := fmt.Sprintf(`(model = ? OR consumer IN (?%s))`, strings.Repeat(", ?", len(consumers)-1))
+	if len(geos) > 0 {
+		where += ` AND geo IN (` + sqlLits(geos) + `)`
+	}
 	_, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE ormpp_checkpoints
 		SET epoch = epoch + 1, seq = CASE WHEN seq > %[1]s THEN %[1]s ELSE seq END
-		WHERE model = ? OR consumer IN (?%[2]s)`, top, known), args...)
+		WHERE %[2]s`, top, where), args...)
 	return err
+}
+
+// consumersOf nennt die Konsumenten eines Models, die diese Instanz kennt.
+func (d *DB) consumersOf(m *model) []string {
+	out := []string{"projection:" + m.table}
+	d.reactorMu.Lock()
+	defer d.reactorMu.Unlock()
+	for _, r := range d.reactors {
+		if r.typ == m.goType {
+			out = append(out, "view:"+r.name)
+		}
+	}
+	return out
 }
 
 // andRegion beschneidet die Abfrage eines Workers auf seine Region ("" = alle). Der
@@ -241,6 +264,11 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	}
 	if agg.version == 0 {
 		return nil
+	}
+	// Seit dem Falten kann ein Umzug das Aggregat verlegt haben; die Zeile
+	// entstünde sonst in der alten Region ein zweites Mal.
+	if held, err := d.holdHome(ctx, q, m, aggID, agg.version, geo); err != nil || !held {
+		return err
 	}
 	return d.upsertReadModel(ctx, q, m, aggID, tenant, geo, inst.Elem(), agg.version)
 }
@@ -675,7 +703,12 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	if err != nil {
 		return err
 	}
-	return d.Tx(ctx, func(tx Tx) error { return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo) })
+	return d.Tx(ctx, func(tx Tx) error {
+		if held, err := d.holdHome(ctx, tx.q(), m, aggID, agg.version, geo); err != nil || !held {
+			return err
+		}
+		return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo)
+	})
 }
 
 // saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab.
@@ -788,6 +821,15 @@ func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
 			continue
 		}
 		err := d.Tx(ctx, func(tx Tx) error {
+			// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt
+			// zurück: Er wartet auf die gesperrten Zeilen.
+			if d.partModel(m) {
+				lock := fmt.Sprintf(`SELECT seq FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s%s`,
+					ev, inRegion, d.dial.forUpdate())
+				if _, err := tx.q().ExecContext(ctx, lock, b.id, b.seq, cp); err != nil {
+					return err
+				}
+			}
 			move := fmt.Sprintf(`INSERT INTO %q (%s) SELECT %s FROM %q
 				WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s ON CONFLICT DO NOTHING`,
 				arch, cols, cols, ev, inRegion)

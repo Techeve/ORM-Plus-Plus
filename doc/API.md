@@ -540,8 +540,9 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
 - `SetGeo` gilt für **alle** Geo-Modi außer `GeoGlobal` (das ist per Definition überall). Replikat-Optionen (`ReplicateTo`/`ReplicateAll`) bleiben `GeoFlexible` vorbehalten; auf `GeoScoped` sind sie ein Fehler.
 - Auf **event-sourced** Modellen zieht `SetGeo` das ganze Aggregat um: Event-Log, Archiv und Read-Model gemeinsam — sonst risse das Geo-Pinning. Ob das Aggregat existiert, entscheidet der Event-Log, nicht das (womöglich hinterherhinkende) Read-Model.
 - Auf partitionierten Backends wandern die Zeilen dabei **physisch** in die Partition der Zielregion. Auf kollabierten Backends bleibt es beim Spaltenwert — dieselbe API, dasselbe beobachtbare Verhalten.
-- Die Geo-Sequenz (`seq`) ist pro Region monoton. Umgezogene Events bekommen deshalb neue `seq`-Werte am Ende der Zielregion; Projektionen dort sehen sie als Nachzügler und wenden sie erneut an (at-least-once, idempotent).
+- Die Geo-Sequenz (`seq`) ist pro Region monoton. Umgezogene Events, auch archivierte, bekommen deshalb neue `seq`-Werte am Ende der Zielregion; Projektionen dort sehen sie als Nachzügler und wenden sie erneut an (at-least-once, idempotent).
 - `MoveTenant` läuft batchweise und ist **idempotent**: nach einem Abbruch setzt ein erneuter Aufruf ihn fort. `GeoGlobal`- und `TenantFree`-Modelle bleiben unberührt.
+- Der Umzug läuft neben Workern und Appends. Den Heimat-Kontext (`WithGeo`) erst umstellen, wenn er zurück ist: Vorher findet ein Zugriff in der Zielregion ein Aggregat noch nicht oder nur zum Teil.
 
 ### 6.2 Query-Builder
 

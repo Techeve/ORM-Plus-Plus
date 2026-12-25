@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,6 +28,7 @@ type appendJob struct {
 	aggregate string
 	events    [][]any // Zeilen des Event-Logs in der Reihenfolge von logColumns
 	state     []any   // Zeile des Read-Models
+	top       int64   // Log-Spitze, die noch in der Region liegen muss; 0 = neu
 	lastSeq   int64   // Ergebnis: Geo-Sequenz des letzten Events
 	err       error
 	done      chan struct{} // geschlossen, wenn lastSeq oder err feststeht
@@ -125,11 +127,11 @@ func (q *appendQueue) next() []*appendJob {
 	return jobs
 }
 
-// writeAppends schreibt gemeinsam. Weist die Datenbank etwas daran ab, wird
-// halbiert, bis nur der Verursacher scheitert.
+// writeAppends schreibt gemeinsam. Weist die Datenbank etwas daran ab oder ist
+// ein Aggregat umgezogen, wird halbiert, bis nur der Verursacher scheitert.
 func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
 	err := d.appendTogether(m, geo, jobs)
-	if len(jobs) > 1 && rejectsData(err) && !isSeqCollision(err, esEventsTable(m)) {
+	if len(jobs) > 1 && (errors.Is(err, errHomeMoved) || rejectsData(err) && !isSeqCollision(err, esEventsTable(m))) {
 		half := len(jobs) / 2
 		d.writeAppends(m, geo, jobs[:half])
 		d.writeAppends(m, geo, jobs[half:])
@@ -153,11 +155,19 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 	ctx := context.Background()
 	log := esEventsTable(m)
 	var events, states [][]any
+	var pinned []string // Aggregate, die es schon gibt, und ihre Log-Spitzen
+	var tops []int64
 	for _, j := range jobs {
 		events, states = append(events, j.events...), append(states, j.state)
+		if j.top > 0 && d.partModel(m) {
+			pinned, tops = append(pinned, j.aggregate), append(tops, j.top)
+		}
 	}
 	inGeo, args := d.geoIs(geo, nil)
-	query := d.appendSQL(m, inGeo)
+	query := d.appendSQL(m, inGeo, len(pinned) > 0)
+	if len(pinned) > 0 {
+		args = append(args, pinned, tops, tops, pinned, len(pinned))
+	}
 	args = append(append(args, columnArrays(events)...), columnArrays(states)...)
 
 	var top int64
@@ -166,7 +176,11 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 			if err := d.dial.lockGeoSeq(ctx, tx.q(), log, geo); err != nil {
 				return err
 			}
-			return tx.q().QueryRowContext(ctx, query, args...).Scan(&top)
+			err := tx.q().QueryRowContext(ctx, query, args...).Scan(&top)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errHomeMoved
+			}
+			return err
 		})
 		if err == nil {
 			break
@@ -184,17 +198,32 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 }
 
 // appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger
-// Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran.
-func (d *DB) appendSQL(m *model, inGeo string) string {
+// Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran. Mit
+// pinned schreibt sie nur, wenn jede Log-Spitze noch in der Region liegt; nach
+// einem Umzug bleibt pos leer und damit alles andere auch.
+func (d *DB) appendSQL(m *model, inGeo string, pinned bool) string {
 	logCols, logKinds := logColumns(m)
 	stateCols, stateKinds := readModelColumns(m)
-	return fmt.Sprintf(`WITH pos AS (SELECT COALESCE(MAX(seq), 0) AS top FROM %[1]q WHERE %[8]s),
+	atHome := ""
+	if pinned {
+		hold := "" // die Sperre der Region hält auch den Umzug auf
+		if !d.dial.serializesAppends() {
+			hold = " FOR SHARE"
+		}
+		// Als Listen statt über unnest: Dessen Join bereitet YugabyteDB für
+		// 1024 Zeilen vor, das verdoppelte die Dauer eines Appends.
+		atHome = fmt.Sprintf(` WHERE (SELECT COUNT(*) FROM (SELECT 1 FROM %q WHERE %s
+	AND aggregate_id = ANY(?::text[]) AND aggregate_seq = ANY(?::bigint[])
+	AND aggregate_seq = (?::bigint[])[array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
+			esEventsTable(m), inGeo, hold)
+	}
+	return fmt.Sprintf(`WITH pos AS (SELECT (SELECT COALESCE(MAX(seq), 0) FROM %[1]q WHERE %[8]s) AS top%[9]s),
 log AS (INSERT INTO %[1]q (%[2]s, seq)
 	SELECT %[2]s, pos.top + n FROM pos, %[3]s WITH ORDINALITY AS e(%[2]s, n)),
-state AS (INSERT INTO %[4]q (%[5]s) SELECT * FROM %[6]s%[7]s)
+state AS (INSERT INTO %[4]q (%[5]s) SELECT s.* FROM pos, %[6]s AS s%[7]s)
 SELECT top FROM pos`,
 		esEventsTable(m), strings.Join(logCols, ", "), d.dial.unnest(logKinds),
-		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols), inGeo)
+		m.table, quoteAll(stateCols...), d.dial.unnest(stateKinds), d.readModelConflict(m, stateCols), inGeo, atHome)
 }
 
 // logColumns sind die Spalten eines Events ohne die Geo-Sequenz.

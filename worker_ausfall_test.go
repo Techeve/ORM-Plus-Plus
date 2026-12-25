@@ -137,7 +137,7 @@ func TestAggregatImUmzugBleibtVollstaendig(t *testing.T) {
 	workers()
 
 	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tn.ID.String()}}
-	if err := db.moveEvents(bg, db, esEventsTable(m), f, "na"); err != nil {
+	if err := db.moveEvents(bg, db, m, f, "na"); err != nil {
 		t.Fatal(err)
 	}
 	workers()

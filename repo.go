@@ -759,25 +759,27 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		if events == 0 {
 			return ErrNotFound
 		}
-		if err := d.moveEvents(ctx, r.h, esEventsTable(r.m), ef, home); err != nil {
+		if err := d.moveHistory(ctx, r.h, r.m, ef, home); err != nil {
 			return err
-		}
-		if err := d.capCheckpoints(ctx, r.h.q(), r.m); err != nil {
-			return err
-		}
-		for _, t := range []string{esArchiveTable(r.m), esSnapsTable(r.m)} {
-			if err := moveGeoColumn(ctx, r.h, t, ef, home); err != nil {
-				return err
-			}
 		}
 	}
 
-	res, err := r.h.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q SET %s WHERE %s",
-		r.m.table, strings.Join(sets, ", "), f.cond), append(args, f.args...)...)
-	if err != nil {
+	var updated int64
+	update := func(q queryer) error {
+		res, err := q.ExecContext(ctx, fmt.Sprintf("UPDATE %q SET %s WHERE %s",
+			r.m.table, strings.Join(sets, ", "), f.cond), append(args, f.args...)...)
+		if err == nil {
+			updated, err = res.RowsAffected()
+		}
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 && r.m.kind != kindEventSourced {
+	if r.m.kind == kindEventSourced {
+		return d.replaceAtTarget(ctx, r.h, r.m, r.m.table, []string{"id"}, f, home, update)
+	}
+	if err := update(r.h.q()); err != nil {
+		return err
+	}
+	if updated == 0 {
 		return ErrNotFound
 	}
 	return nil
