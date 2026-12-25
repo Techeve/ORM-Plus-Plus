@@ -19,11 +19,12 @@ import (
 
 func pgFehler(code string) error { return &pgconn.PgError{Code: code, Message: "injiziert"} }
 
-func TestGeloeschterIndexIstWiederholbar(t *testing.T) {
+func TestAbbruchDurchIndexUmbauIstWiederholbar(t *testing.T) {
 	t.Parallel()
 	for msg, want := range map[string]bool{
-		"The object 'x.zone_idx' does not exist: OBJECT_NOT_FOUND":                           true,
-		"LookupByIdRpc(tablet: 6997, num_attempts: 1) failed: Tablet deleted: Table deleted": true,
+		"The object 'x.zone_idx' does not exist: OBJECT_NOT_FOUND":                                                        true,
+		"LookupByIdRpc(tablet: 6997, num_attempts: 1) failed: Tablet deleted: Table deleted":                              true,
+		"The catalog snapshot used for this transaction has been invalidated: expected: 162, got: 161: MISMATCHED_SCHEMA": true,
 		"internal error": false,
 	} {
 		if got := isRetryable(&pgconn.PgError{Code: "XX000", Message: msg}); got != want {

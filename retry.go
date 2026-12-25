@@ -23,8 +23,8 @@ const (
 )
 
 // isRetryable erkennt Serialisierungs- und Deadlock-Abbrüche am SQLSTATE
-// des Treiberfehlers, nicht am Text. Nur für einen Zugriff auf einen eben
-// gelöschten Index hat YugabyteDB keinen eigenen Code; auch er brach alles ab.
+// des Treiberfehlers, nicht am Text. Nur für Zugriffe, die ein gleichzeitiger
+// Index-Umbau abbricht, hat YugabyteDB keinen eigenen Code.
 func isRetryable(err error) bool {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
@@ -34,7 +34,11 @@ func isRetryable(err error) bool {
 	case "40001", "40P01":
 		return true
 	case "XX000":
-		return strings.Contains(pgErr.Message, "OBJECT_NOT_FOUND") || strings.Contains(pgErr.Message, "Tablet deleted")
+		for _, sign := range []string{"OBJECT_NOT_FOUND", "Tablet deleted", "MISMATCHED_SCHEMA"} {
+			if strings.Contains(pgErr.Message, sign) {
+				return true
+			}
+		}
 	}
 	return false
 }
