@@ -59,11 +59,12 @@ func TestSiegelGleichzeitigesUpdate(t *testing.T) {
 func TestSiegelGleichzeitigesUpsert(t *testing.T) {
 	t.Parallel()
 	db, ctx := siegelDB(t)
-	upsertGleichzeitig(t, db, ctx)
+	upsertGleichzeitig(t, db, ctx, 8, 5)
 }
 
 // Unter Snapshot-Isolation bricht die Datenbank einen der Schreiber ab; ORM++
-// wiederholt ihn.
+// wiederholt ihn. Jeder Abbruch setzt eine fremde Änderung voraus: Einen Schreiber
+// treffen hier höchstens acht, weniger als retryAttempts.
 func TestSiegelGleichzeitigesUpsertSnapshot(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
@@ -75,13 +76,12 @@ func TestSiegelGleichzeitigesUpsertSnapshot(t *testing.T) {
 		}
 		return driver
 	}, siegelSetup(Verified()), siegelSchluessel)
-	upsertGleichzeitig(t, db, WithTenant(context.Background(), SingleTenant))
+	upsertGleichzeitig(t, db, WithTenant(context.Background(), SingleTenant), 3, 4)
 }
 
-func upsertGleichzeitig(t *testing.T, db *DB, ctx context.Context) {
+func upsertGleichzeitig(t *testing.T, db *DB, ctx context.Context, clients, each int) {
 	t.Helper()
 	id := NewID()
-	const clients, each = 8, 5
 	gleichzeitig(t, clients, func() error {
 		for range each {
 			x := neuesSiegel("x")
