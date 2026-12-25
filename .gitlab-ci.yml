@@ -67,6 +67,9 @@ test-postgres:
   services:
     - name: postgres:17-alpine
       alias: postgres
+      # Vorgabe sind 100. Auf Runnern mit 16 Kernen laufen 16 Tests zugleich
+      # und brauchen in der Spitze rund 90.
+      command: ["postgres", "-c", "max_connections=300"]
   variables:
     POSTGRES_USER: orm
     POSTGRES_PASSWORD: orm
