@@ -182,6 +182,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 	if err := d.applySchema(ctx); err != nil {
 		return err
 	}
+	if err := d.loadForeignKeys(ctx); err != nil { // BatchScripts löschen schon
+		return err
+	}
 	if err := d.markDeprecated(ctx, target); err != nil {
 		return err
 	}

@@ -66,6 +66,10 @@ type field struct {
 	refOn    onDelete
 	ref      *model // aufgelöst in resolve()
 
+	// Aus dem Katalog (loadForeignKeys): der vorhandene Fremdschlüssel und was er tut.
+	hasFK  bool
+	fkRule onDelete
+
 	// Vorgebaute Prüf-Statements (resolve): Referenz-Existenz und
 	// restrict-Vorprüfung — nie im Hot Path zusammensetzen.
 	refSQL      string
@@ -121,6 +125,8 @@ type model struct {
 	updateLookups []*field
 
 	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
+	// engineRefs: Löschen braucht Regeln, die kein Fremdschlüssel durchsetzt.
+	engineRefs bool
 	// sealedRefs: Löschen leert über setnull Verweise in Verified-Zeilen.
 	sealedRefs bool
 }
@@ -577,6 +583,7 @@ func (r *registry) resolve() error {
 		return joinErrs(errs)
 	}
 	r.markSealedRefs()
+	r.markEngineRefs() // bis loadForeignKeys gilt: kein Fremdschlüssel bekannt
 	r.markIndexClashes()
 	for _, m := range r.ordered {
 		m.buildSQL()

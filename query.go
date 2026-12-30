@@ -865,7 +865,7 @@ func (q *queryBuilder[T]) Delete() (int64, error) {
 
 func (q *queryBuilder[T]) deleteWhere(where string, args []any) (int64, error) {
 	d, m := q.r.h.db(), q.r.m
-	if m.sealedRefs || d.geoEngine(m) && len(m.referencedBy) > 0 {
+	if m.sealedRefs || d.enforcesRefs(m) {
 		return q.deleteWithRefs(where, args)
 	}
 	res, err := q.r.h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q", m.table)+where, args...)
@@ -876,8 +876,8 @@ func (q *queryBuilder[T]) deleteWhere(where string, args []any) (int64, error) {
 }
 
 // deleteWithRefs löscht wie Repository.Delete mit den ondelete-Regeln, die
-// kein nativer Fremdschlüssel durchsetzt: auf Geo-Modellen und bei setnull auf
-// Verified-Zeilen.
+// kein nativer Fremdschlüssel durchsetzt: wo er fehlt oder anders handelt, auf
+// Geo-Modellen und bei setnull auf Verified-Zeilen.
 func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int64, err error) {
 	d, m := q.r.h.db(), q.r.m
 	tenant, err := q.r.tenantScope(q.ctx)
@@ -892,18 +892,14 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 			return err
 		}
 		ids := firsts(keys)
-		if err := d.checkRestrict(q.ctx, h, m, ids, tenant); err != nil {
+		levels, err := d.beforeDelete(q.ctx, h, m, ids, tenant)
+		if err != nil {
 			return err
-		}
-		if m.sealedRefs {
-			if err := d.releaseSealedRefs(q.ctx, h, m, ids, tenant); err != nil {
-				return err
-			}
 		}
 		if deleted, err = d.deleteKeys(q.ctx, h, m, tenant, keys); err != nil {
 			return err
 		}
-		return d.emulateOnDelete(q.ctx, h, m, ids, tenant)
+		return d.afterDelete(q.ctx, h, levels)
 	})
 	return deleted, err
 }

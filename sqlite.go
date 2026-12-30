@@ -116,6 +116,9 @@ func (sqliteDialect) unnest([]colKind) string { return "" }
 // (txlock=immediate) — verhaltensgleich, kein Suffix nötig.
 func (sqliteDialect) forUpdate() string { return "" }
 
+// forKeyShare: wie forUpdate trägt die Schreib-Transaktion die Sperre.
+func (sqliteDialect) forKeyShare() string { return "" }
+
 // SQLite kollabiert alle Regionen physisch: keine Partitionierung,
 // die Geo-Spalte trägt weiter das deklarierte Daten-Geo.
 func (sqliteDialect) partitionClause() string { return "" }
@@ -156,6 +159,13 @@ func (d sqliteDialect) tableKind(q queryer, table string) (byte, error) {
 }
 
 func (sqliteDialect) incomingFKs(queryer, string) ([][2]string, error) { return nil, nil }
+
+func (sqliteDialect) foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error) {
+	return queryForeignKeys(ctx, q, `
+		SELECT m.name, f."from", f."table", f.on_delete
+		FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+		WHERE m.type = 'table'`)
+}
 
 func (sqliteDialect) tableIndexes(queryer, string) ([]string, error) { return nil, nil }
 

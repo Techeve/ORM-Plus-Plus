@@ -181,8 +181,8 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 		args = append(args, tenant.String())
 	}
 	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
-	if r.h.db().locksRef(f) {
-		refSQL += forKeyShare
+	if d := r.h.db(); d.locksRef(f) {
+		refSQL += d.dial.forKeyShare()
 	}
 	var one int
 	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
@@ -194,13 +194,10 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	return nil
 }
 
-// forKeyShare hält das Ziel gegen Löschen fest, nicht gegen Änderungen.
-const forKeyShare = " FOR KEY SHARE"
-
-// locksRef: Auf ein partitioniertes Ziel gibt es keinen nativen Fremdschlüssel.
-// Dort hält nur eine Zeilensperre das Ziel bis zum Schreiben fest.
+// locksRef: Ohne nativen Fremdschlüssel hält nur eine Sperre das Ziel bis zum
+// Schreiben fest.
 func (d *DB) locksRef(f *field) bool {
-	return f.ref != nil && f.ref.kind == kindCRUD && d.partModel(f.ref)
+	return f.ref != nil && f.ref.kind == kindCRUD && !f.hasFK
 }
 
 // holdingRefs führt write in einer Transaktion aus, wenn dabei Ziele zu sperren sind.
@@ -624,7 +621,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return err
 	}
 	d := r.h.db()
-	if !r.m.sealedRefs && (!d.geoEngine(r.m) || len(r.m.referencedBy) == 0) {
+	if !r.m.sealedRefs && !d.enforcesRefs(r.m) {
 		return r.deleteOne(ctx, r.h, id, tenant)
 	}
 	return allOrNothing(ctx, r.h, func(h Handle) error {
@@ -651,14 +648,9 @@ func (r *repo[T]) deleteOne(ctx context.Context, h Handle, id ID, tenant ID) err
 	}
 	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
 	ids := []string{id.String()}
-	// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
-	if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+	levels, err := d.beforeDelete(ctx, h, r.m, ids, tenant)
+	if err != nil {
 		return err
-	}
-	if r.m.sealedRefs {
-		if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
-			return err
-		}
 	}
 	res, err := h.q().ExecContext(ctx, deleteSQL, args...)
 	if err != nil {
@@ -667,7 +659,7 @@ func (r *repo[T]) deleteOne(ctx context.Context, h Handle, id ID, tenant ID) err
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
-	return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
+	return d.afterDelete(ctx, h, levels)
 }
 
 // idChunk begrenzt die Platzhalter je Anweisung (SQLite 32766, PG 65535).
@@ -687,96 +679,6 @@ func inIDs(ids []string) iter.Seq2[string, []any] {
 			}
 		}
 	}
-}
-
-// checkRestrict scheitert, wenn eine Zeile mit ondelete=restrict auf eine der
-// IDs zeigt. Referenzen anderer Tenants zählen nicht: sonst verriete der
-// Fehler, dass eine fremde ID existiert. Ohne Tenant (TenantFree-Model als
-// Ausgangspunkt) zählen alle.
-func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
-	for _, by := range m.referencedBy {
-		for _, f := range by.fields {
-			if f.ref != m || f.refOn != odRestrict {
-				continue
-			}
-			for in, args := range inIDs(ids) {
-				query, args := d.childScope(ctx, by, f.restrictSQL+in, args, tenant)
-				var one int
-				err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
-				if err == nil {
-					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
-				}
-				if err != sql.ErrNoRows {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// emulateOnDelete zieht setnull und cascade für Referenzen nach, die auf
-// partitionierten Zieltabellen keinen nativen FK haben. Wo es ihn doch gibt
-// (SQLite, kollabierte Backends), sind die Kinder schon behandelt und die
-// Emulation findet nichts mehr vor.
-func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
-	if !d.geoEngine(m) {
-		return nil
-	}
-	for _, by := range m.referencedBy {
-		for _, f := range by.fields {
-			if f.ref != m || f.refOn == odRestrict {
-				continue
-			}
-			// Vor dem Löschen ist schon geprüft; hier folgen neu dazugekommene
-			// Zeilen. Ungültige leert die Anweisung darunter ohne neuen Hash.
-			if f.refOn == odSetNull && by.opts.verified {
-				if err := d.nullSealed(ctx, h, by, f, ids, tenant, func(*sealedRow) bool { return true }); err != nil {
-					return err
-				}
-			}
-			for in, args := range inIDs(ids) {
-				if f.refOn == odCascade {
-					if err := d.cascadeChildren(ctx, h, by, f, in, args, tenant); err != nil {
-						return err
-					}
-					continue
-				}
-				query, args := d.childScope(ctx, by, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args, tenant)
-				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// cascadeChildren löscht die Kinder der gelöschten Zeilen samt deren
-// Abhängigen; restrict eine Ebene tiefer hält die Kaskade auf, wie nativ.
-// tenant ist der Mandant der gelöschten Zeilen.
-func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
-	where, args := d.childScope(ctx, by, fmt.Sprintf(" WHERE %q", f.column)+in, args, tenant)
-	children, err := d.lockOwned(ctx, h, by, where, args)
-	if err != nil || len(children) == 0 {
-		return err
-	}
-	// Ab hier zählt je Kind dessen Mandant: Ein Ziel ohne Mandant hat Kinder vieler.
-	for _, rows := range children {
-		if err := d.checkRestrict(ctx, h, by, rows.ids, rows.owner); err != nil {
-			return err
-		}
-	}
-	if _, err := h.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q", by.table)+where, args...); err != nil {
-		return constraintErr(err, ErrReferenceInUse)
-	}
-	for _, rows := range children {
-		if err := d.emulateOnDelete(ctx, h, by, rows.ids, rows.owner); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {

@@ -205,7 +205,11 @@ func (d *DB) ensureSnapshotGeo(ctx context.Context, m *model) error {
 // enthalten. FKs, deren ZIEL partitioniert ist, sind nicht darstellbar
 // (Unique auf dem Ziel müsste geo enthalten) — dort prüft die Engine
 // (checkRef, ondelete-Emulation), wie bei ES-Read-Models schon immer.
-func createTableSQL(d *DB, m *model) []string {
+func createTableSQL(d *DB, m *model) []string { return tableSQL(d, m, nil) }
+
+// tableSQL ist createTableSQL für einen Umbau: keepFK nennt die Spalten, die
+// wieder einen Fremdschlüssel bekommen (nil = alle).
+func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 	dial := d.dial
 	if m.kind == kindEventSourced {
 		return esReadModelSQL(d, m)
@@ -250,7 +254,7 @@ func createTableSQL(d *DB, m *model) []string {
 	for _, f := range m.fields {
 		// Kein FK auf ES-Read-Models (rebuildbare Artefakte) und keiner auf
 		// partitionierte Ziele — Prüfung dort engine-seitig.
-		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) {
+		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) && (keepFK == nil || keepFK(f.column)) {
 			constraints = append(constraints, fmt.Sprintf(
 				"FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s",
 				f.column, f.ref.table, f.ref.pkColumn(), f.refOn.sql()))
