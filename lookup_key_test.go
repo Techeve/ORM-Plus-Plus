@@ -790,3 +790,110 @@ func TestSuchindexUmstellungMitRegionen(t *testing.T) {
 	}
 	erwarteDublette(t, Repo[Abo](db).Insert(na, &Abo{Owner: "x", Mail: "NA@example.org"}))
 }
+
+// Lief zwischendurch wieder eine ältere Version, liegen in einer fertigen
+// Tabelle neue Zeilen im alten Format. Der nächste Start stellt sie um.
+func TestSuchindexNachRueckschrittVollstaendig(t *testing.T) {
+	t.Parallel()
+	store, keys := newTestStore(t), schluesselbund("k1")
+	db := aboStart(t, store, keys)
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "a", Mail: "a@example.org"}, &Abo{Owner: "b", Mail: "b@example.org"})
+	mustExec(t, db, `UPDATE abo SET mail_lookup = ? WHERE owner = 'b'`, altwert(testKey(1), "b@example.org"))
+	mussOk(t, db.Close())
+
+	db = aboStart(t, store, keys)
+	erwarteTreffer(t, db, Eq("Mail", "b@example.org"), "b")
+	erwarteDublette(t, Repo[Abo](db).Insert(einzeln, &Abo{Owner: "c", Mail: "b@example.org"}))
+	erwarteFormate(t, db, 0, 2)
+}
+
+// Startet neben einer laufenden Instanz eine ältere, sucht die laufende wieder
+// in beiden Formaten und schreibt, was die ältere findet.
+func TestSuchindexAeltereInstanzStartetSpaeter(t *testing.T) {
+	t.Parallel()
+	db := aboStart(t, newTestStore(t), schluesselbund("k1"))
+	if db.searchesBoth(db.lookupModels()[0]) {
+		t.Fatal("neue Anlage sucht in beiden Formaten")
+	}
+	alteInstanz(t, db)
+	mussOk(t, db.heartbeat(context.Background()))
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "a", Mail: "a@example.org"})
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "b", Mail: "b@example.org"})
+	erwarteFormate(t, db, 2, 0)
+	erwarteTreffer(t, db, In("Mail", "a@example.org", "b@example.org"), "a", "b")
+
+	alteInstanzEnde(t, db)
+	mussOk(t, db.heartbeat(context.Background()))
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "c", Mail: "c@example.org"})
+	erwarteFormate(t, db, 2, 1)
+	erwarteDublette(t, Repo[Abo](db).Insert(einzeln, &Abo{Owner: "d", Mail: "a@example.org"}))
+}
+
+// Eine vorhandene Dublette hindert nicht daran, andere Felder zu ändern.
+func TestSuchindexDubletteBleibtAenderbar(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	db := aboStart(t, store, schluesselbund("k1"))
+	alteInstanz(t, db)
+	mussOk(t, db.Close())
+	db = aboStart(t, store, schluesselbund("k1"))
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "a", Mail: "x@example.org"})
+	mussOk(t, db.Close())
+	db = aboStart(t, store, schluesselbund("k2"))
+	mussEinfuegen(t, db, einzeln, &Abo{Owner: "b", Mail: "x@example.org"}, &Abo{Owner: "c", Mail: "c@example.org"})
+	alteInstanzEnde(t, db)
+	mussOk(t, db.Close())
+
+	db = aboStart(t, store, schluesselbund("k2"))
+	erwarteFormate(t, db, 1, 2)
+	all, err := Query[Abo](db, einzeln).OrderBy("Owner", Asc).All()
+	mussOk(t, err)
+	a, c := all[0], all[2]
+	a.Alias = "neu"
+	mussOk(t, Repo[Abo](db).Update(einzeln, a))
+	mussOk(t, Repo[Abo](db).Upsert(einzeln, a))
+	c.Mail = "x@example.org"
+	erwarteDublette(t, Repo[Abo](db).Update(einzeln, c))
+	erwarteDublette(t, Repo[Abo](db).Upsert(einzeln, c))
+}
+
+type Doppelregel struct {
+	ID   ID     `orm:"pk"`
+	Mail string `orm:"encrypted,lookup,unique"`
+	Nr   int64
+}
+
+// Dieselbe Regel darf mehrfach deklariert sein.
+func TestSuchindexGleicheRegelMehrfach(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	setup := func(db *DB) {
+		Register[Doppelregel](db, CRUD(), Unique("Mail"), Unique("Mail", "Nr"), Unique("Nr", "Mail"))
+	}
+	db := mussStarten(t, store, setup, Encryption(schluesselbund("k1")))
+	alteInstanz(t, db)
+	mussOk(t, db.Close())
+	db = mussStarten(t, store, setup, Encryption(schluesselbund("k1")))
+	mussOk(t, Repo[Doppelregel](db).InsertMany(einzeln, []*Doppelregel{{Mail: "a@b"}, {Mail: "c@d"}}))
+	erwarteDublette(t, Repo[Doppelregel](db).InsertMany(einzeln, []*Doppelregel{{Mail: "e@f"}, {Mail: "E@f", Nr: 2}}))
+}
+
+// Einzelne unlesbare Werte verhindern den ersten Start nicht, solange der
+// Hauptschlüssel andere öffnet.
+func TestIndexschluesselTrotzUnlesbarerWerte(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	var rows []*Abo
+	for i := range lookupSampleBatch + 3 {
+		rows = append(rows, &Abo{Owner: "kaputt", Mail: fmt.Sprintf("k%d@example.org", i)})
+	}
+	rows = append(rows, &Abo{Owner: "gut", Mail: "gut@example.org"})
+	altbestand(t, store, schluesselbund("k1"), rows...)
+	db, err := Open(store())
+	mussOk(t, err)
+	mustExec(t, db, `UPDATE abo SET mail = (SELECT mail FROM abo WHERE owner = 'gut'), alias = (SELECT alias FROM abo WHERE owner = 'gut') WHERE owner = 'kaputt'`)
+	mussOk(t, db.Close())
+
+	db = aboStart(t, store, schluesselbund("k1"))
+	erwarteTreffer(t, db, Eq("Mail", "gut@example.org"), "gut")
+}

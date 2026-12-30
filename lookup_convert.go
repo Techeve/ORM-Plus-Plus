@@ -31,6 +31,10 @@ func (d *DB) convertLookups(ctx context.Context, batch int) error {
 		return nil
 	}
 	r := d.lookupReformat()
+	unsure, err := d.reopenChanged(ctx, r, models)
+	if err != nil {
+		return err
+	}
 	if d.format.Load() >= formatWritesLookupKey {
 		if err := d.settleUntouched(ctx, r, models); err != nil {
 			return err
@@ -44,7 +48,7 @@ func (d *DB) convertLookups(ctx context.Context, batch int) error {
 		return err
 	}
 	for _, m := range models {
-		if states[m.table].done {
+		if states[m.table].done && !unsure[m] {
 			d.lookup.settled.Store(m, true)
 		} else {
 			d.lookup.settled.Delete(m)
@@ -53,17 +57,57 @@ func (d *DB) convertLookups(ctx context.Context, batch int) error {
 	return nil
 }
 
-// reopenLookupTables: Eine ältere Instanz schreibt wieder das alte Format.
-func (d *DB) reopenLookupTables(ctx context.Context) error {
-	r := d.lookupReformat()
-	for _, m := range d.lookupModels() {
-		d.lookup.settled.Delete(m)
-		if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_migration_progress WHERE version = 0 AND step = ?`,
-			r.step(m)); err != nil {
-			return err
+// reopenChanged sieht in fertigen Tabellen nach: Lief zwischendurch wieder eine
+// ältere Version, liegen dort neue Zeilen im alten Format. Lässt sich das nicht
+// feststellen (etwa am statement_timeout), sucht diese Instanz in beiden.
+func (d *DB) reopenChanged(ctx context.Context, r reformat, models []*model) (unsure map[*model]bool, err error) {
+	states, err := d.reformatStates(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	unsure = map[*model]bool{}
+	for _, m := range models {
+		if !states[m.table].done {
+			continue
+		}
+		found, err := d.hasOldIndex(ctx, m)
+		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case err != nil:
+			slog.Warn("orm: Suchwerte nicht geprüft, gesucht wird in beiden Formaten", "tabelle", m.table, "fehler", err)
+			unsure[m] = true
+		case found:
+			if err := d.reopenLookup(ctx, m); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return nil
+	return unsure, nil
+}
+
+func (d *DB) hasOldIndex(ctx context.Context, m *model) (found bool, err error) {
+	cond, args := oldIndexCond(m)
+	query := fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %q WHERE %s)", m.table, cond)
+	err = retryConflicts(ctx, func() error { return d.q().QueryRowContext(ctx, query, args...).Scan(&found) })
+	return found, err
+}
+
+// reopenLookup lässt die Umstellung einer Tabelle von vorn beginnen.
+func (d *DB) reopenLookup(ctx context.Context, m *model) error {
+	d.lookup.settled.Delete(m)
+	_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_migration_progress WHERE version = 0 AND step = ?`,
+		d.lookupReformat().step(m))
+	return err
+}
+
+// reopenLookupTables: Eine ältere Instanz schreibt wieder das alte Format.
+func (d *DB) reopenLookupTables(ctx context.Context) error {
+	var errs []error
+	for _, m := range d.lookupModels() {
+		errs = append(errs, d.reopenLookup(ctx, m))
+	}
+	return errors.Join(errs...)
 }
 
 // settleUntouched: Wo nie ein alter Suchwert lag und keine Instanz eines
@@ -80,13 +124,9 @@ func (d *DB) settleUntouched(ctx context.Context, r reformat, models []*model) e
 		if _, seen := states[m.table]; seen {
 			continue
 		}
-		cond, args := oldIndexCond(m)
-		var found bool
-		query := fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %q WHERE %s)", m.table, cond)
-		if err := d.q().QueryRowContext(ctx, query, args...).Scan(&found); err != nil {
+		if found, err := d.hasOldIndex(ctx, m); err != nil {
 			return err
-		}
-		if found {
+		} else if found {
 			continue
 		}
 		if err := d.writeReformatState(ctx, r, m, reformatState{since: nowUTC(), runs: 1, done: true}); err != nil {

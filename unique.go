@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -13,8 +14,14 @@ import (
 // Region gilt, und solange Suchwerte in zwei Formaten vorliegen.
 
 // uniqueRules sind die Eindeutigkeitsregeln eines Models, je als Feldliste.
+// Mehrfach deklarierte zählen einmal.
 func (m *model) uniqueRules() [][]*field {
 	var rules [][]*field
+	known := func(rule []*field) bool {
+		return slices.ContainsFunc(rules, func(have []*field) bool {
+			return len(have) == len(rule) && !slices.ContainsFunc(rule, func(f *field) bool { return !slices.Contains(have, f) })
+		})
+	}
 	for _, f := range m.fields {
 		if f.unique {
 			rules = append(rules, []*field{f})
@@ -25,7 +32,9 @@ func (m *model) uniqueRules() [][]*field {
 		for i, n := range names {
 			rule[i] = m.fieldByName(n)
 		}
-		rules = append(rules, rule)
+		if !known(rule) {
+			rules = append(rules, rule)
+		}
 	}
 	return rules
 }
@@ -103,8 +112,22 @@ func (d *DB) fieldValues(m *model, cell cellRef, f *field, v reflect.Value) ([]a
 	return []any{stored}, nil
 }
 
-// ruleTaken meldet ErrUniqueConflict, wenn eine andere Zeile als self die Werte trägt.
+// ruleTaken meldet ErrUniqueConflict, wenn eine andere Zeile als self die Werte
+// trägt. Trägt self sie auch schon, ist die Dublette nicht neu: Die übrigen
+// Felder der Zeile bleiben änderbar.
 func (d *DB) ruleTaken(ctx context.Context, h Handle, m *model, rule []*field, values [][]any, tenant ID, self string) error {
+	taken, err := d.holdsRule(ctx, h, m, rule, values, tenant, "<>", self)
+	if err != nil || !taken {
+		return err
+	}
+	if already, err := d.holdsRule(ctx, h, m, rule, values, tenant, "=", self); err != nil || already {
+		return err
+	}
+	return ruleError(m, rule)
+}
+
+// holdsRule: Es gibt eine Zeile mit diesen Werten, deren Primärschlüssel cmp self ist.
+func (d *DB) holdsRule(ctx context.Context, h Handle, m *model, rule []*field, values [][]any, tenant ID, cmp, self string) (bool, error) {
 	var conds []string
 	var args []any
 	for i, f := range rule {
@@ -120,20 +143,17 @@ func (d *DB) ruleTaken(ctx context.Context, h Handle, m *model, rule []*field, v
 		conds = append(conds, `"tenant_id" = ?`)
 		args = append(args, tenant.String())
 	}
-	conds = append(conds, fmt.Sprintf("%q <> ?", m.pk.column))
+	conds = append(conds, fmt.Sprintf("%q %s ?", m.pk.column, cmp))
 	args = append(args, self)
 
 	query, args := d.scopeToHome(ctx, m, fmt.Sprintf(
 		"SELECT 1 FROM %q WHERE %s", m.table, strings.Join(conds, " AND ")), args)
 	var one int
-	switch err := readQ(h).QueryRowContext(ctx, query, args...).Scan(&one); err {
-	case sql.ErrNoRows:
-		return nil
-	case nil:
-		return ruleError(m, rule)
-	default:
-		return err
+	err := readQ(h).QueryRowContext(ctx, query, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
+	return err == nil, err
 }
 
 // batchValues erkennt gleiche Werte in Zeilen, die erst gemeinsam geschrieben werden.

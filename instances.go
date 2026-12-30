@@ -99,11 +99,11 @@ func (d *DB) startHeartbeat() {
 	d.startRewrap(ctx)
 }
 
-// heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz und hebt ihr
-// Format an, sobald das geht.
+// heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz und passt ihr
+// Format an die anderen an.
 func (d *DB) heartbeat(ctx context.Context) error {
-	// Scheitert das Anheben, bleibt das Lebenszeichen trotzdem.
-	followUp := d.advanceFormat(ctx)
+	// Scheitert das, bleibt das Lebenszeichen trotzdem.
+	followUp := d.followFormat(ctx)
 	res, err := d.q().ExecContext(ctx,
 		`UPDATE ormpp_instances SET last_heartbeat = ?, format = ? WHERE instance_id = ?`,
 		nowUTC().Format(timeFormat), d.format.Load(), d.instanceID.String())

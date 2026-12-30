@@ -20,7 +20,8 @@ const (
 	lookupKeyTable  = "ormpp_lookup_key"
 	lookupKeyColumn = "wrapped"
 	lookupKeySize   = 32
-	lookupSamples   = 5 // Werte je Spalte, an denen der Hauptschlüssel erkannt wird
+	// lookupSampleBatch Werte liest die Suche nach einem, den der Hauptschlüssel öffnet.
+	lookupSampleBatch = 100
 )
 
 var lookupKeyCell = cellRef{table: lookupKeyTable, pk: "1"}
@@ -164,11 +165,11 @@ func (d *DB) checkMasterKeyFits(ctx context.Context) error {
 			return err
 		}
 		for _, f := range fields {
-			found, opened, err := d.sampleField(ctx, m, f)
+			fits, err := d.opensAny(ctx, m, f)
 			if err != nil {
 				return err
 			}
-			if found > 0 && opened == 0 {
+			if !fits {
 				return fmt.Errorf("orm: Indexschlüssel nicht angelegt: die vorhandenen Werte von %s.%s lassen sich "+
 					"mit diesem Hauptschlüssel nicht lesen — den richtigen Schlüssel bereitstellen", m.name, f.name)
 			}
@@ -177,28 +178,32 @@ func (d *DB) checkMasterKeyFits(ctx context.Context) error {
 	return nil
 }
 
-// sampleField liest einige Werte mit Suchindex und zählt, wie viele sich öffnen lassen.
-func (d *DB) sampleField(ctx context.Context, m *model, f *field) (found, opened int, err error) {
+// opensAny meldet, ob sich mindestens ein Wert mit Suchindex öffnen lässt oder
+// es keinen gibt. Meist entscheidet schon die erste Zeile.
+func (d *DB) opensAny(ctx context.Context, m *model, f *field) (bool, error) {
 	cols := append(m.keyColumns(), f.column)
-	query := fmt.Sprintf("SELECT %s FROM %q WHERE %q IS NOT NULL LIMIT %d",
-		quoteAll(cols...), m.table, f.lookupColumn(), lookupSamples)
-	rows, err := queryRaw(ctx, d.q(), query, nil, len(cols))
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, raws := range rows {
-		key, values := m.splitKey(raws)
-		cell, cellErr := m.cellAt(key)
-		blob, _ := rawBytes(values[0])
-		if cellErr != nil || !looksEncrypted(blob) {
-			continue
+	found := false
+	for after := (*rowKey)(nil); ; {
+		where, args := m.pageWhere(fmt.Sprintf("%q IS NOT NULL", f.lookupColumn()), nil, after)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(lookupSampleBatch)
+		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
+		if err != nil || len(rows) == 0 {
+			return !found, err
 		}
-		found++
-		if _, err := decryptValue(d.opts.keys, blob, cell, f.column); err == nil {
-			opened++
+		for _, raws := range rows {
+			key, values := m.splitKey(raws)
+			after = &key
+			cell, cellErr := m.cellAt(key)
+			blob, _ := rawBytes(values[0])
+			if cellErr != nil || !looksEncrypted(blob) {
+				continue
+			}
+			found = true
+			if _, err := decryptValue(d.opts.keys, blob, cell, f.column); err == nil {
+				return true, nil
+			}
 		}
 	}
-	return found, opened, nil
 }
 
 // startRewrap verpackt nach einem Wechsel im Betrieb ohne Neustart neu. Eigene
@@ -316,14 +321,21 @@ func (d *DB) livesWithoutLookupKey(ctx context.Context) (bool, error) {
 	return id != "", err
 }
 
-// advanceFormat holt den Wechsel nach, sobald die letzte ältere Instanz weg ist.
-func (d *DB) advanceFormat(ctx context.Context) error {
-	if d.format.Load() >= formatWritesLookupKey {
+// followFormat richtet sich im Betrieb nach dem Register: Ist die letzte ältere
+// Instanz weg, schreibt diese das neue Format. Startet wieder eine, schreibt sie
+// das alte und sucht in beiden.
+func (d *DB) followFormat(ctx context.Context) error {
+	if len(d.lookupModels()) == 0 {
 		return nil
 	}
 	old, err := d.livesWithoutLookupKey(ctx)
-	if err == nil && !old {
-		d.format.Store(formatWritesLookupKey)
+	switch writes := d.format.Load() >= formatWritesLookupKey; {
+	case err != nil || old != writes:
+		return err
+	case old:
+		d.format.Store(formatReadsLookupKey)
+		return d.reopenLookupTables(ctx)
 	}
-	return err
+	d.format.Store(formatWritesLookupKey)
+	return nil
 }

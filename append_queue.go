@@ -128,11 +128,14 @@ func (q *appendQueue) next() []*appendJob {
 	return jobs
 }
 
-// writeAppends schreibt gemeinsam. Weist die Datenbank etwas daran ab oder ist
-// ein Aggregat umgezogen, wird halbiert, bis nur der Verursacher scheitert.
+// writeAppends schreibt gemeinsam. Weist die Datenbank etwas daran ab, ist ein
+// Aggregat umgezogen oder ein Verweisziel dauerhaft umkämpft, wird halbiert, bis
+// nur der Verursacher scheitert.
 func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
 	err := d.appendTogether(m, geo, jobs)
-	if len(jobs) > 1 && (errors.Is(err, errHomeMoved) || rejectsData(err) && !isSeqCollision(err, esEventsTable(m))) {
+	split := errors.Is(err, errHomeMoved) || rejectsData(err) && !isSeqCollision(err, esEventsTable(m)) ||
+		isRetryable(err) && slices.ContainsFunc(jobs, func(j *appendJob) bool { return len(j.refs) > 0 })
+	if len(jobs) > 1 && split {
 		half := len(jobs) / 2
 		d.writeAppends(m, geo, jobs[:half])
 		d.writeAppends(m, geo, jobs[half:])
