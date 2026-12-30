@@ -315,7 +315,7 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	}
 	// Seit dem Falten kann ein Umzug das Aggregat verlegt haben; die Zeile
 	// entstünde sonst in der alten Region ein zweites Mal.
-	if held, err := d.holdHome(ctx, q, m, aggID, agg.version, geo); err != nil || !held {
+	if held, err := d.holdHome(ctx, q, m, aggID, tenant, agg.version, geo); err != nil || !held {
 		return err
 	}
 	return d.upsertReadModel(ctx, q, m, aggID, tenant, geo, inst.Elem(), agg.version)
@@ -479,7 +479,7 @@ func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) e
 		return err
 	}
 	return keepGoing(todo, func(b aggRef) error {
-		geo, err := d.aggregateGeo(ctx, m, b.id, region)
+		geo, err := d.aggregateGeo(ctx, m, b.id, b.tenant, region)
 		if err != nil {
 			return err
 		}
@@ -748,7 +748,7 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	}
 	// Der Snapshot residiert wie sein Aggregat: das Geo kommt aus dem
 	// Event-Log (Hot, sonst Archiv) — gepinnt seit dem ersten Event.
-	geo, err := d.aggregateGeo(ctx, m, aggID, region)
+	geo, err := d.aggregateGeo(ctx, m, aggID, tenant, region)
 	if err != nil {
 		return err
 	}

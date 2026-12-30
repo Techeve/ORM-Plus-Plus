@@ -52,14 +52,15 @@ const (
 // aggregateGeo liest die gepinnte Heimatregion eines Aggregats aus dem
 // Event-Log — aus dem Hot-Log, sonst aus dem Archiv (alles archiviert).
 // Ein Worker mit fester Region kennt sie schon.
-func (d *DB) aggregateGeo(ctx context.Context, m *model, aggID, region string) (string, error) {
+func (d *DB) aggregateGeo(ctx context.Context, m *model, aggID string, tenant ID, region string) (string, error) {
 	if region != "" {
 		return region, nil
 	}
+	owned, args := ownedBy(m, tenant, []any{aggID})
 	for _, t := range []string{esEventsTable(m), esArchiveTable(m)} {
 		var geo string
 		err := d.q().QueryRowContext(ctx, fmt.Sprintf(
-			`SELECT "geo" FROM %q WHERE "aggregate_id" = ? LIMIT 1`, t), aggID).Scan(&geo)
+			`SELECT "geo" FROM %q WHERE "aggregate_id" = ?%s LIMIT 1`, t, owned), args...).Scan(&geo)
 		if err == nil {
 			return geo, nil
 		}
@@ -73,19 +74,11 @@ func (d *DB) aggregateGeo(ctx context.Context, m *model, aggID, region string) (
 // holdHome sperrt das Event (aggID, seq) der Region bis zum Ende der Tx: Ein
 // Umzug kann das Aggregat dann nicht unter dem Schreiber wegziehen. false
 // heißt, er war schon da. seq 0 steht für ein Aggregat ohne Events.
-func (d *DB) holdHome(ctx context.Context, q queryer, m *model, aggID string, seq int64, geo string) (bool, error) {
+func (d *DB) holdHome(ctx context.Context, q queryer, m *model, aggID string, tenant ID, seq int64, geo string) (bool, error) {
 	if !d.partModel(m) || seq == 0 {
 		return true, nil
 	}
-	inGeo, args := d.geoIs(geo, []any{aggID, seq})
-	var held int
-	err := q.QueryRowContext(ctx, fmt.Sprintf(
-		`SELECT 1 FROM %q WHERE aggregate_id = ? AND aggregate_seq = ? AND %s FOR SHARE`,
-		esEventsTable(m), inGeo), args...).Scan(&held)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
+	return d.holdEvent(ctx, q, m, aggID, tenant, seq, geo)
 }
 
 // regionPlacements liefert die deklarierte Topologie als Placement-Liste:

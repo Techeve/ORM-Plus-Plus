@@ -736,7 +736,7 @@ func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) e
 		if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
 			return err
 		}
-		held, err := d.holdHome(ctx, q, m, a.id.String(), p.top, p.geo)
+		held, err := d.holdHome(ctx, q, m, a.id.String(), p.tenant, p.top, p.geo)
 		if err != nil || held {
 			return err
 		}
