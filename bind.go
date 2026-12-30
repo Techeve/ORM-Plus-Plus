@@ -105,39 +105,12 @@ func (d *DB) checkAllBound(ctx context.Context) error {
 // verhindern.
 func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, err error) {
 	cond, condArgs, fields := unboundCond(m)
-	cols := m.keyColumns()
-	for _, f := range fields {
-		cols = append(cols, f.column)
-	}
-	broken := 0
-	var after *rowKey
-	var stale staleBatch
-	for {
-		where, args := m.pageWhere(cond, condArgs, after)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
-		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
-		if err != nil {
-			return false, err
-		}
-		if len(rows) == 0 {
-			break
-		}
-		updates, last, skipped, err := d.bindRows(m, fields, rows)
-		if err != nil {
-			return false, err
-		}
-		changed, unsealed, err := d.applyRowUpdates(ctx, m, updates, nil)
-		if err != nil {
-			return false, err
-		}
-		if changed != nil {
-			if err := stale.wait(ctx, m, *changed); err != nil {
-				return false, err
-			}
-			continue // Stapel mit dem neuen Stand noch einmal lesen
-		}
-		stale, after = 0, &last
-		broken += skipped + unsealed
+	broken, err := d.rewriteTable(ctx, m, tableRewrite{
+		cond: cond, args: condArgs, fields: fields,
+		row: func(key rowKey, values []any) (rowUpdate, int, error) { return d.bindRow(m, fields, key, values) },
+	}, batch)
+	if err != nil {
+		return false, err
 	}
 	if broken > 0 {
 		slog.Warn("orm: verschlüsselte Werte nicht lesbar, bleiben ungebunden", "tabelle", m.table, "werte", broken)
@@ -145,11 +118,60 @@ func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, er
 	return broken == 0, nil
 }
 
-// bindRows verschlüsselt einen gelesenen Stapel gebunden; last ist seine letzte Zeile.
-func (d *DB) bindRows(m *model, fields []*field, rows [][]any) (updates []rowUpdate, last rowKey, broken int, err error) {
+// tableRewrite beschreibt eine Umstellung der Zeilen, die cond trifft.
+type tableRewrite struct {
+	cond   string
+	args   []any
+	fields []*field // hinter keyColumns gelesen
+	// row liefert, was an einer Zeile zu schreiben ist, und wie viele Werte liegen bleiben.
+	row func(key rowKey, values []any) (rowUpdate, int, error)
+	// skipRejected lässt einen von der Datenbank abgelehnten Stapel liegen.
+	skipRejected bool
+}
+
+// rewriteTable schreibt stapelweise um; broken zählt, was liegen blieb.
+func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch int) (broken int, err error) {
+	cols := m.keyColumns()
+	for _, f := range r.fields {
+		cols = append(cols, f.column)
+	}
+	var after *rowKey
+	var stale staleBatch
+	for {
+		where, args := m.pageWhere(r.cond, r.args, after)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
+		if err != nil || len(rows) == 0 {
+			return broken, err
+		}
+		updates, last, skipped, err := m.rewriteRows(r, rows)
+		if err != nil {
+			return broken, err
+		}
+		changed, unsealed, err := d.applyRowUpdates(ctx, m, updates, nil)
+		if err != nil {
+			if !r.skipRejected || !isDataError(ctx, err) {
+				return broken, err
+			}
+			slog.Warn("orm: Zeilen lassen sich nicht umstellen", "tabelle", m.table, "fehler", err)
+			unsealed = len(updates)
+		}
+		if changed != nil {
+			if err := stale.wait(ctx, m, *changed); err != nil {
+				return broken, err
+			}
+			continue // Stapel mit dem neuen Stand noch einmal lesen
+		}
+		stale, after = 0, &last
+		broken += skipped + unsealed
+	}
+}
+
+// rewriteRows bereitet einen gelesenen Stapel vor; last ist seine letzte Zeile.
+func (m *model) rewriteRows(r tableRewrite, rows [][]any) (updates []rowUpdate, last rowKey, broken int, err error) {
 	for _, raws := range rows {
 		key, values := m.splitKey(raws)
-		u, failed, err := d.bindRow(m, fields, key, values)
+		u, failed, err := r.row(key, values)
 		if err != nil {
 			return nil, rowKey{}, 0, err
 		}

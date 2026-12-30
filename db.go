@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -68,7 +69,8 @@ type DB struct {
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
 
-	macKeys sync.Map // Hauptschlüssel → *macKeys (Verified)
+	macKeys sync.Map                        // Hauptschlüssel → *macKeys (Verified)
+	noEmpty atomic.Pointer[map[*field]bool] // gefüllte Spalten unter RequireBound (fill_empty.go)
 
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
 	faultHook      func(ctx context.Context, geo string) error
@@ -666,6 +668,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
+		return err
+	}
+	if err := d.fillEmpty(ctx, plan.BatchSize); err != nil {
 		return err
 	}
 	if err := d.tenants.bootstrap(ctx); err != nil {

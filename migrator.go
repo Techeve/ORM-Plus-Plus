@@ -193,6 +193,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 	if err := d.markDeprecated(ctx, target); err != nil {
 		return err
 	}
+	if err := d.openEncrypts(ctx, pending, plan.BatchSize); err != nil {
+		return err
+	}
 	for _, vs := range pending {
 		if len(vs.replaces) > 0 {
 			if err := d.ensureQueueIndex(ctx); err != nil {

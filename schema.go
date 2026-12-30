@@ -45,6 +45,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 			}
 			for _, f := range m.fields {
 				if !have[f.column] {
+					if f.encrypted {
+						// Vor dem ALTER: nach einem Abbruch gälte die Tabelle sonst als gefüllt.
+						if err := d.reopenFill(ctx, m); err != nil {
+							return err
+						}
+					}
 					ddl := columnDDL(d.dial, f, false)
 					if m.kind == kindEventSourced {
 						ddl = esColumnDDL(d.dial, f)

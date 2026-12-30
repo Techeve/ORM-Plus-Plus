@@ -163,6 +163,12 @@ func TestNeuversiegelnTrifftGleicheSchluesselJeRegion(t *testing.T) {
 // ohne Wirkung, wie bei einer Anwendung, die ständig dazwischenschreibt).
 func haltAn(t *testing.T, db *DB, table, owner string) (weiter func(*DB)) {
 	t.Helper()
+	return haltAnSpalte(t, db, table, "owner", owner)
+}
+
+// haltAnSpalte ist haltAn für die Zeile mit diesem Wert in column.
+func haltAnSpalte(t *testing.T, db *DB, table, column, value string) (weiter func(*DB)) {
+	t.Helper()
 	exec := func(on *DB, stmts ...string) {
 		t.Helper()
 		for _, s := range stmts {
@@ -171,15 +177,15 @@ func haltAn(t *testing.T, db *DB, table, owner string) (weiter func(*DB)) {
 		}
 	}
 	when, wirkung := "", "SELECT RAISE(IGNORE)"
-	if owner != "" {
-		when, wirkung = fmt.Sprintf("WHEN (OLD.owner = '%s')", owner), "SELECT RAISE(ABORT, 'angehalten')"
+	if value != "" {
+		when, wirkung = fmt.Sprintf("WHEN (OLD.%s = '%s')", column, value), "SELECT RAISE(ABORT, 'angehalten')"
 	}
 	if db.dial.name() == "sqlite" {
 		exec(db, fmt.Sprintf(`CREATE TRIGGER halt BEFORE UPDATE ON %q %s BEGIN %s; END`, table, when, wirkung))
 		return func(on *DB) { exec(on, `DROP TRIGGER halt`) }
 	}
 	body := "BEGIN RETURN NULL; END"
-	if owner != "" {
+	if value != "" {
 		body = "BEGIN RAISE EXCEPTION ''angehalten''; END"
 	}
 	exec(db, fmt.Sprintf(`CREATE FUNCTION halt_fn() RETURNS trigger LANGUAGE plpgsql AS '%s'`, body),
@@ -294,4 +300,11 @@ func TestEncryptFieldsSetztEinschliesslichDesGesichertenSchluesselsFort(t *testi
 	if got := mussLesen[Merkfach](t, db, ctx, id); got.Inhalt != "klartext" {
 		t.Fatalf("nach dem Fortsetzen: %+v", got)
 	}
+}
+
+// Ein leerer Binärwert ist eine Zeile wie jede andere.
+func TestEncryptFieldsUebernimmtLeereBinaerwerte(t *testing.T) {
+	t.Parallel()
+	_, _, err := anhangUmstellen(t, []byte{})
+	mussOk(t, err)
 }

@@ -183,9 +183,13 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 	// über das Blob-Zero-Literal ('\x' bzw. x'') mit einem leeren
 	// Nicht-NULL-Blob — der darf beim Lesen nicht am Ciphertext-Parser
 	// scheitern (Zero-Value statt Format-Fehler). Vor der Pointer-Behandlung,
-	// damit Pointer-Felder wie bei NULL nil bleiben.
+	// damit Pointer-Felder wie bei NULL nil bleiben. Mit RequireBound gilt das
+	// nur, bis die Tabelle gefüllt ist (fill_empty.go).
 	if f.dk == dEncrypted {
 		if b, ok := raw.([]byte); ok && len(b) == 0 {
+			if d.rejectsEmpty(f) {
+				return fmt.Errorf("%w: Spalte %s ist leer", ErrUnboundCiphertext, f.column)
+			}
 			target.SetZero()
 			return nil
 		}

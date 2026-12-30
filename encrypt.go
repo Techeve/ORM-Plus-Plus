@@ -31,7 +31,8 @@ import (
 // letzten gesicherten Primärschlüssel wieder auf) und läuft über die ganze
 // Tabelle, also über alle Mandanten einschließlich SingleTenant.
 // lookup-Felder werden mitgezogen: ihre Index-Spalte wird beim Umzug
-// befüllt (auch für Zeilen, die schon Ciphertext tragen).
+// befüllt (auch für Zeilen, die schon Ciphertext tragen). Klartext nimmt er
+// nur an, solange die Umstellung der Spalte läuft (encrypt_open.go).
 func EncryptFields[T any](fields ...string) MigrationStep {
 	return &encryptFieldsStep{modelType: reflect.TypeFor[T](), fields: fields}
 }
@@ -61,6 +62,11 @@ func (u *rowUpdate) set(column string, v any) {
 }
 
 func (u *rowUpdate) expect(column string, old any) {
+	if b, ok := old.([]byte); ok && len(b) == 0 {
+		// Ein leerer Blob als Parameter käme bei manchen Treibern als NULL an.
+		u.conds = append(u.conds, fmt.Sprintf(" AND length(%q) = 0", column))
+		return
+	}
 	u.conds, u.olds = append(u.conds, fmt.Sprintf(" AND %q = ?", column)), append(u.olds, old)
 }
 
@@ -130,6 +136,7 @@ type compiledEncrypt struct {
 	m      *model
 	fields []*field
 	name   string // Schritt-Schlüssel für Checkpoints
+	guard  encryptGuard
 }
 
 func (d *DB) compileEncrypt(es *encryptFieldsStep) (*compiledEncrypt, error) {
@@ -188,6 +195,9 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 	if err != nil || p.state == "done" {
 		return err
 	}
+	if err := d.guardEncrypt(ctx, version, ce); err != nil {
+		return err
+	}
 	var after *rowKey
 	if p.lastKey != "" {
 		// Gespeichert ist nur der Primärschlüssel: seine Zeilen noch einmal lesen.
@@ -217,7 +227,7 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 		after, last = &b.last, b.last.pkText()
 		throttleBatch(plan.Throttle, b.rows, started)
 	}
-	return d.writeProgress(ctx, d.q(), version, ce.name, last, done, "done")
+	return d.finishEncrypt(ctx, version, ce, last, done)
 }
 
 // encryptBatch ist, was ein gelesener Stapel zu schreiben hat.
@@ -285,24 +295,25 @@ func (d *DB) encryptRow(ce *compiledEncrypt, key rowKey, values []any) (rowUpdat
 		if raw == nil {
 			continue // NULL bleibt NULL, Index bleibt NULL
 		}
-		if err := d.encryptStored(&u, f, cell, raw, lookup); err != nil {
-			return u, fmt.Errorf("orm: EncryptFields: Tabelle %s, Schlüssel %s, Feld %s.%s: %w",
-				ce.m.table, cell.pk, ce.m.name, f.name, err)
+		if err := d.encryptStored(&u, ce.guard, f, cell, raw, lookup); err != nil {
+			return u, ce.m.encryptError(f, cell, err)
 		}
 	}
 	return u, nil
 }
 
 // encryptStored ergänzt u um den verschlüsselten Wert und seinen Suchindex.
-func (d *DB) encryptStored(u *rowUpdate, f *field, cell cellRef, raw, lookup any) error {
+func (d *DB) encryptStored(u *rowUpdate, guard encryptGuard, f *field, cell cellRef, raw, lookup any) error {
 	plain, encrypted, err := d.openStored(f, cell, raw)
 	if err != nil {
 		return err
 	}
-	// Auch Klartext nicht: wer die Schema-Version zurücksetzt, ließe sich sonst
-	// einen eigenen Wert verschlüsseln und binden.
+	// Mit RequireBound wird gar kein Klartext und nichts Ungebundenes übernommen.
 	if blob, _ := rawBytes(raw); d.opts.requireBound && len(blob) > 0 && (!encrypted || blob[0] == cipherUnbound) {
 		return ErrUnboundCiphertext
+	}
+	if err := guard.admits(f, raw, encrypted); err != nil {
+		return err
 	}
 	before := len(u.cols)
 	if !encrypted {

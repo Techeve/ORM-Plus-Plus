@@ -76,8 +76,9 @@ DB-Details.
 | `foreign_keys.go`, `ondelete.go` | Vorhandene Fremdschlüssel aus dem Katalog lesen; `restrict`/`cascade`/`setnull` durchsetzen, wo sie fehlen oder anders handeln |
 | `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
-| `encrypt.go`, `lookup.go` | `EncryptFields`; Blind-Index der `lookup`-Felder |
+| `encrypt.go`, `encrypt_open.go`, `lookup.go` | `EncryptFields` (Klartext nur, solange die Umstellung der Spalte läuft); Blind-Index der `lookup`-Felder |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
+| `fill_empty.go` | Leere Zellen nachträglich ergänzter `encrypted`-Spalten füllen; mit `RequireBound` danach ablehnen |
 | `rowkey.go` | Stelle einer Zeile (PK, Geo, Tenant) für Umstellungen, Blättern |
 | `integrity.go`, `integrity_form.go` | `Verified`: Hash je Zeile (`row_mac`), Schlüsselableitung, Normalform der Werte, Prüfung beim Lesen |
 | `integrity_write.go`, `integrity_delete.go`, `integrity_run.go` | `Verified`: Schreibwege (lesen, prüfen, neu versiegeln; außerhalb einer Tx ohne Sperre mit Vergleich des gelesenen Hashes), setnull beim Löschen, `SealExisting`/`VerifyIntegrity`, Startprüfung |

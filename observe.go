@@ -44,7 +44,7 @@ func (d *DB) MigrationStatus(ctx context.Context) (MigrationStatus, error) {
 		}
 		rows, err := d.qr().QueryContext(ctx, `
 			SELECT geo, COUNT(*), SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END)
-			FROM ormpp_migration_progress WHERE version > ? AND version <= ? GROUP BY geo`,
+			FROM ormpp_migration_progress WHERE version > ? AND version <= ? AND step NOT LIKE 'encrypt-open:%' GROUP BY geo`,
 			st.current, st.target)
 		if err != nil {
 			return MigrationStatus{}, err
