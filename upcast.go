@@ -11,6 +11,7 @@ type upcaster struct {
 	inType  reflect.Type
 	outType reflect.Type
 	fn      func(any) (any, error)
+	twice   bool // ein zweites Mal registriert; Migrate lehnt das ab
 }
 
 // Upcast registriert eine Transformation für Events des Kurznamens name
@@ -26,7 +27,9 @@ func Upcast[Old, New any](d *DB, name string, fromVersion int, fn func(Old) (New
 		byVersion = map[int]upcaster{}
 		d.upcasters[name] = byVersion
 	}
+	_, twice := byVersion[fromVersion]
 	byVersion[fromVersion] = upcaster{
+		twice:   twice,
 		inType:  reflect.TypeFor[Old](),
 		outType: reflect.TypeFor[New](),
 		fn: func(in any) (any, error) {
@@ -80,10 +83,27 @@ func (d *DB) decodePayload(m *model, full string, data []byte) (any, *eventDecl,
 	return cur, decl, nil
 }
 
+// Upcaster hängen nur am Ereignisnamen: Eine zweite Registrierung ersetzte die
+// erste, auch wenn sie zu einem anderen Model gehört.
+func (d *DB) checkUpcastersUnique() error {
+	for name, byVersion := range d.upcasters {
+		for version, uc := range byVersion {
+			if uc.twice {
+				return fmt.Errorf("orm: Upcaster für Event %q v%d ist doppelt registriert — "+
+					"mit Upcastern müssen Ereignisnamen über alle Models eindeutig sein", name, version)
+			}
+		}
+	}
+	return nil
+}
+
 // validateUpcasters prüft beim Migrate, dass für jede in der DB vorhandene
 // alte Event-Version eine lückenlose, typkonsistente Upcaster-Kette bis zur
 // deklarierten Version existiert — Startfehler statt Lesefehler.
 func (d *DB) validateUpcasters() error {
+	if err := d.checkUpcastersUnique(); err != nil {
+		return err
+	}
 	for _, m := range d.reg.ordered {
 		if m.kind != kindEventSourced {
 			continue

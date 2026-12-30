@@ -26,3 +26,19 @@ func TestUngueltigesMusterIstEinFehler(t *testing.T) {
 		}
 	}
 }
+
+func TestDoppelterUpcasterIstEinFehler(t *testing.T) {
+	t.Parallel()
+	db, err := Open(newTestStore(t)())
+	mussOk(t, err)
+	t.Cleanup(func() { db.Close() })
+	Register[Ticket](db, EventSourced(), ticketEvents())
+	type alt struct{ Note string }
+	um := func(a alt) (NoteAdded, error) { return NoteAdded{Note: a.Note}, nil }
+	Upcast(db, "ticket.note_added", 1, um)
+	Upcast(db, "ticket.note_added", 1, um)
+	err = db.Migrate(context.Background())
+	if err == nil || !strings.Contains(err.Error(), `"ticket.note_added" v1`) || !strings.Contains(err.Error(), "eindeutig") {
+		t.Fatalf("Migrate: %v", err)
+	}
+}
