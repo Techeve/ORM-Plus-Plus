@@ -513,7 +513,8 @@ func Named(name string) ConsumerOption {
 }
 
 // checkReactors lehnt doppelte Konsumentennamen ab: beide teilten sich einen
-// Checkpoint, und der zweite bekäme nie ein Event.
+// Checkpoint, und der zweite bekäme nie ein Event. Ein ungültiges Muster passte
+// auf keines, der Checkpoint liefe trotzdem weiter.
 func (d *DB) checkReactors() error {
 	d.reactorMu.Lock()
 	defer d.reactorMu.Unlock()
@@ -523,8 +524,19 @@ func (d *DB) checkReactors() error {
 			return fmt.Errorf("orm: OnEvent-Konsument %q ist doppelt — mit orm.Named unterscheiden", r.name)
 		}
 		seen[r.name] = true
+		if _, err := r.matches(""); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (r *reactor) matches(name string) (bool, error) {
+	ok, err := path.Match(r.pattern, name)
+	if err != nil {
+		return false, fmt.Errorf("orm: OnEvent-Konsument %q: ungültiges Muster %q: %w", r.name, r.pattern, err)
+	}
+	return ok, nil
 }
 
 // OnEvent registriert einen persistenten, checkpointed Reaktor: at-least-once,
@@ -576,10 +588,11 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 				return err // Checkpoint bleibt stehen
 			}
 			name, _, ok := m.es.parseType(ce.Type)
-			matched := false
-			if ok {
-				matched, _ = path.Match(r.pattern, name)
+			matched, err := r.matches(name)
+			if err != nil {
+				return err
 			}
+			matched = matched && ok
 			err = d.Tx(ctx, func(tx Tx) error {
 				if matched {
 					if err := withoutPanic(func() error { return r.fn(finishing(ctx), ce, tx) }); err != nil {
