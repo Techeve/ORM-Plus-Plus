@@ -240,7 +240,12 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		}
 		full, ok := d.esTypes.typeOf(typeID)
 		if !ok {
-			return fmt.Errorf("orm: unbekannte type_id %d in %s", typeID, esEventsTable(m))
+			// Erst den Cursor freigeben, dann nachladen und ab hier weiterfalten.
+			rows.Close()
+			if _, err := d.typeName(ctx, q, typeID); err != nil {
+				return fmt.Errorf("%w in %s", err, esEventsTable(m))
+			}
+			return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		payload, decl, err := d.decodePayload(m, full, data)
 		if err != nil {
@@ -869,7 +874,12 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 				return
 			}
 			for _, r := range batch {
-				if !yield(d.cloudEvent(m, r), nil) {
+				ce, err := d.readEvent(ctx, readQ(a.rt.h), m, r)
+				if err != nil {
+					yield(CloudEvent{}, err)
+					return
+				}
+				if !yield(ce, nil) {
 					return
 				}
 				after = r.aggSeq

@@ -88,7 +88,11 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 				break
 			}
 			for _, r := range batch {
-				if !emit(d.cloudEvent(m, r)) {
+				ce, err := d.readEvent(ctx, q, m, r)
+				if err != nil {
+					return err
+				}
+				if !emit(ce) {
 					return nil
 				}
 				delivered[geo] = r.seq

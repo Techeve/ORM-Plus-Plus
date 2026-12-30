@@ -564,13 +564,16 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			return err
 		}
 		for _, row := range batch {
-			ce := d.cloudEvent(m, row)
+			ce, err := d.readEvent(ctx, d.qr(), m, row)
+			if err != nil {
+				return err // Checkpoint bleibt stehen
+			}
 			name, _, ok := m.es.parseType(ce.Type)
 			matched := false
 			if ok {
 				matched, _ = path.Match(r.pattern, name)
 			}
-			err := d.Tx(ctx, func(tx Tx) error {
+			err = d.Tx(ctx, func(tx Tx) error {
 				if matched {
 					if err := r.fn(finishing(ctx), ce, tx); err != nil {
 						return err

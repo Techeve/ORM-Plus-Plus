@@ -2,7 +2,9 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -174,6 +176,32 @@ func (td *typeDict) typeOf(id int64) (string, bool) {
 	return s, ok
 }
 
+func (td *typeDict) merge(other *typeDict) {
+	td.mu.Lock()
+	defer td.mu.Unlock()
+	maps.Copy(td.byID, other.byID)
+	maps.Copy(td.byName, other.byName)
+}
+
+var errUnknownTypeID = errors.New("orm: unbekannte type_id im Typ-Wörterbuch")
+
+// typeName liefert den vollen Typ zu einer type_id. Eine unbekannte stammt von
+// einer neueren Instanz, dann wird das Wörterbuch nachgeladen.
+func (d *DB) typeName(ctx context.Context, q queryer, id int64) (string, error) {
+	if full, ok := d.esTypes.typeOf(id); ok {
+		return full, nil
+	}
+	fresh, err := loadEventTypes(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	d.esTypes.merge(fresh)
+	if full, ok := d.esTypes.typeOf(id); ok {
+		return full, nil
+	}
+	return "", fmt.Errorf("%w: %d", errUnknownTypeID, id)
+}
+
 // bootstrapEventTypes registriert die deklarierten Event-Typen aller
 // ES-Modelle und lädt das Typ-Wörterbuch.
 func (d *DB) bootstrapEventTypes(ctx context.Context) error {
@@ -191,7 +219,7 @@ func (d *DB) bootstrapEventTypes(ctx context.Context) error {
 		}
 	}
 	for {
-		dict, err := d.loadEventTypes(ctx)
+		dict, err := loadEventTypes(ctx, d.q())
 		if err != nil {
 			return err
 		}
@@ -218,8 +246,8 @@ func (d *DB) bootstrapEventTypes(ctx context.Context) error {
 	}
 }
 
-func (d *DB) loadEventTypes(ctx context.Context) (*typeDict, error) {
-	rows, err := d.q().QueryContext(ctx, `SELECT type_id, type FROM ormpp_event_types`)
+func loadEventTypes(ctx context.Context, q queryer) (*typeDict, error) {
+	rows, err := q.QueryContext(ctx, `SELECT type_id, type FROM ormpp_event_types`)
 	if err != nil {
 		return nil, err
 	}
@@ -277,9 +305,17 @@ func scanEventRow(m *model, sc rowScanner) (eventRow, error) {
 	return r, nil
 }
 
+// readEvent ist cloudEvent für Leser, die keinen leeren Typ weitergeben dürfen.
+func (d *DB) readEvent(ctx context.Context, q queryer, m *model, r eventRow) (CloudEvent, error) {
+	if _, err := d.typeName(ctx, q, r.typeID); err != nil {
+		return CloudEvent{}, fmt.Errorf("%w in %s", err, esEventsTable(m))
+	}
+	return d.cloudEvent(m, r), nil
+}
+
 // cloudEvent rekonstruiert den CloudEvents-Envelope aus einer Event-Zeile.
 func (d *DB) cloudEvent(m *model, r eventRow) CloudEvent {
-	full, _ := d.esTypes.typeOf(r.typeID)
+	full, _ := d.typeName(context.Background(), d.qr(), r.typeID)
 	return CloudEvent{
 		SpecVersion:     "1.0",
 		ID:              r.eventID,
