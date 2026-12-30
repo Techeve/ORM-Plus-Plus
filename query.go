@@ -873,13 +873,8 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 	}
 	err = allOrNothing(q.ctx, q.r.h, func(h Handle) error {
 		deleted = 0 // die Tx kann wiederholt werden
-		var ids []string
-		var err error
-		if m.sealedRefs {
-			ids, err = d.lockRows(q.ctx, h, m, where, args)
-		} else {
-			ids, err = queryStrings(q.ctx, h.q(), fmt.Sprintf("SELECT %q FROM %q", m.pk.column, m.table)+where, args)
-		}
+		// Gesperrt gelesen gilt der Filter bis zum Löschen.
+		ids, err := d.lockRows(q.ctx, h, m, where, args)
 		if err != nil || len(ids) == 0 {
 			return err
 		}
