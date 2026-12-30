@@ -164,8 +164,8 @@ Tenant und Geo sind **Pflicht-Scope jeder Datenoperation** und hängen am `conte
 func WithTenant(ctx context.Context, tenant uuid.UUID) context.Context
 func WithGeo(ctx context.Context, home string, opts ...GeoOption) context.Context
 
-orm.ReplicateTo(regions ...string)   // Kopien in weiteren Regionen (nur GeoFlexible)
-orm.ReplicateAll()                   // Kopien in allen aktiven Regionen, folgt der Topologie
+orm.ReplicateTo(regions ...string)   // weitere Regionen am Datensatz vermerken (nur GeoFlexible)
+orm.ReplicateAll()                   // alle Regionen vermerken, auch künftige
 ```
 
 **Regeln:**
@@ -295,8 +295,8 @@ Tenant- und Geo-Spalten werden automatisch in Unique-Constraints einbezogen (Ein
 | Option | Bedeutung |
 |---|---|
 | `orm.GeoScoped()` | Jeder Datensatz liegt in genau einer Region (Normalfall). |
-| `orm.GeoGlobal()` | Model ist in **allen** Regionen vorhanden (Stammdaten: Tenants, Nutzer, Pläne). YB: natives Replika-Placement + Follower-Reads. Schreiben zahlt Cross-Region-Konsens — für schreibintensive Modelle ungeeignet (Registry warnt). |
-| `orm.GeoFlexible(opts...)` | **Pro Datensatz** wählbar: Heimatregion + lesende Replikate. Sub-Optionen: `orm.WriteForwarding()` (Update auf Replikat wird an Heimat weitergeleitet) oder `orm.WriteHomeOnly()` (Fehler). |
+| `orm.GeoGlobal()` | Model ist in **allen** Regionen vorhanden (Stammdaten: Tenants, Nutzer, Pläne). YB: eine unpartitionierte Tabelle, deren Replikation die Cluster-Konfiguration bestimmt. Schreiben zahlt Cross-Region-Konsens — für schreibintensive Modelle ungeeignet (Registry warnt). |
+| `orm.GeoFlexible()` | **Pro Datensatz** wählbar: die Heimatregion. Mit `ReplicateTo`/`ReplicateAll` lassen sich weitere Regionen vermerken; das sind bisher nur Angaben am Datensatz, lesende Kopien gibt es nicht, und jede Instanz schreibt direkt in die Heimatregion. `orm.WriteForwarding()` und `orm.WriteHomeOnly()` sind veraltet und ohne Wirkung. |
 
 **Snapshot-Optionen** (nur ES-Modelle, überschreiben den globalen Default):
 
@@ -358,7 +358,7 @@ orm.Register[Tenant](db, orm.CRUD(), orm.GeoGlobal())
 
 // CRUD, Regionen pro Datensatz wählbar:
 orm.Register[SyncGroup](db, orm.CRUD(),
-    orm.GeoFlexible(orm.WriteForwarding()),
+    orm.GeoFlexible(),
 )
 
 // Event-sourced (Details Abschnitt 7):
@@ -520,20 +520,20 @@ err = accounts.Delete(ctx, acc.ID)
 
 **Verweise und Löschen:** `Delete` und die `ondelete`-Regeln sind eine Einheit: alles oder nichts, auch innerhalb einer eigenen `Tx`, die danach nutzbar bleibt.
 
-**Beispiel — GeoFlexible-Datensatz mit Replikaten:**
+**Beispiel — GeoFlexible-Datensatz:**
 
 ```go
 groups := orm.Repo[SyncGroup](db)
 
 ctx := orm.WithTenant(ctx, tenant)
 ctx = orm.WithGeo(ctx, "eu-central", orm.ReplicateTo("us-east", "ap-south"))
-err := groups.Insert(ctx, g)              // Heimat EU, lesende Kopien US + AP
+err := groups.Insert(ctx, g)              // Heimat EU; US und AP sind nur vermerkt
 
-// Später umziehen / Replikate ändern (engine-geführt):
+// Später umziehen / die Angaben ändern (engine-geführt):
 err = groups.SetGeo(ctx, g.ID, "us-east", orm.ReplicateTo("eu-central"))
 ```
 
-Lesen ist **lokal-bevorzugt**: Existiert in der Region der lesenden Instanz eine Kopie, kommt sie von dort; sonst antwortet die Heimatregion.
+**Replikate sind bisher nur Angaben am Datensatz:** ORM++ legt keine lesenden Kopien an. Jede Instanz liest und schreibt direkt in der Heimatregion.
 
 ### 6.1.1 Umzug in eine andere Region
 
@@ -1028,7 +1028,7 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh oder mit offenen Änderungen, Umzug während eines `ReplaceModel`) |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl `orm.RequireBound()` gesetzt ist |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
-| `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei `WriteHomeOnly` |
+| `orm.ErrReadOnlyReplica` | Veraltet: wird nie geliefert, es gibt keine lesenden Kopien |
 
 ---
 

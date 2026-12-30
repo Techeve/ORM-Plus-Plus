@@ -131,7 +131,7 @@ func TestSetGeoFlexible(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	Register[SyncGroup](db, CRUD(), GeoFlexible(WriteForwarding()))
+	Register[SyncGroup](db, CRUD(), GeoFlexible())
 	Register[Plain](db, CRUD())
 	Topology(db, Region("eu-central"), Region("us-east"))
 	if err := db.Migrate(bg); err != nil {

@@ -84,14 +84,13 @@ const (
 )
 
 type modelOptions struct {
-	tenantFree   bool
-	verified     bool // orm.Verified
-	sealOnly     bool // orm.SealOnly
-	geoMode      geoMode
-	writeForward bool
-	uniques      [][]string
-	indexes      [][]string
-	events       []EventDecl
+	tenantFree bool
+	verified   bool // orm.Verified
+	sealOnly   bool // orm.SealOnly
+	geoMode    geoMode
+	uniques    [][]string
+	indexes    [][]string
+	events     []EventDecl
 
 	snapshotEvery    int
 	snapshotMaxAge   time.Duration
@@ -139,20 +138,27 @@ func GeoGlobal() ModelOption {
 	return func(m *modelOptions) { m.geoMode = geoGlobal }
 }
 
-// GeoFlexibleOption konfiguriert GeoFlexible.
+// GeoFlexibleOption konfiguriert GeoFlexible; die vorhandenen sind ohne Wirkung.
 type GeoFlexibleOption func(*modelOptions)
 
-// WriteForwarding leitet Schreibzugriffe auf Replikate an die Heimatregion weiter.
+// WriteForwarding ist ohne Wirkung: Jede Instanz schreibt direkt in die
+// Heimatregion des Datensatzes.
+//
+// Deprecated: Es gibt keine lesenden Kopien, von denen weiterzuleiten wäre.
 func WriteForwarding() GeoFlexibleOption {
-	return func(m *modelOptions) { m.writeForward = true }
+	return func(*modelOptions) {}
 }
 
-// WriteHomeOnly lehnt Schreibzugriffe auf Replikate ab (Default).
+// WriteHomeOnly ist ohne Wirkung: Jede Instanz darf in die Heimatregion
+// schreiben.
+//
+// Deprecated: Es gibt keine lesenden Kopien, die Schreiben ablehnen könnten.
 func WriteHomeOnly() GeoFlexibleOption {
-	return func(m *modelOptions) { m.writeForward = false }
+	return func(*modelOptions) {}
 }
 
-// GeoFlexible: Heimatregion + Replikate pro Datensatz wählbar.
+// GeoFlexible: Die Heimatregion gilt je Datensatz; weitere Regionen lassen sich
+// am Datensatz vermerken.
 func GeoFlexible(opts ...GeoFlexibleOption) ModelOption {
 	return func(m *modelOptions) {
 		m.geoMode = geoFlexible

@@ -36,4 +36,4 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrMigrationPending` | Operation requires a completed migration, also `FinalizeMigration` with open changes and a move during a `ReplaceModel` |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although RequireBound is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
-| `orm.ErrReadOnlyReplica` | Write access to a replica under WriteHomeOnly |
+| `orm.ErrReadOnlyReplica` | Deprecated: never returned, there are no read copies |

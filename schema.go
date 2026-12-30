@@ -243,8 +243,7 @@ func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 	}
 	cols = append(cols, `geo TEXT NOT NULL DEFAULT 'local'`)
 	if m.opts.geoMode == geoFlexible {
-		// Heimat + lesende Replikat-Regionen pro Datensatz (JSON-Liste;
-		// "*" = ReplicateAll, folgt der Topologie).
+		// Vermerkte Regionen je Datensatz (JSON-Liste, "*" = ReplicateAll).
 		cols = append(cols, geoReplicasColumn)
 	}
 	if part {

@@ -164,8 +164,8 @@ Tenant and geo are the **mandatory scope of every data operation** and hang off 
 func WithTenant(ctx context.Context, tenant uuid.UUID) context.Context
 func WithGeo(ctx context.Context, home string, opts ...GeoOption) context.Context
 
-orm.ReplicateTo(regions ...string)   // copies in further regions (GeoFlexible only)
-orm.ReplicateAll()                   // copies in all active regions, follows the topology
+orm.ReplicateTo(regions ...string)   // note further regions on the record (GeoFlexible only)
+orm.ReplicateAll()                   // note all regions, future ones too
 ```
 
 **Rules:**
@@ -295,8 +295,8 @@ Tenant and geo columns are automatically included in unique constraints (uniquen
 | Option | Meaning |
 |---|---|
 | `orm.GeoScoped()` | Each record lives in exactly one region (the normal case). |
-| `orm.GeoGlobal()` | Model present in **all** regions (master data: tenants, users, plans). YB: native replica placement + follower reads. Writes pay cross-region consensus — unsuitable for write-heavy models (the registry warns). |
-| `orm.GeoFlexible(opts...)` | **Per record**: home region + read replicas. Sub-options: `orm.WriteForwarding()` (an update on a replica is forwarded to home) or `orm.WriteHomeOnly()` (error). |
+| `orm.GeoGlobal()` | Model present in **all** regions (master data: tenants, users, plans). YB: one unpartitioned table whose replication is determined by the cluster configuration. Writes pay cross-region consensus — unsuitable for write-heavy models (the registry warns). |
+| `orm.GeoFlexible()` | **Per record**: the home region. `ReplicateTo`/`ReplicateAll` note further regions; so far these are only entries on the record, there are no read copies, and every instance writes directly to the home region. `orm.WriteForwarding()` and `orm.WriteHomeOnly()` are deprecated and have no effect. |
 
 **Snapshot options** (ES models only, override the global default):
 
@@ -358,7 +358,7 @@ orm.Register[Tenant](db, orm.CRUD(), orm.GeoGlobal())
 
 // CRUD, region selectable per record:
 orm.Register[SyncGroup](db, orm.CRUD(),
-    orm.GeoFlexible(orm.WriteForwarding()),
+    orm.GeoFlexible(),
 )
 
 // Event-sourced (details in Section 7):
@@ -520,20 +520,20 @@ err = accounts.Delete(ctx, acc.ID)
 
 **References and deletion:** `Delete` and the `ondelete` rules are one unit: all or nothing, also inside your own `Tx`, which stays usable.
 
-**Example — GeoFlexible record with replicas:**
+**Example — GeoFlexible record:**
 
 ```go
 groups := orm.Repo[SyncGroup](db)
 
 ctx := orm.WithTenant(ctx, tenant)
 ctx = orm.WithGeo(ctx, "eu-central", orm.ReplicateTo("us-east", "ap-south"))
-err := groups.Insert(ctx, g)              // home EU, read copies US + AP
+err := groups.Insert(ctx, g)              // home EU; US and AP are only noted
 
-// Move later / change replicas (engine-managed):
+// Move later / change the entries (engine-managed):
 err = groups.SetGeo(ctx, g.ID, "us-east", orm.ReplicateTo("eu-central"))
 ```
 
-Reads are **locality-preferred**: if a copy exists in the reading instance's region, it comes from there; otherwise the home region answers.
+**Replicas are so far only entries on the record:** ORM++ creates no read copies. Every instance reads and writes directly in the home region.
 
 ### 6.1.1 Moving to another region
 
@@ -1017,7 +1017,7 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes, a move during a `ReplaceModel`) |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although `orm.RequireBound()` is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
-| `orm.ErrReadOnlyReplica` | Write access to a replica under `WriteHomeOnly` |
+| `orm.ErrReadOnlyReplica` | Deprecated: never returned, there are no read copies |
 
 ---
 

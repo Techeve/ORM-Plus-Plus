@@ -36,4 +36,4 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration, auch `FinalizeMigration` mit offenen Änderungen und ein Umzug während eines `ReplaceModel` |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl RequireBound gesetzt ist |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
-| `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei WriteHomeOnly |
+| `orm.ErrReadOnlyReplica` | Veraltet: wird nie geliefert, es gibt keine lesenden Kopien |
