@@ -45,8 +45,9 @@ func asideName(name, mark string) string {
 }
 
 const (
-	geoMoveBatch = 500
-	geoLeaseTTL  = 30 * time.Second
+	geoMoveBatch  = 500
+	geoMovePasses = 5 // Durchgänge, in denen MoveTenant Nachzügler holt
+	geoLeaseTTL   = 30 * time.Second
 )
 
 // aggregateGeo liest die gepinnte Heimatregion eines Aggregats aus dem
@@ -795,7 +796,8 @@ type geoFilter struct {
 //
 // Der Umzug läuft batchweise und ist idempotent: nach einem Abbruch setzt
 // ein erneuter Aufruf ihn fort. GeoGlobal-Modelle bleiben unberührt —
-// sie sind per Definition in allen Regionen vorhanden.
+// sie sind per Definition in allen Regionen vorhanden. Er belegt den
+// Mandanten wie Import und Purge (ErrTenantBusy).
 func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor MoveTenant laufen")
@@ -806,19 +808,76 @@ func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if !d.validGeo(toRegion) {
 		return fmt.Errorf("%w: %q", ErrRegionNotActive, toRegion)
 	}
+	ctx, release, err := d.tenants.claimTenant(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := d.tenants.verify(ctx, tenant); err != nil {
 		return err
 	}
+	return d.moveTenantRows(ctx, tenant, toRegion)
+}
+
+// moveTenantRows zieht in Durchgängen um, bis nichts mehr außerhalb der
+// Zielregion liegt: Was währenddessen mit der alten Heimat entsteht, holt der
+// nächste nach.
+func (d *DB) moveTenantRows(ctx context.Context, tenant ID, to string) error {
 	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}
-	for _, m := range d.reg.ordered {
-		if !m.tenanted() || m.opts.geoMode == geoGlobal {
-			continue
+	for pass := 1; ; pass++ {
+		var left []string
+		for _, m := range d.reg.ordered {
+			if !m.tenanted() || m.opts.geoMode == geoGlobal {
+				continue
+			}
+			if err := d.moveModel(ctx, d, m, f, to); err != nil {
+				return fmt.Errorf("orm: %s nach %s verlegen: %w", m.name, to, err)
+			}
+			if d.afterModelMove != nil {
+				d.afterModelMove(m.name)
+			}
 		}
-		if err := d.moveModel(ctx, d, m, f, toRegion); err != nil {
-			return fmt.Errorf("orm: %s nach %s verlegen: %w", m.name, toRegion, err)
+		for _, m := range d.reg.ordered {
+			if !m.tenanted() || m.opts.geoMode == geoGlobal {
+				continue
+			}
+			for _, table := range movedTables(m) {
+				outside, err := rowsOutside(ctx, d.q(), table, f, to)
+				if err != nil {
+					return err
+				}
+				if outside {
+					left = append(left, table)
+				}
+			}
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		if pass == geoMovePasses {
+			return fmt.Errorf("orm: nach %d Durchgängen liegen noch Zeilen des Mandanten außerhalb von %s (%s) — "+
+				"Schreibzugriffe mit der alten Heimat anhalten und MoveTenant erneut aufrufen: %w",
+				pass, to, strings.Join(left, ", "), ErrRegionHasData)
 		}
 	}
-	return nil
+}
+
+// movedTables sind die Tabellen, die ein Umzug bei diesem Model anfasst.
+func movedTables(m *model) []string {
+	if m.kind != kindEventSourced {
+		return []string{m.table}
+	}
+	return []string{esEventsTable(m), esArchiveTable(m), esSnapsTable(m), m.table}
+}
+
+func rowsOutside(ctx context.Context, q queryer, table string, f geoFilter, geo string) (bool, error) {
+	var one int
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE %s AND "geo" <> ? LIMIT 1`, table, f.cond),
+		append(slices.Clone(f.args), geo)...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // moveModel zieht die vom Filter erfassten Zeilen eines Models um. Auf
