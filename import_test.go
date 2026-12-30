@@ -268,6 +268,11 @@ func TestImportAbbruch(t *testing.T) {
 	}
 	halb := strings.Join(zeilen[:len(zeilen)/2], "")
 
+	// Hielte der Tenant noch Daten, bliebe er bei diesem Strom unangetastet.
+	// Leer wird sofort geschrieben, der Abbruch trifft den halben Import.
+	if err := db.Tx(bg, func(tx Tx) error { return db.deleteTenantData(bg, tx, mandant.ID) }); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Tenants().Archive(bg, mandant.ID); err != nil {
 		t.Fatal(err)
 	}

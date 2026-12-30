@@ -71,6 +71,7 @@ type refBatch struct {
 	open    map[*field][]string // noch nicht geprüfte Ziele
 	known   map[*field]map[string]bool
 	pending map[string]bool // Zeilen desselben Stapels, noch nicht geschrieben
+	fromLog bool            // Import: ES-Ziele stehen erst im Log, die Read-Models entstehen am Ende
 }
 
 func newRefBatch() *refBatch {
@@ -88,15 +89,25 @@ func (b *refBatch) add(m *model, f *field, target string) {
 	b.open[f] = append(b.open[f], target)
 }
 
-// checkOpenRefs schlägt die gesammelten Verweise nach.
-func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
-	d := r.h.db()
-	for _, f := range r.m.fields {
-		targets := r.refs.open[f]
-		delete(r.refs.open, f)
+// check schlägt die gesammelten Verweise der Felder von m im Tenant nach.
+func (b *refBatch) check(ctx context.Context, h Handle, m *model, tenant ID) error {
+	missing, err := b.missing(ctx, h, m, tenant)
+	if err == nil && len(missing) > 0 {
+		err = refError(m, missing[0].f, missing[0].target)
+	}
+	return err
+}
+
+// missing liefert die gesammelten Ziele, die es im Tenant nicht gibt.
+func (b *refBatch) missing(ctx context.Context, h Handle, m *model, tenant ID) ([]rowRef, error) {
+	d := h.db()
+	var missing []rowRef
+	for _, f := range m.fields {
+		targets := b.open[f]
+		delete(b.open, f)
 		var found []string
 		for in, args := range inIDs(targets) {
-			query := fmt.Sprintf("SELECT %q FROM %q WHERE %q", f.ref.pkColumn(), f.ref.table, f.ref.pkColumn()) + in
+			query := b.targetQuery(f.ref) + in
 			if f.ref.tenanted() {
 				query += ` AND tenant_id = ?`
 				args = append(args, tenant.String())
@@ -105,19 +116,27 @@ func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
 			if d.locksRef(f) {
 				query += forKeyShare
 			}
-			part, err := queryStrings(ctx, readQ(r.h), query, args)
+			part, err := queryStrings(ctx, readQ(h), query, args)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			found = append(found, part...)
 		}
 		for _, target := range targets {
 			if !slices.Contains(found, target) {
-				return refError(r.m, f, target)
+				missing = append(missing, rowRef{f: f, target: target})
 			}
 		}
 	}
-	return nil
+	return missing, nil
+}
+
+// targetQuery endet auf der Schlüsselspalte, die IN-Liste folgt.
+func (b *refBatch) targetQuery(target *model) string {
+	if b.fromLog && target.kind == kindEventSourced {
+		return fmt.Sprintf(`SELECT DISTINCT "aggregate_id" FROM %q WHERE "aggregate_id"`, esEventsTable(target))
+	}
+	return fmt.Sprintf("SELECT %q FROM %q WHERE %q", target.pkColumn(), target.table, target.pkColumn())
 }
 
 func refError(m *model, f *field, target string) error {
@@ -171,7 +190,7 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 		pk, _ := rawString(vals[r.m.pkPos])
 		r.refs.pending[pk] = true
 	}
-	if err := r.checkOpenRefs(ctx, tenant); err != nil {
+	if err := r.refs.check(ctx, r.h, r.m, tenant); err != nil {
 		return err
 	}
 	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.rows, rows), ErrInvalidReference)

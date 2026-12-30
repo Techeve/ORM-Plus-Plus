@@ -65,5 +65,5 @@ func (d *DB) checkGroupRefs(ctx context.Context, h Handle, m *model, tenant ID, 
 			}
 		}
 	}
-	return r.checkOpenRefs(ctx, tenant)
+	return r.refs.check(ctx, h, m, tenant)
 }

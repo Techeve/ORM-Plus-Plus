@@ -30,6 +30,7 @@ type Handle interface {
 type DB struct {
 	sql     *sql.DB
 	sqlRead *sql.DB // getrennter Lese-Pool (SQLite/WAL); nil = sql verwenden
+	sqlReg  *sql.DB // eigener Pool des Tenant-Registers; nil = Lese-Pool verwenden
 	dial    dialect
 	opts    openOptions
 	reg     *registry
@@ -171,10 +172,18 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 			return nil, err
 		}
 	}
+	var regDB *sql.DB
+	if rp, ok := driver.(registryPooler); ok {
+		if regDB, err = rp.connectRegistry(); err != nil {
+			_ = sdb.Close()
+			return nil, err
+		}
+	}
 	host, _ := os.Hostname()
 	d := &DB{
 		sql:           sdb,
 		sqlRead:       rdb,
+		sqlReg:        regDB,
 		dial:          dial,
 		opts:          o,
 		reg:           newRegistry(),
@@ -217,6 +226,9 @@ func (d *DB) Close() error {
 	}
 	if d.sqlRead != nil {
 		_ = d.sqlRead.Close()
+	}
+	if d.sqlReg != nil {
+		_ = d.sqlReg.Close()
 	}
 	return d.sql.Close()
 }
