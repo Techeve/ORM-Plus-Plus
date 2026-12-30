@@ -192,8 +192,7 @@ func TestReaktorUeberlebtEinePanik(t *testing.T) {
 	calls := 0
 	OnEvent[Messreihe](r.db, "messung.*", func(context.Context, CloudEvent, Tx) error {
 		if calls++; calls == 1 {
-			var leer map[string]int
-			leer["x"] = 1
+			panic("Handler kaputt")
 		}
 		return nil
 	}, Named("zaehlt"))

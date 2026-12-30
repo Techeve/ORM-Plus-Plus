@@ -36,7 +36,7 @@ func TestDoppelterUpcasterIstEinFehler(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	Register[Ticket](db, EventSourced(), ticketEvents())
 	type alt struct{ Note string }
-	um := func(a alt) (NoteAdded, error) { return NoteAdded{Note: a.Note}, nil }
+	um := func(a alt) (NoteAdded, error) { return NoteAdded(a), nil }
 	Upcast(db, "ticket.note_added", 1, um)
 	Upcast(db, "ticket.note_added", 1, um)
 	err = db.Migrate(context.Background())
