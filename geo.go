@@ -698,10 +698,58 @@ func (d *DB) createGeoPartition(ctx context.Context, q queryer, table string, ke
 			return err
 		}
 	}
-	stmts := d.dial.partitionSQL(table, []regionPlacement{r})
-	if len(pending) > 0 || stranded > 0 {
-		stmts = d.dial.adoptRegionSQL(table, key, r)
+	if len(pending) == 0 && stranded == 0 {
+		return d.execEach(ctx, q, d.dial.partitionSQL(table, []regionPlacement{r}))
 	}
+	cols, err := d.dial.tableColumns(q, table)
+	if err != nil {
+		return err
+	}
+	// Ereignisse sind unveränderlich: Ersetzt wird dort nur die Kopie desselben
+	// Ereignisses, ein abweichendes unter gleicher Nummer bleibt erhalten.
+	if slices.Contains(cols, "event_id") {
+		key = append(slices.Clip(key), "event_id")
+	}
+	return d.adoptRegion(ctx, q, d.dial.adoptRegionSQL(table, key, r))
+}
+
+// adoptAttempts: Schreibt jemand fortlaufend in die DEFAULT-Partition, gibt die
+// Übernahme irgendwann auf.
+const adoptAttempts = 20
+
+// adoptRegion übernimmt die Zeilen einer Region aus der DEFAULT-Partition. Was
+// währenddessen dorthin geschrieben wird, holt der nächste Durchgang: Erst wenn
+// nichts mehr dort liegt, nimmt ATTACH die Partition an.
+func (d *DB) adoptRegion(ctx context.Context, q queryer, a regionAdoption) error {
+	if err := d.execEach(ctx, q, a.prepare); err != nil {
+		return err
+	}
+	for attempt := 1; ; attempt++ {
+		for _, stmt := range []string{a.dropStale, a.move} {
+			if _, err := q.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		if d.afterCopyBatch != nil {
+			if err := d.afterCopyBatch(); err != nil {
+				return err
+			}
+		}
+		err := d.execEach(ctx, q, a.attach)
+		var pgErr *pgconn.PgError
+		switch {
+		case !errors.As(err, &pgErr):
+			return err
+		case pgErr.Code == "23505":
+			return fmt.Errorf("orm: doppelte Werte in %s — bereinigen (je Wert eine Zeile behalten) "+
+				"und Migrate erneut starten, es setzt fort: %w", a.part, err)
+		case pgErr.Code != "23514" || attempt >= adoptAttempts:
+			return err
+		}
+	}
+}
+
+func (d *DB) execEach(ctx context.Context, q queryer, stmts []string) error {
 	for _, s := range stmts {
 		if err := d.execDDL(ctx, q, s); err != nil {
 			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(s), " "))

@@ -342,7 +342,7 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 // offenen Transaktion beim ATTACH nicht und lehnt dann ab. Jede Anweisung
 // ist deshalb für sich wiederholbar — ein Abbruch wird beim nächsten
 // Migrate zu Ende geführt.
-func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) []string {
+func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) regionAdoption {
 	part := geoPartName(table, r.name)
 	def := geoPartName(table, geoDefaultRegion)
 	lit := sqlLit(r.name)
@@ -351,16 +351,25 @@ func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement)
 	for i, k := range key {
 		match[i] = fmt.Sprintf("p.%q = d.%q", k, k)
 	}
-	return []string{
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
-			part, table, d.tablespaceClause(r.placement)),
-		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
-		fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q CHECK ("geo" = %s)`, part, ck, lit),
-		fmt.Sprintf(`INSERT INTO %q SELECT d.* FROM %q d WHERE d."geo" = %s
-			AND NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`, part, def, lit, part, strings.Join(match, " AND ")),
-		fmt.Sprintf(`DELETE FROM %q WHERE "geo" = %s`, def, lit),
-		tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
-		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
+	return regionAdoption{
+		part: part,
+		prepare: []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
+				part, table, d.tablespaceClause(r.placement)),
+			fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
+			fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q CHECK ("geo" = %s)`, part, ck, lit),
+		},
+		// Nur in der DEFAULT-Partition wird noch geschrieben: Ihr Stand ersetzt die
+		// Kopie eines abgebrochenen Laufs. Umgehängt wird in einer Anweisung, sonst
+		// verschwände, was zwischen Kopieren und Löschen entsteht.
+		dropStale: fmt.Sprintf(`DELETE FROM %q p WHERE EXISTS (SELECT 1 FROM %q d WHERE d."geo" = %s AND %s)`,
+			part, def, lit, strings.Join(match, " AND ")),
+		move: fmt.Sprintf(`WITH moved AS (DELETE FROM %q WHERE "geo" = %s RETURNING *) INSERT INTO %q SELECT * FROM moved`,
+			def, lit, part),
+		attach: []string{
+			tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
+			fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
+		},
 	}
 }
 

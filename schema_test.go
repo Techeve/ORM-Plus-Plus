@@ -64,13 +64,14 @@ func TestPlacementSchliesstColocationAus(t *testing.T) {
 			t.Errorf("%s: %q", dialect, stmts)
 		}
 		adopt := d.adoptRegionSQL("note", []string{"id"}, regions[0])
-		if !strings.HasSuffix(adopt[0], want) {
-			t.Errorf("%s: %q", dialect, adopt[0])
+		if !strings.HasSuffix(adopt.prepare[0], want) {
+			t.Errorf("%s: %q", dialect, adopt.prepare[0])
 		}
-		if attach := adopt[5]; !strings.HasPrefix(attach, prefix+`ALTER TABLE "note" ATTACH PARTITION`) {
+		if attach := adopt.attach[0]; !strings.HasPrefix(attach, prefix+`ALTER TABLE "note" ATTACH PARTITION`) {
 			t.Errorf("%s: %q", dialect, attach)
 		}
-		if frei := d.adoptRegionSQL("note", []string{"id"}, regions[1]); strings.Contains(strings.Join(frei, " "), "SET LOCAL") {
+		frei := d.adoptRegionSQL("note", []string{"id"}, regions[1])
+		if strings.Contains(strings.Join(append(frei.prepare, frei.attach...), " "), "SET LOCAL") {
 			t.Errorf("%s: %q", dialect, frei)
 		}
 	}
