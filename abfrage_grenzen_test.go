@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -30,5 +31,38 @@ func TestLeeresOrTrifftNichts(t *testing.T) {
 	}
 	if n, err := users(Or()).Delete(); err != nil || n != 0 {
 		t.Errorf("Delete: %d %v", n, err)
+	}
+}
+
+// Negative Grenzen sind ein Versehen; still ignoriert träfe die Änderung alle Zeilen.
+func TestNegativeGrenzenSindFehler(t *testing.T) {
+	t.Parallel()
+	db, ctx := testDB(t)
+	mustInsertUser(t, db, ctx, "a@example.org")
+	mustInsertUser(t, db, ctx, "b@example.org")
+
+	for name, q := range map[string]func() QueryBuilder[User]{
+		"Limit":  func() QueryBuilder[User] { return Query[User](db, ctx).Limit(-1) },
+		"Offset": func() QueryBuilder[User] { return Query[User](db, ctx).Offset(-1) },
+	} {
+		_, errAll := q().All()
+		_, errFirst := q().First()
+		_, errSet := q().UpdateSet(Set("Name", "weg"))
+		_, errDel := q().Delete()
+		var errIter error
+		for _, err := range q().Iter() {
+			errIter = err
+		}
+		for op, err := range map[string]error{"All": errAll, "First": errFirst, "Iter": errIter, "UpdateSet": errSet, "Delete": errDel} {
+			if !errors.Is(err, ErrInvalidValue) {
+				t.Errorf("%s %s: %v, erwartet ErrInvalidValue", name, op, err)
+			}
+		}
+	}
+	if n, err := Query[User](db, ctx).Where(Eq("Name", "Test")).Count(); err != nil || n != 2 {
+		t.Errorf("Zeilen: %d %v", n, err)
+	}
+	if list, err := Query[User](db, ctx).Limit(0).All(); err != nil || len(list) != 2 {
+		t.Errorf("Limit(0) begrenzt nicht: %d %v", len(list), err)
 	}
 }

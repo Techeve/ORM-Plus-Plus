@@ -126,6 +126,9 @@ func (q *queryBuilder[T]) build() (where string, args []any, tail string, err er
 	if q.r.m == nil {
 		return "", nil, "", fmt.Errorf("orm: Model %T ist nicht registriert", *new(T))
 	}
+	if q.limit < 0 || q.offset < 0 {
+		return "", nil, "", fmt.Errorf("orm: %s: %w: Limit und Offset dürfen nicht negativ sein", q.r.m.name, ErrInvalidValue)
+	}
 	var parts []string
 	if q.r.m.tenanted() {
 		tenant, ok := tenantFrom(q.ctx)
@@ -503,7 +506,9 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 
 func (q *queryBuilder[T]) First() (*T, error) {
 	one := *q
-	one.limit = 1
+	if one.limit >= 0 { // ein negatives Limit meldet All
+		one.limit = 1
+	}
 	list, err := one.All()
 	if err != nil {
 		return nil, err
