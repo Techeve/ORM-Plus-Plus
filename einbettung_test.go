@@ -88,7 +88,7 @@ type versionierung struct {
 }
 type Mantel struct{ Zeitstempel }
 type Leerhuelle struct {
-	intern  string
+	_       string
 	Unsaved string `orm:"-"`
 }
 
