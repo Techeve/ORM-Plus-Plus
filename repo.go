@@ -181,6 +181,9 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 		args = append(args, tenant.String())
 	}
 	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
+	if r.h.db().locksRef(f) {
+		refSQL += forKeyShare
+	}
 	var one int
 	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
@@ -191,11 +194,36 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	return nil
 }
 
+// forKeyShare hält das Ziel gegen Löschen fest, nicht gegen Änderungen.
+const forKeyShare = " FOR KEY SHARE"
+
+// locksRef: Auf ein partitioniertes Ziel gibt es keinen nativen Fremdschlüssel.
+// Dort hält nur eine Zeilensperre das Ziel bis zum Schreiben fest.
+func (d *DB) locksRef(f *field) bool {
+	return f.ref != nil && f.ref.kind == kindCRUD && d.partModel(f.ref)
+}
+
+// holdingRefs führt write in einer Transaktion aus, wenn dabei Ziele zu sperren sind.
+func (r *repo[T]) holdingRefs(ctx context.Context, rv reflect.Value, fields []*field, write func(*repo[T]) error) error {
+	d := r.h.db()
+	locks := slices.ContainsFunc(fields, func(f *field) bool { return d.locksRef(f) && !rv.FieldByIndex(f.index).IsZero() })
+	if r.h.inTx() || !locks {
+		return write(r)
+	}
+	return d.Tx(ctx, func(tx Tx) error { return write(&repo[T]{h: tx, m: r.m}) })
+}
+
 func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 	tenant, geo, err := r.scope(ctx)
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.insert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error {
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
 	if err != nil {
 		return err
@@ -332,6 +360,12 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.updateFields, func(r *repo[T]) error {
+		return r.update(ctx, e, tenant)
+	})
+}
+
+func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 	rv := reflect.ValueOf(e).Elem()
 	pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID)
 	if pk.IsZero() {
@@ -419,8 +453,9 @@ func setVersion(h Handle, fv reflect.Value, v int64) {
 }
 
 // upsertRow führt einen Upsert-Schritt aus und meldet, ob er eine Zeile traf.
+// Version und Vorgabefelder übernimmt das Objekt aus der gespeicherten Zeile.
 func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, query string, vals []any) (bool, error) {
-	if r.m.version == nil {
+	if r.m.sqlc.returning == "" {
 		res, err := h.q().ExecContext(ctx, query, vals...)
 		if err != nil {
 			return false, constraintErr(err, ErrInvalidReference)
@@ -428,16 +463,63 @@ func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, que
 		n, err := res.RowsAffected()
 		return n > 0, err
 	}
-	var v int64
-	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(&v)
+	raws := make([]any, len(r.m.sqlc.returned))
+	ptrs := make([]any, len(raws))
+	for i := range raws {
+		ptrs[i] = &raws[i]
+	}
+	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(ptrs...)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	if err != nil {
 		return false, constraintErr(err, ErrInvalidReference)
 	}
-	setVersion(h, rv.FieldByIndex(r.m.version.index), v)
-	return true, nil
+	return true, r.adopt(h, rv, raws)
+}
+
+// adopt trägt die von upsertRow gelesenen Werte ins Objekt ein.
+func (r *repo[T]) adopt(h Handle, rv reflect.Value, raws []any) error {
+	for i, f := range r.m.sqlc.returned {
+		target := rv.FieldByIndex(f.index)
+		if f.version {
+			v, _ := rawInt(raws[i])
+			setVersion(h, target, v)
+			continue
+		}
+		if err := decodeField(h.db(), f, cellRef{}, target, raws[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// blankOnInsert liefert die leeren Felder, die erst prepareWrite füllt.
+func (r *repo[T]) blankOnInsert(rv reflect.Value) []*field {
+	var blank []*field
+	for _, f := range r.m.sqlc.onInsert {
+		fv := rv.FieldByIndex(f.index)
+		if f.autoCreate && fv.Interface().(timeValue).IsZero() || !f.autoCreate && fv.IsZero() {
+			blank = append(blank, f)
+		}
+	}
+	return blank
+}
+
+// existingValues sind die Werte für eine schon vorhandene Zeile: ohne Vorgaben.
+func (r *repo[T]) existingValues(vals []any, blank []*field) ([]any, error) {
+	if len(blank) == 0 {
+		return vals, nil
+	}
+	out := slices.Clone(vals)
+	for _, f := range blank {
+		v, err := encodeField(r.h.db(), f, cellRef{}, reflect.Zero(f.goType))
+		if err != nil {
+			return nil, err
+		}
+		out[slices.Index(r.m.fields, f)] = v
+	}
+	return out, nil
 }
 
 func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
@@ -445,64 +527,89 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.upsert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err error) {
+	rv := reflect.ValueOf(e).Elem()
+	blank := r.blankOnInsert(rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
+	// Vorgaben behält nur eine angelegte Zeile: ein neuer Versuch muss die Felder wieder leer sehen.
+	undo := func() {
+		for _, f := range blank {
+			rv.FieldByIndex(f.index).SetZero()
+		}
+	}
+	afterRollback(r.h, undo)
+	defer func() {
+		if err != nil {
+			undo()
+		}
+	}()
 	if err != nil {
 		return err
 	}
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
+	current, err := r.existingValues(vals, blank)
+	if err != nil {
+		return err
+	}
 	d := r.h.db()
-	rv := reflect.ValueOf(e).Elem()
-	if r.m.opts.verified {
-		return r.upsertSealed(ctx, rv, tenant, vals)
+	switch {
+	case r.m.opts.verified:
+		return r.upsertSealed(ctx, rv, tenant, vals, current)
+	case d.geoEngine(r.m) && r.m.sqlc.upsertUpdate != "":
+		return r.upsertMoved(ctx, rv, tenant, vals, current)
 	}
-	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
-		upsert := func() error {
-			hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, vals)
-			if err == nil && !hit {
-				return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
-			}
-			return err
-		}
-		if r.h.inTx() {
-			return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
-		}
-		return retryConflicts(ctx, upsert)
+	return r.upsertNative(ctx, rv, vals, current)
+}
+
+func (r *repo[T]) upsertNative(ctx context.Context, rv reflect.Value, vals, current []any) error {
+	args := slices.Clip(vals)
+	for _, i := range r.m.sqlc.upsertArgs {
+		args = append(args, current[i])
 	}
-	// Geo-Modelle: erst UPDATE nach pk (findet den Datensatz in JEDER
-	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
-	// umgezogenen Datensatz doppelt an), bei 0 Zeilen INSERT.
+	upsert := func() error {
+		hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, args)
+		if err == nil && !hit {
+			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
+		}
+		return err
+	}
+	if r.h.inTx() {
+		return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
+	}
+	return retryConflicts(ctx, upsert)
+}
+
+// upsertMoved: erst UPDATE nach pk (findet den Datensatz in JEDER Region — ein
+// ON CONFLICT träfe nur das Context-Geo und legte einen umgezogenen Datensatz
+// doppelt an), bei 0 Zeilen INSERT.
+func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
+	m := r.m
+	uvals := make([]any, 0, len(m.updateFields)+2)
+	for _, f := range m.updateFields {
+		if !f.version { // zählt die Datenbank
+			uvals = append(uvals, current[slices.Index(m.fields, f)])
+		}
+	}
+	for _, f := range m.updateLookups {
+		uvals = append(uvals, current[len(m.fields)+slices.Index(m.lookups, f)])
+	}
+	uvals = append(uvals, rv.FieldByIndex(m.pk.index).Interface().(ID).String())
+	if m.tenanted() {
+		uvals = append(uvals, tenant.String())
+	}
+	upd, uvals := r.h.db().scopeToHome(ctx, m, m.sqlc.upsertUpdate, uvals)
 	return inTransaction(ctx, r.h, func(h Handle) error {
-		pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
-		cell := r.m.cell(tenant, pk)
-		uvals := make([]any, 0, len(r.m.updateFields)+2)
-		for _, f := range r.m.updateFields {
-			if f.version {
-				continue // zählt die Datenbank
-			}
-			v, err := encodeField(d, f, cell, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
-		}
-		for _, f := range r.m.updateLookups {
-			v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
-		}
-		uvals = append(uvals, pk)
-		if r.m.tenanted() {
-			uvals = append(uvals, tenant.String())
-		}
-		upd, uvals := d.scopeToHome(ctx, r.m, r.m.sqlc.upsertUpdate, uvals)
 		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
 			return err
 		}
-		_, err = h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
+		_, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...)
 		return constraintErr(err, ErrInvalidReference)
 	})
 }
@@ -513,46 +620,50 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return err
 	}
 	d := r.h.db()
+	if !r.m.sealedRefs && (!d.geoEngine(r.m) || len(r.m.referencedBy) == 0) {
+		return r.deleteOne(ctx, r.h, id, tenant)
+	}
+	return allOrNothing(ctx, r.h, func(h Handle) error {
+		// Nur was der Aufruf wirklich löscht, darf Verweise verlieren. Die Sperre
+		// hält bis zum Ende neue Verweise fern.
+		where, args := d.pkScope(ctx, r.m, id.String(), tenant)
+		locked, err := d.lockRows(ctx, h, r.m, where, args)
+		if err != nil {
+			return err
+		}
+		if len(locked) == 0 {
+			return ErrNotFound
+		}
+		return r.deleteOne(ctx, h, id, tenant)
+	})
+}
+
+// deleteOne löscht eine Zeile samt den ondelete-Regeln, die ORM++ selbst durchsetzt.
+func (r *repo[T]) deleteOne(ctx context.Context, h Handle, id ID, tenant ID) error {
+	d := r.h.db()
 	args := []any{id.String()}
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
 	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
-	del := func(h Handle) error {
-		ids := []string{id.String()}
-		if r.m.sealedRefs {
-			// Nur was der Aufruf wirklich löscht, darf Verweise verlieren.
-			where, whereArgs := d.pkScope(ctx, r.m, id.String(), tenant)
-			locked, err := d.lockRows(ctx, h, r.m, where, whereArgs)
-			if err != nil {
-				return err
-			}
-			if len(locked) == 0 {
-				return ErrNotFound
-			}
-		}
-		// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
-		if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+	ids := []string{id.String()}
+	// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
+	if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+		return err
+	}
+	if r.m.sealedRefs {
+		if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
 			return err
 		}
-		if r.m.sealedRefs {
-			if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
-				return err
-			}
-		}
-		res, err := h.q().ExecContext(ctx, deleteSQL, args...)
-		if err != nil {
-			return constraintErr(err, ErrReferenceInUse)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
-	if r.m.sealedRefs || d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
-		return deleteTx(ctx, r.h, r.m, del)
+	res, err := h.q().ExecContext(ctx, deleteSQL, args...)
+	if err != nil {
+		return constraintErr(err, ErrReferenceInUse)
 	}
-	return del(r.h)
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 }
 
 // idChunk begrenzt die Platzhalter je Anweisung (SQLite 32766, PG 65535).
@@ -585,12 +696,7 @@ func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string
 				continue
 			}
 			for in, args := range inIDs(ids) {
-				query := f.restrictSQL + in
-				if !tenant.IsZero() && by.tenanted() {
-					query += ` AND "tenant_id" = ?`
-					args = append(args, tenant.String())
-				}
-				query, args = d.scopeToHome(ctx, by, query, args)
+				query, args := d.childScope(ctx, by, f.restrictSQL+in, args, tenant)
 				var one int
 				err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
 				if err == nil {
@@ -621,7 +727,7 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 			// Vor dem Löschen ist schon geprüft; hier folgen neu dazugekommene
 			// Zeilen. Ungültige leert die Anweisung darunter ohne neuen Hash.
 			if f.refOn == odSetNull && by.opts.verified {
-				if err := d.nullSealed(ctx, h, by, f, ids, func(*sealedRow) bool { return true }); err != nil {
+				if err := d.nullSealed(ctx, h, by, f, ids, tenant, func(*sealedRow) bool { return true }); err != nil {
 					return err
 				}
 			}
@@ -632,8 +738,8 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 					}
 					continue
 				}
-				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args)
+				query, args := d.childScope(ctx, by, fmt.Sprintf(
+					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args, tenant)
 				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
 					return err
 				}
@@ -645,21 +751,28 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 
 // cascadeChildren löscht die Kinder der gelöschten Zeilen samt deren
 // Abhängigen; restrict eine Ebene tiefer hält die Kaskade auf, wie nativ.
+// tenant ist der Mandant der gelöschten Zeilen.
 func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
-	query, scoped := d.scopeToHome(ctx, by, fmt.Sprintf(
-		"SELECT %q FROM %q WHERE %q", by.pkColumn(), by.table, f.column)+in, args)
-	children, err := queryStrings(ctx, h.q(), query, scoped)
+	where, args := d.childScope(ctx, by, fmt.Sprintf(" WHERE %q", f.column)+in, args, tenant)
+	children, err := d.lockOwned(ctx, h, by, where, args)
 	if err != nil || len(children) == 0 {
 		return err
 	}
-	if err := d.checkRestrict(ctx, h, by, children, tenant); err != nil {
-		return err
+	// Ab hier zählt je Kind dessen Mandant: Ein Ziel ohne Mandant hat Kinder vieler.
+	for _, rows := range children {
+		if err := d.checkRestrict(ctx, h, by, rows.ids, rows.owner); err != nil {
+			return err
+		}
 	}
-	query, scoped = d.scopeToHome(ctx, by, fmt.Sprintf("DELETE FROM %q WHERE %q", by.table, f.column)+in, args)
-	if _, err := h.q().ExecContext(ctx, query, scoped...); err != nil {
+	if _, err := h.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q", by.table)+where, args...); err != nil {
 		return constraintErr(err, ErrReferenceInUse)
 	}
-	return d.emulateOnDelete(ctx, h, by, children, tenant)
+	for _, rows := range children {
+		if err := d.emulateOnDelete(ctx, h, by, rows.ids, rows.owner); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {

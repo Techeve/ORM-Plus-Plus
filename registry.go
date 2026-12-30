@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,6 +96,9 @@ type model struct {
 	// (?-Platzhalter-Form; das Dialekt-Rebinding läuft weiter in dialq) —
 	// im Hot Path nur noch Lookup statt fmt.Sprintf pro Aufruf.
 	sqlc struct {
+		returned     []*field // Spalten in returning-Reihenfolge
+		onInsert     []*field // Vorgabe und autocreate: gelten nur beim Anlegen
+		upsertArgs   []int    // Werte, die upsert für eine vorhandene Zeile eigens braucht
 		selectList   string
 		insert       string
 		rows         insertPlan // zu insert, für viele Zeilen
@@ -648,7 +652,8 @@ func (m *model) buildSQL() {
 
 	var sets, upserts, upsertSets []string
 	m.updateFields = nil
-	for _, f := range m.fields {
+	m.buildReturning()
+	for i, f := range m.fields {
 		if f.pk || f.immutable {
 			continue
 		}
@@ -658,11 +663,20 @@ func (m *model) buildSQL() {
 			// Die Version zählt die Datenbank: das übergebene Objekt kann veraltet sein.
 			next := fmt.Sprintf("%q = %q.%q + 1", f.column, m.table, f.column)
 			upserts, upsertSets = append(upserts, next), append(upsertSets, next)
-			m.sqlc.returning = fmt.Sprintf(" RETURNING %q", f.column)
 			continue
 		}
-		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", f.column, f.column))
-		upsertSets = append(upsertSets, fmt.Sprintf("%q = ?", f.column))
+		value := "?"
+		if slices.Contains(m.sqlc.onInsert, f) && f.emptyIsUnset() {
+			value = fmt.Sprintf("COALESCE(NULLIF(?, ''), %q.%q)", m.table, f.column)
+		}
+		if slices.Contains(m.sqlc.onInsert, f) {
+			// excluded trüge die Vorgabe: eine vorhandene Zeile bekommt den übergebenen Wert.
+			upserts = append(upserts, fmt.Sprintf("%q = %s", f.column, value))
+			m.sqlc.upsertArgs = append(m.sqlc.upsertArgs, i)
+		} else {
+			upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", f.column, f.column))
+		}
+		upsertSets = append(upsertSets, fmt.Sprintf("%q = %s", f.column, value))
 	}
 	for _, f := range m.updateLookups {
 		lc := f.lookupColumn()
@@ -713,6 +727,30 @@ func (m *model) buildSQL() {
 		dq += ` AND tenant_id = ?`
 	}
 	m.sqlc.deleteByPK = dq
+}
+
+// emptyIsUnset: "" ist kein Wert der enum-Menge und lässt sich nicht speichern.
+func (f *field) emptyIsUnset() bool {
+	return len(f.enum) > 0 && !slices.Contains(f.enum, "")
+}
+
+// buildReturning: Version und Vorgabefelder liest Upsert aus der gespeicherten Zeile zurück.
+func (m *model) buildReturning() {
+	m.sqlc.onInsert, m.sqlc.returned, m.sqlc.upsertArgs, m.sqlc.returning = nil, nil, nil, ""
+	var cols []string
+	for _, f := range m.fields {
+		onInsert := !f.version && !f.autoUpdate && (f.autoCreate || f.hasDefault && !f.nullable)
+		if onInsert {
+			m.sqlc.onInsert = append(m.sqlc.onInsert, f)
+		}
+		if onInsert || f.version {
+			m.sqlc.returned = append(m.sqlc.returned, f)
+			cols = append(cols, f.column)
+		}
+	}
+	if len(cols) > 0 {
+		m.sqlc.returning = " RETURNING " + quoteAll(cols...)
+	}
 }
 
 // sortedByDeps liefert die Modelle topologisch sortiert (Referenzziele zuerst),

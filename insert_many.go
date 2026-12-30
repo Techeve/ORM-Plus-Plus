@@ -102,6 +102,9 @@ func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
 				args = append(args, tenant.String())
 			}
 			query, args = d.scopeToHome(ctx, f.ref, query, args)
+			if d.locksRef(f) {
+				query += forKeyShare
+			}
 			part, err := queryStrings(ctx, readQ(r.h), query, args)
 			if err != nil {
 				return err
@@ -126,7 +129,8 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	for _, o := range opts {
 		o(&bo)
 	}
-	if bo.chunk <= 0 {
+	// In der Tx der Anwendung gibt es keine Teil-Commits: alles oder nichts.
+	if bo.chunk <= 0 || r.h.inTx() {
 		bo.chunk = max(1, len(entities))
 	}
 	tenant, geo, err := r.scope(ctx)
@@ -135,7 +139,7 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	}
 	done := 0
 	for chunk := range slices.Chunk(entities, bo.chunk) {
-		err := inTransaction(ctx, r.h, func(h Handle) error {
+		err := allOrNothing(ctx, r.h, func(h Handle) error {
 			many := &repo[T]{h: h, m: r.m, refs: newRefBatch()}
 			for batch := range slices.Chunk(chunk, rowsPerInsert) {
 				if err := many.insertBatch(ctx, batch, tenant, geo); err != nil {

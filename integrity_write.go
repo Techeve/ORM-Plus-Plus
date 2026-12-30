@@ -204,7 +204,7 @@ func (r *repo[T]) updateSealed(ctx context.Context, rv reflect.Value, tenant ID,
 		if m.version != nil {
 			args = append(args, oldVersion)
 		}
-		update, args := d.scopeSwap(ctx, m, m.sqlc.update, args, seen)
+		update, args := d.scopeSwap(m.sqlc.update, args, row.geo, seen)
 		res, err := h.q().ExecContext(ctx, update, args...)
 		if err != nil {
 			return false, constraintErr(err, ErrInvalidReference)
@@ -276,18 +276,20 @@ func (d *DB) readForSwap(ctx context.Context, m *model, id string, tenant ID) (r
 }
 
 // scopeSwap ergänzt eine Änderung nach Primärschlüssel um den erwarteten Hash
-// und die Heimatregion.
-func (d *DB) scopeSwap(ctx context.Context, m *model, query string, args []any, seen []byte) (string, []any) {
+// und die Region der gelesenen Zeile.
+func (d *DB) scopeSwap(query string, args []any, geo string, seen []byte) (string, []any) {
 	if seen != nil {
 		query += fmt.Sprintf(" AND %q = ?", rowMACColumn)
 		args = append(args, seen)
 	}
-	return d.scopeToHome(ctx, m, query, args)
+	cond, args := d.geoIs(geo, args)
+	return query + ` AND ` + cond, args
 }
 
 // upsertSealed liest, prüft und ändert oder legt an; ein ON CONFLICT DO UPDATE
-// überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts.
-func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals []any) error {
+// überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts, current die
+// für eine vorhandene Zeile.
+func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
 	if !r.h.inTx() {
@@ -298,7 +300,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			case errors.Is(err, ErrNotFound):
 				done, err = r.insertNew(ctx, r.h, vals)
 			case err == nil && seen != nil:
-				done, err = r.rewrite(ctx, r.h, rv, row, tenant, vals, seen)
+				done, err = r.rewrite(ctx, r.h, rv, row, tenant, current, seen)
 			}
 			return err
 		})
@@ -312,7 +314,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 		for range 2 {
 			row, err := d.lockByPK(ctx, h, m, pk, tenant)
 			if err == nil {
-				hit, err := r.rewrite(ctx, h, rv, row, tenant, vals, nil)
+				hit, err := r.rewrite(ctx, h, rv, row, tenant, current, nil)
 				if err == nil && !hit {
 					err = ErrNotFound
 				}
@@ -352,7 +354,9 @@ func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *
 			row.raws[i] = nextVersion(row.raws[i]) // zählt die Datenbank
 			continue
 		}
-		row.raws[i] = vals[i]
+		if vals[i] != "" || !f.emptyIsUnset() {
+			row.raws[i] = vals[i] // sonst behält die Anweisung den gespeicherten Wert
+		}
 		args = append(args, vals[i])
 	}
 	for _, f := range m.updateLookups {
@@ -368,7 +372,7 @@ func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *
 	if m.tenanted() {
 		args = append(args, tenant.String())
 	}
-	update, args := d.scopeSwap(ctx, m, m.sqlc.upsertUpdate, args, seen)
+	update, args := d.scopeSwap(m.sqlc.upsertUpdate, args, row.geo, seen)
 	return r.upsertRow(ctx, h, rv, update, args)
 }
 
@@ -389,12 +393,14 @@ func (q *queryBuilder[T]) updateSealed(parts []setPart, fields []*field, sets []
 		if err != nil {
 			return err
 		}
-		for chunk := range slices.Chunk(rows, sealedChunk) {
-			n, err := q.writeSealed(h, chunk, parts, fields, sets)
-			if err != nil {
-				return err
+		for _, region := range groupBy(rows, func(r *sealedRow) string { return r.geo }) {
+			for chunk := range slices.Chunk(region, sealedChunk) {
+				n, err := q.writeSealed(h, chunk, parts, fields, sets)
+				if err != nil {
+					return err
+				}
+				total += n
 			}
-			total += n
 		}
 		return nil
 	}
@@ -409,7 +415,8 @@ func (q *queryBuilder[T]) updateSealed(parts []setPart, fields []*field, sets []
 	return total, nil
 }
 
-// writeSealed schreibt die Zuweisungen samt neuer Hashes in einer Anweisung.
+// writeSealed schreibt die Zuweisungen samt neuer Hashes in einer Anweisung;
+// rows liegen in derselben Region.
 func (q *queryBuilder[T]) writeSealed(h Handle, rows []*sealedRow, parts []setPart, fields []*field, sets []Assignment) (int64, error) {
 	d, m := q.r.h.db(), q.r.m
 	tenant, _ := tenantFrom(q.ctx)
@@ -436,8 +443,8 @@ func (q *queryBuilder[T]) writeSealed(h Handle, rows []*sealedRow, parts []setPa
 			merged[i] = mergeParts(pks, perRow, i)
 		}
 	}
-	where, args := d.scopeToHome(q.ctx, m, fmt.Sprintf(" WHERE %q IN (%s)", m.pk.column,
-		strings.TrimSuffix(strings.Repeat("?, ", len(pks)), ", ")), pks)
+	in := fmt.Sprintf(" WHERE %q IN (%s)", m.pk.column, strings.TrimSuffix(strings.Repeat("?, ", len(pks)), ", "))
+	where, args := d.rowScope(m, tenant.String(), rows[0].geo, in, pks)
 	return q.execSet(h, merged, where, args)
 }
 

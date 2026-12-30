@@ -24,13 +24,23 @@ func prefixSQL(dial dialect, col, text string) (string, []any) {
 	if head != "" {
 		key := dial.prefixKey(col)
 		parts = append(parts, key+" >= ?", key+" < ?")
-		args = append(args, head, head+"\U0010FFFF")
+		args = append(args, head, afterPrefix(head))
 	}
 	if len(head) != len(text) {
 		parts = append(parts, dial.like(col))
 		args = append(args, likeEscaper.Replace(text)+"%")
 	}
 	return "(" + strings.Join(parts, " AND ") + ")", args
+}
+
+// afterPrefix ist die kleinste Zeichenfolge hinter allen mit dem Anfang head (ASCII).
+func afterPrefix(head string) string {
+	last := len(head) - 1
+	next := rune(head[last]) + 1
+	if next == 'A' { // NOCASE und lower kennen keine Großbuchstaben: hinter "@" folgt "["
+		next = 'Z' + 1
+	}
+	return head[:last] + string(next)
 }
 
 // asciiHead ist der Anfang bis zum ersten Nicht-ASCII-Zeichen, klein.
