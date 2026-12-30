@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const geoReplicasColumn = `geo_replicas TEXT NOT NULL DEFAULT '[]'`
+
 // applySchema legt fehlende Tabellen an und ergänzt fehlende Spalten
 // (additiver Diff). Nicht-additive Änderungen sind Sache der
 // Migrations-Zustandsmaschine (Phase 3).
@@ -54,6 +56,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, rowMACColumn, d.dial.columnType(kBlob))
 				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 					return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, rowMACColumn, err)
+				}
+			}
+			if m.kind == kindCRUD && m.opts.geoMode == geoFlexible && !have["geo_replicas"] {
+				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, geoReplicasColumn)
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+					return fmt.Errorf("orm: Spalte %s.geo_replicas ergänzen: %w", m.table, err)
 				}
 			}
 			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
@@ -196,7 +204,7 @@ func createTableSQL(d *DB, m *model) []string {
 	if m.opts.geoMode == geoFlexible {
 		// Heimat + lesende Replikat-Regionen pro Datensatz (JSON-Liste;
 		// "*" = ReplicateAll, folgt der Topologie).
-		cols = append(cols, `geo_replicas TEXT NOT NULL DEFAULT '[]'`)
+		cols = append(cols, geoReplicasColumn)
 	}
 	if part {
 		constraints = append(constraints, fmt.Sprintf("PRIMARY KEY (%s)", quoteAll(m.pk.column, "geo")))
