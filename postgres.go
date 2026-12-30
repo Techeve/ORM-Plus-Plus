@@ -110,6 +110,22 @@ func (p pgDriver) open() (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openPool(cfg)
+}
+
+// registryConns: Ladung und Nachschlagen des Tenant-Registers, mehr läuft nie zugleich.
+const registryConns = 2
+
+func (p pgDriver) connectRegistry() (*sql.DB, error) {
+	cfg, err := p.poolConfig()
+	if err != nil {
+		return nil, err
+	}
+	cfg.MaxConns, cfg.MinConns, cfg.MinIdleConns = registryConns, 0, 0
+	return openPool(cfg)
+}
+
+func openPool(cfg *pgxpool.Config) (*sql.DB, error) {
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		return nil, err

@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,5 +75,51 @@ func TestBekannteInaktiveTenantsLassenNeueDurch(t *testing.T) {
 	mussOk(t, err)
 	if err := schreibeNotiz(b, neu.ID); err != nil {
 		t.Fatalf("neuer Tenant: %v", err)
+	}
+}
+
+// Mehr Transaktionen als Verbindungen: die Tenant-Prüfung wartet nicht auf den Pool.
+func TestTenantPruefungInTransaktionenBlockiertDenPoolNicht(t *testing.T) {
+	t.Parallel()
+	drv, gleichzeitig := newTestStore(t)(), 1
+	if pg, ok := drv.(pgDriver); ok {
+		pg.dsn += "&pool_max_conns=2"
+		drv, gleichzeitig = pg, 2
+	}
+	db, err := Open(drv)
+	mussOk(t, err)
+	t.Cleanup(func() { db.Close() })
+	Register[Note](db, CRUD())
+	mussOk(t, db.Migrate(context.Background()))
+	tenant, ctx := pruefTenant(t, db)
+	db.Tenants().maxAge = 0 // jede Prüfung lädt neu
+
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var belegt atomic.Int32
+	voll := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			err := db.Tx(ctx, func(tx Tx) error {
+				// Erst wenn alle Verbindungen an Transaktionen vergeben sind, prüfen.
+				if belegt.Add(1) == int32(gleichzeitig) {
+					close(voll)
+				}
+				select {
+				case <-voll:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return Repo[Note](tx).Insert(ctx, &Note{Text: "x"})
+			})
+			if err != nil {
+				t.Errorf("Insert: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := zaehle(t, db, "note", tenant); n != 8 {
+		t.Errorf("%d Notizen", n)
 	}
 }

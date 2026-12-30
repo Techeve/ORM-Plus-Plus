@@ -18,6 +18,13 @@ type readPooler interface {
 	connectRead() (*sql.DB, error)
 }
 
+// registryPooler liefert einen eigenen kleinen Pool für das Tenant-Register: Es
+// wird auch mitten in Transaktionen gelesen, und die dürfen nicht auf eine
+// Verbindung aus dem Pool warten, den sie selbst belegen. SQLite hat dafür den Lese-Pool.
+type registryPooler interface {
+	connectRegistry() (*sql.DB, error)
+}
+
 // colKind klassifiziert Spaltentypen backend-neutral; der Dialekt mappt
 // auf den physischen Typ.
 type colKind int

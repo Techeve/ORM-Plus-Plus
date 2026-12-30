@@ -119,10 +119,17 @@ func (t *TenantRegistry) reload(ctx context.Context) error {
 	return nil
 }
 
+// q liest das Register, auch mitten in einer Transaktion: nie über deren Pool.
+// Es gilt im festgeschriebenen Stand.
+func (t *TenantRegistry) q() queryer {
+	if t.d.sqlReg != nil {
+		return dialq{q: failover{autocommit{t.d.sqlReg}}, dial: t.d.dial}
+	}
+	return t.d.qr()
+}
+
 func (t *TenantRegistry) readStatuses(ctx context.Context) (map[ID]string, error) {
-	// Lese-Pool, auch mitten in einer Transaktion: die hält unter SQLite die
-	// einzige Schreibverbindung. Das Register gilt im festgeschriebenen Stand.
-	rows, err := t.d.qr().QueryContext(ctx, `SELECT t.tenant_id,
+	rows, err := t.q().QueryContext(ctx, `SELECT t.tenant_id,
 			CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`)
 	if err != nil {
@@ -243,7 +250,7 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 // einmal in der Datenbank nach: ein auf einer anderen Instanz angelegter
 // oder fertig importierter Tenant ist sofort nutzbar. Die Drosselung hält
 // Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt der Cache.
-// Gelesen wird wie in reload über den Lese-Pool.
+// Gelesen wird wie in reload über q.
 func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (string, error) {
 	if !t.takeLookupToken(cached) {
 		return cached, nil
@@ -261,7 +268,7 @@ func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (
 	t.lookups.Add(1)
 	since := t.generation()
 	var status string
-	err := t.d.qr().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
+	err := t.q().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id
 		WHERE t.tenant_id = ?`, tenant.String()).Scan(&status)
 	if t.afterRead != nil {
