@@ -279,6 +279,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		r.errf("%s: pk-Feld muss orm.ID sein", m.name)
 	}
 
+	r.checkColumns(m)
 	r.checkRules(m, "Unique", mo.uniques)
 	r.checkRules(m, "Index", mo.indexes)
 

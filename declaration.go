@@ -104,3 +104,21 @@ func (r *registry) checkRules(m *model, rule string, sets [][]string) {
 		}
 	}
 }
+
+// checkColumns: kein Feld darf auf eine Spalte der Engine oder auf eine Suchspalte fallen.
+func (r *registry) checkColumns(m *model) {
+	engine := map[string]bool{
+		"geo":          true,
+		"geo_replicas": m.kind == kindCRUD && m.opts.geoMode == geoFlexible,
+		"tenant_id":    m.tenanted(),
+	}
+	for _, f := range m.fields {
+		if engine[f.column] {
+			r.errf("%s.%s: die Spalte %q gehört der Engine — Feld umbenennen", m.name, f.name, f.column)
+		}
+		if f.lookup && m.fieldByColumn(f.lookupColumn()) != nil {
+			r.errf("%s.%s: die Spalte %q ist schon die Suchspalte von %s — eines der Felder umbenennen",
+				m.name, m.fieldByColumn(f.lookupColumn()).name, f.lookupColumn(), f.name)
+		}
+	}
+}
