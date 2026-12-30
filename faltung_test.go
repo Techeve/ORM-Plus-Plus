@@ -30,7 +30,7 @@ func archiviertesTicket(t *testing.T) (*DB, context.Context, *Ticket) {
 	if len(zeilen(t, db, "ticket_events_archive", "aggregate_id", tk.ID())) == 0 {
 		t.Fatal("Vorlauf: nichts archiviert")
 	}
-	sqlAusfuehren(t, db, `DELETE FROM ticket_snapshots WHERE aggregate_id = ?`, tk.ID().String())
+	mustExec(t, db, `DELETE FROM ticket_snapshots WHERE aggregate_id = ?`, tk.ID().String())
 	return db, ctx, tk
 }
 
@@ -55,7 +55,7 @@ func TestLoadMeldetFehlendesEreignis(t *testing.T) {
 	for _, seq := range []int{1, 2} {
 		db, ctx, tk := archiviertesTicket(t)
 		for _, table := range []string{"ticket_events", "ticket_events_archive"} {
-			sqlAusfuehren(t, db, `DELETE FROM `+table+` WHERE aggregate_id = ? AND aggregate_seq = ?`, tk.ID().String(), seq)
+			mustExec(t, db, `DELETE FROM `+table+` WHERE aggregate_id = ? AND aggregate_seq = ?`, tk.ID().String(), seq)
 		}
 		got, err := Load[Ticket](ctx, db, tk.ID())
 		if err == nil || !strings.Contains(err.Error(), "fehlt") {

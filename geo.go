@@ -277,10 +277,26 @@ func (d *DB) rebuildPartitioned(ctx context.Context, q queryer, spec geoTableSpe
 	}
 
 	if err := d.copyMissingRows(ctx, q, old, spec.table, spec.key); err != nil {
-		return err
+		return duplicateRows(err, old, spec.table)
 	}
 	_, err = q.ExecContext(ctx, fmt.Sprintf(`DROP TABLE %q`, old))
 	return err
+}
+
+// duplicateRows nennt bei verletzter Eindeutigkeit, was zu bereinigen ist. Aus
+// dem Detail der Datenbank nur die Spalten: Die Werte gehören nicht ins Log.
+func duplicateRows(err error, old, table string) error {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		return err
+	}
+	columns, _, found := strings.Cut(strings.TrimPrefix(pgErr.Detail, "Key "), "=")
+	if !found {
+		columns = pgErr.ConstraintName
+	}
+	return fmt.Errorf("orm: Zeilen aus %s verletzen in %s die Eindeutigkeit %s — Dubletten bereinigen "+
+		"(je Wert eine Zeile behalten) und Migrate erneut starten, es setzt fort: %w",
+		old, table, columns, constraintErr(err, ErrInvalidReference))
 }
 
 // copyMissingRows kopiert die Zeilen von from nach to über die Schnittmenge

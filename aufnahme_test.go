@@ -24,13 +24,6 @@ func notizenInDefault(t *testing.T, store func() Driver, texte ...string) *DB {
 	return db
 }
 
-func sqlAusfuehren(t *testing.T, db *DB, query string, args ...any) {
-	t.Helper()
-	if _, err := db.q().ExecContext(context.Background(), query, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // aufnehmen startet eine Generation, die die Region "na" deklariert.
 func aufnehmen(t *testing.T, store func() Driver, nachKopie func()) *DB {
 	t.Helper()
@@ -62,13 +55,13 @@ func TestRegionsaufnahmeBehaeltNebenherGeschriebenes(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	alt := notizenInDefault(t, store, "frueh", "spaet")
-	sqlAusfuehren(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'frueh'`)
+	mustExec(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'frueh'`)
 
 	geschrieben := false
 	neu := aufnehmen(t, store, func() {
 		if !geschrieben {
 			geschrieben = true
-			sqlAusfuehren(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'spaet'`)
+			mustExec(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'spaet'`)
 		}
 	})
 	if !geschrieben {
@@ -83,11 +76,11 @@ func TestRegionsaufnahmeNimmtDenNeuerenStand(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	alt := notizenInDefault(t, store, "alt")
-	sqlAusfuehren(t, alt, `UPDATE note SET geo = 'na'`)
+	mustExec(t, alt, `UPDATE note SET geo = 'na'`)
 	part := geoPartName("note", "na")
-	sqlAusfuehren(t, alt, fmt.Sprintf(`CREATE TABLE %q (LIKE note INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`, part))
-	sqlAusfuehren(t, alt, fmt.Sprintf(`INSERT INTO %q SELECT * FROM note`, part))
-	sqlAusfuehren(t, alt, `UPDATE note SET text = 'neu'`)
+	mustExec(t, alt, fmt.Sprintf(`CREATE TABLE %q (LIKE note INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`, part))
+	mustExec(t, alt, fmt.Sprintf(`INSERT INTO %q SELECT * FROM note`, part))
+	mustExec(t, alt, `UPDATE note SET text = 'neu'`)
 
 	erwarteInNa(t, aufnehmen(t, store, nil), "neu")
 }
@@ -100,11 +93,11 @@ func TestRegionsaufnahmeBehaeltAbweichendeEreignisse(t *testing.T) {
 	alt := notizenInDefault(t, store)
 	tenant := neuerTenant(t, alt, "Mandant")
 	ticketMitNotiz(t, alt, inRegion(tenant, "eu-central"))
-	sqlAusfuehren(t, alt, `UPDATE ticket_events SET geo = 'na'`)
+	mustExec(t, alt, `UPDATE ticket_events SET geo = 'na'`)
 	part := geoPartName("ticket_events", "na")
-	sqlAusfuehren(t, alt, fmt.Sprintf(`CREATE TABLE %q (LIKE ticket_events INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`, part))
-	sqlAusfuehren(t, alt, fmt.Sprintf(`INSERT INTO %q SELECT * FROM ticket_events WHERE aggregate_seq = 1`, part))
-	sqlAusfuehren(t, alt, `UPDATE ticket_events SET event_id = 'anderes' WHERE aggregate_seq = 1`)
+	mustExec(t, alt, fmt.Sprintf(`CREATE TABLE %q (LIKE ticket_events INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`, part))
+	mustExec(t, alt, fmt.Sprintf(`INSERT INTO %q SELECT * FROM ticket_events WHERE aggregate_seq = 1`, part))
+	mustExec(t, alt, `UPDATE ticket_events SET event_id = 'anderes' WHERE aggregate_seq = 1`)
 
 	db, err := Open(store())
 	if err != nil {
