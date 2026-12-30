@@ -279,13 +279,8 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		r.errf("%s: pk-Feld muss orm.ID sein", m.name)
 	}
 
-	for _, set := range append(mo.uniques, mo.indexes...) {
-		for _, fn := range set {
-			if m.fieldByName(fn) == nil {
-				r.errf("%s: Unique/Index nennt unbekanntes Feld %q", m.name, fn)
-			}
-		}
-	}
+	r.checkRules(m, "Unique", mo.uniques)
+	r.checkRules(m, "Index", mo.indexes)
 
 	if mo.verified {
 		r.checkVerifiable(m)

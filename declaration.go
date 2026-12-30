@@ -87,3 +87,20 @@ func asksForSecrecy(tag string) bool {
 	}
 	return false
 }
+
+// checkRules: Unique und Index brauchen Felder, deren Spalten vergleichbar sind.
+func (r *registry) checkRules(m *model, rule string, sets [][]string) {
+	for _, set := range sets {
+		if len(set) == 0 {
+			r.errf("%s: orm.%s ohne Felder", m.name, rule)
+		}
+		for _, name := range set {
+			switch f := m.fieldByName(name); {
+			case f == nil:
+				r.errf("%s: orm.%s nennt unbekanntes Feld %q", m.name, rule, name)
+			case f.encrypted && !f.lookup:
+				r.errf("%s: orm.%s über %s: encrypted braucht dafür lookup (Ciphertext ist nicht vergleichbar)", m.name, rule, name)
+			}
+		}
+	}
+}
