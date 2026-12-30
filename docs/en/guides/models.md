@@ -41,8 +41,8 @@ type ProviderAccount struct {
 | `version` | Column for optimistic locking on `Update` |
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |
 | `ref=Model[,ondelete=…]` | Reference to another model |
-| `enum=a\|b\|c` | Value set for string fields (native CHECK, engine-checked everywhere) |
-| `default=…` | Default when the field holds the zero value at insert |
+| `enum=a\|b\|c` | Value set for string fields (native CHECK, engine-checked everywhere); empty only with `""` in the set or with `default` |
+| `default=…` | Default when the field holds the zero value on creation |
 | `encrypted` | Field is stored encrypted |
 | `immutable` | Write-once: unchangeable after insert |
 | `required` | Must be set at insert (zero value ⇒ `ErrRequiredField`) |
@@ -53,6 +53,19 @@ type ProviderAccount struct {
 pointer fields (`*string`, `*time.Time`) allow `NULL`. You do **not** declare
 `tenant_id` or the geo columns — they are implicitly present in every table
 and controlled via the context.
+
+Times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above
+`math.MaxInt64` cannot be stored (`ErrInvalidValue`).
+
+## What Migrate rejects
+
+- an embedded struct with exported fields (other than `orm.Aggregate`): write the
+  fields into the model, keep it as a named field with `orm:"json"`, or exclude
+  it with `orm:"-"`
+- a field on an engine column (`geo`, `tenant_id`, with `GeoFlexible`
+  `geo_replicas`) or on the search column `<column>_lookup` of a `lookup` field
+- `orm.Unique`/`orm.Index` without fields, with an unknown field, or over an
+  `encrypted` field without `lookup`
 
 ## Scope and geo options
 

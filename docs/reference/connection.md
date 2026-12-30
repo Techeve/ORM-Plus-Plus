@@ -29,6 +29,9 @@ eine Verbindung. Die Vorgaben lassen sich in der DSN ändern:
 | `connect_timeout` | Sekunden je Server beim Verbindungsaufbau | `5` |
 | `statement_timeout` | Millisekunden je Anweisung, prüft der Server | aus |
 
+Zusätzlich zu `pool_max_conns` hält jede Instanz bis zu zwei Verbindungen für
+das Tenant-Register. In `max_connections` des Servers mitrechnen.
+
 **Mehrere Server:** Mit `orm.Yugabyte` gehören alle regional nahen Knoten in die
 DSN. Neue Verbindungen verteilen sich reihum auf sie:
 

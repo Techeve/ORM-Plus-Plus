@@ -84,7 +84,10 @@ mandantenfähig:
 | `ormpp_leases` | Koordination (Migrations-Leader, Projektions-Worker), mit Fencing |
 | `ormpp_tenants` | Eingebautes Tenant-Register (siehe [Multi-Tenancy](/guides/multi-tenancy/)) |
 | `ormpp_geo_regions` | Topologie-Register mit Lebenszyklus (siehe [Geo-Partitionierung](/guides/geo/)) |
-| `ormpp_outbox` / `ormpp_checkpoints` | Event-Trigger-Kette und Projektions-Stände |
+| `ormpp_checkpoints` | Stände der Projektionen und Reaktoren |
+| `ormpp_event_types` | Wörterbuch der Ereignistypen |
+| `ormpp_dualwrite_queue` / `ormpp_dualwrite_ids` | Änderungen der alten Generation während einer Migration, ID-Zuordnung alt→neu |
+| `ormpp_tenant_imports` | Marke eines begonnenen Imports |
 
 Details zu Migrations-Zustandsmaschine und Geo-Modi stehen in den jeweiligen
 Anleitungen — diese Tabelle ist die Landkarte, nicht die Bedienungsanleitung.
@@ -123,7 +126,8 @@ Unterpakete für die öffentliche API. Die wichtigsten Dateien:
 | `repo.go` | `Repository[T]` — CRUD auf klassischen Modellen |
 | `aggregate.go` / `event.go` | `orm.Aggregate`, Event-Fold-Kern |
 | `projection.go` | Worker-Loop, Checkpoints, `OnEvent`/`Watch`, Snapshots |
-| `migrator.go` | Zustandsmaschine expanding → backfill → dual-write → finalizing |
+| `migrator.go` / `dualwrite.go` | Zustandsmaschine expanding → backfill → dual-write → finalizing, Nachlauf |
+| `tenants.go` / `import*.go` | Tenant-Register, Export, Purge und Import |
 | `instances.go` | Instanzregister und Leases mit Fencing |
 
 Diese Landkarte richtet sich an alle, die den Code selbst lesen — für die

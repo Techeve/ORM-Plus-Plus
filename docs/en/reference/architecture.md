@@ -82,7 +82,10 @@ the tenant and topology registers — are themselves tenant-scoped:
 | `ormpp_leases` | Coordination (migration leader, projection workers), with fencing |
 | `ormpp_tenants` | Built-in tenant registry (see [Multi-Tenancy](/en/guides/multi-tenancy/)) |
 | `ormpp_geo_regions` | Topology register with lifecycle (see [Geo-Partitioning](/en/guides/geo/)) |
-| `ormpp_outbox` / `ormpp_checkpoints` | Event trigger chain and projection positions |
+| `ormpp_checkpoints` | Positions of projections and reactors |
+| `ormpp_event_types` | Dictionary of event types |
+| `ormpp_dualwrite_queue` / `ormpp_dualwrite_ids` | Changes of the old generation during a migration, ID mapping old→new |
+| `ormpp_tenant_imports` | Mark of a started import |
 
 Details on the migration state machine and geo modes live in the respective
 guides — this table is the map, not the manual.
@@ -120,7 +123,8 @@ sub-packages for the public API. The most important files:
 | `repo.go` | `Repository[T]` — CRUD on classic models |
 | `aggregate.go` / `event.go` | `orm.Aggregate`, event fold core |
 | `projection.go` | Worker loop, checkpoints, `OnEvent`/`Watch`, snapshots |
-| `migrator.go` | State machine expanding → backfill → dual-write → finalizing |
+| `migrator.go` / `dualwrite.go` | State machine expanding → backfill → dual-write → finalizing, tail |
+| `tenants.go` / `import*.go` | Tenant registry, export, purge and import |
 | `instances.go` | Instance registry and leases with fencing |
 
 This map is for anyone reading the code itself — for using the library, the

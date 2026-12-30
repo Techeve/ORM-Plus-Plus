@@ -55,6 +55,7 @@ DB-Details.
 | `context.go` | `WithTenant`, `WithGeo`, `ReplicateTo`, `ReplicateAll` |
 | `options.go` | Alle Option-Typen: `OpenOption`, `ModelMode`, `ModelOption`, `BatchOption`, `Role` |
 | `registry.go` | Tag-Parsing, Validierung (inkl. ES: Aggregate-Einbettung, Apply), Referenzauflösung, Topo-Sort, Checksum |
+| `declaration.go` | Deklarationsprüfungen: eingebettete Structs, Felder auf Engine-Spalten, `Unique`/`Index`-Regeln, `encrypted` in Ereignis-Payloads |
 | `driver.go` | `Driver`-Interface, `dialect`-Interface (rebind/columnType/autoPK/forUpdate/Trigger-DDL), `dialq`-Rebind-Wrapper |
 | `sqlite.go` | SQLite-Treiber + Dialekt: WAL, FK, txlock=immediate, MaxOpenConns=1 (modernc.org/sqlite) |
 | `postgres.go` | PostgreSQL-/YugabyteDB-Treiber + Dialekt: pgxpool unter database/sql, Verteilung auf alle Server der DSN, $n-Rebind, BIGINT/JSONB/BYTEA, FOR UPDATE, plpgsql-Trigger |
@@ -67,9 +68,16 @@ DB-Details.
 | `values.go` | Typ-Konversionen, `scanModelRows[T]` (inkl. Aggregat-Verdrahtung bei ES) |
 | `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |
+| `import_read.go`, `import_check.go`, `import_spool.go` | Export-Strom lesen und jeden Satz prüfen, Vorprüfung vor dem Löschen, verschlüsselte Zwischendatei |
+| `import_claim.go` | Ein Import oder Purge je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
+| `retry.go` | Wiederholung bei Schreibkonflikt und Deadlock (`40001`/`40P01`) |
+| `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen |
 | `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (GeoFlexible) |
+| `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
+| `encrypt.go`, `lookup.go` | `EncryptFields`; Blind-Index der `lookup`-Felder |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
+| `rowkey.go` | Stelle einer Zeile (PK, Geo, Tenant) für Umstellungen, Blättern |
 | `integrity.go`, `integrity_form.go` | `Verified`: Hash je Zeile (`row_mac`), Schlüsselableitung, Normalform der Werte, Prüfung beim Lesen |
 | `integrity_write.go`, `integrity_delete.go`, `integrity_run.go` | `Verified`: Schreibwege (lesen, prüfen, neu versiegeln; außerhalb einer Tx ohne Sperre mit Vergleich des gelesenen Hashes), setnull beim Löschen, `SealExisting`/`VerifyIntegrity`, Startprüfung |
 | `observe.go` | `MigrationStatus` (Phase/Fortschritt/Worker je Region), `Health` (Instanzen/Lag/Regionen) |
@@ -77,13 +85,17 @@ DB-Details.
 | `query.go` | `QueryBuilder[T]` + freies `orm.Query[T]` (läuft auch gegen ES-Read-Models) |
 | `event.go` | `Event`, `CloudEvent`, `Position`, `Events`/`E`/`V`, Typ-Wörterbuch, Hot/Archiv-Union-Quelle |
 | `aggregate.go` | `orm.Aggregate`: `New`/`Load`/`Append`/`Refresh`/`AtVersion`/`AtTime`/`History`, Fold-Kern |
+| `aggregate_errors.go` | Fehler einzelner Aggregate, Panik in `Apply`/Upcaster/Reaktor als Fehler |
 | `append_queue.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region) |
 | `upcast.go` | `orm.Upcast`, Dekodierung mit Upcaster-Kette, Migrate-Validierung |
 | `worker.go` | Hintergrundarbeit: ein Worker je Region, Leases, Fristen und Pausen, Herzschlag, Dual-Write-Nachlauf |
 | `projection.go` | Checkpoints, eingebaute Projektion, `OnEvent`/`Named`, Snapshots, Archivierung, `RebuildProjection`/`RebuildView`, WaitFor |
 | `stream.go` | `Stream`, `Watch`, In-Process-Live-Hub |
 | `migration.go` | Deklarations-API: `MigrationPlan`/`RowsPerSecond`, `MigrationTo`, `ReplaceModel[Old,New]` (V-Suffix-Konvention), `BatchScript`/`Batch` (Checkpoints) |
-| `migrator.go` | Zustandsmaschine idle→expanding→backfill→dual-write→finalizing, Backfill (checkpointed/drosselbar), Dual-Write-Trigger + Queue-Drain, `FinalizeMigration`, deprecated-Verwaltung |
+| `migrator.go` | Zustandsmaschine idle→expanding→backfill→dual-write→finalizing, Backfill (checkpointed/drosselbar), Dual-Write-Trigger, `FinalizeMigration`, deprecated-Verwaltung |
+| `dualwrite.go`, `dualwrite_replay.go` | Nachlauf: Warteschlange abarbeiten, Einträge anwenden, Fehlerhaftes zurückstellen |
+| `replace_rows.go`, `replace_ids.go`, `replace_refs.go` | Zeilen eines `ReplaceModel` umrechnen und schreiben, ID-Zuordnung alt→neu, Verweisprüfung |
+| `dataerror.go` | Fehler, die an den Daten einer Zeile liegen, von Verbindungsfehlern unterscheiden |
 | `instances.go` | Instanzregister (`ormpp_instances`, Heartbeat/TTL) + Leases mit Fencing (`ormpp_leases`) |
 
 Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Phase 3), `crypto_test.go`/`observe_test.go` (Phase 5), `geo_test.go` (Phase 6), `import_test.go` (Phase 7) — laufen **unverändert** gegen alle drei Backends. Backend-Wahl über `ORMPP_TEST_BACKEND` (sqlite|postgres|yugabyte) + `ORMPP_TEST_DSN` (`backend_test.go`: Schema-pro-Test-Isolation). Lokal: `docker compose up -d` (PG auf 5433, YB-YSQL auf 5434), siehe README.

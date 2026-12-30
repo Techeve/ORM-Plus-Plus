@@ -66,6 +66,13 @@ state without waiting for a worker. Every `Append` then triggers the chain:
 built-in projection (catches up, forward only) → `OnEvent` reactors →
 `Watch` streams.
 
+- On writing, `Apply` receives the stored payload, the same as on reading: fields
+  with `json:"-"` and unexported fields are empty.
+- If an `Append` sets or changes a `ref` field, the target must exist in the same
+  tenant (`ErrInvalidReference`).
+- If an `Append` fails inside a `Tx`, nothing of it remains and the `Tx` stays
+  usable.
+
 ## Many writers
 
 Appends to different aggregates may run at the same time. On PostgreSQL and
@@ -89,6 +96,7 @@ zone, err = orm.Load[DNSZone](ctx, db, zoneID, orm.WaitFor(pos, 2*time.Second))
 
 old, err := zone.AtVersion(ctx, 42)   // state after event 42
 old, err  = zone.AtTime(ctx, ts)      // state at a point in time
+                                      // AtVersion below 1 ⇒ ErrNotFound
 
 for ev, err := range zone.History(ctx) {  // event stream (audit) as CloudEvents
 	fmt.Println(ev.Sequence, ev.Type, ev.Time, ev.Data)
@@ -101,7 +109,9 @@ for ev, err := range zone.History(ctx) {  // event stream (audit) as CloudEvents
 lease-coordinated, rebuildable — for derived read views, search indexes,
 notification fan-out. Handlers must be **idempotent** and safe for concurrent
 calls: with several regions each one delivers its own events, in order only
-within the region.
+within the region. An invalid pattern makes `StartWorkers` fail. A panic in the
+handler becomes an error, the checkpoint stays. Matching reactors also receive
+event types this instance does not declare.
 
 ```go
 orm.OnEvent[DNSZone](db, "zone.*",
@@ -112,7 +122,14 @@ orm.OnEvent[DNSZone](db, "zone.*",
 ```
 
 **`Watch` — the fast path.** Ephemeral live notification to connected clients
-(SSE/WebSocket).
+(SSE/WebSocket). `Watch` filters tenant and home region before the buffer; a
+receiver that reads too slowly loses events.
+
+## Rebuild
+
+`orm.RebuildProjection[DNSZone](ctx, db)` rebuilds the read model, for example
+after a change to `Apply`. An aggregate that cannot be folded does not hold up
+the others; the call returns the errors collected.
 
 ## Upcasters (event schema versions)
 
@@ -127,8 +144,12 @@ orm.Upcast(db, "zone.record_added", 1,
 )
 ```
 
+An upcaster hangs on the event name only. `Migrate` rejects the same version
+registered twice: names with upcasters must be unique across all models.
+
 ## Snapshots
 
 Snapshots are created automatically per model policy (`SnapshotEvery`),
 asynchronously, never in the write path. `Load` folds snapshot + remaining
-events transparently.
+events transparently. Fields with `json:"-"` are kept in snapshots and exports;
+with your own `SnapshotMarshal` the app is responsible for them.

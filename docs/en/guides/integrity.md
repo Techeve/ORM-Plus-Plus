@@ -42,6 +42,7 @@ then add `orm.SealOnly()` again, switch the key, call `SealExisting` and remove
 |---|---|
 | Field changed, row inserted or copied | yes |
 | Row moved to another tenant | yes |
+| Value stored differently (binary instead of text, time written another way) | yes |
 | Check value deleted or taken from another row | yes |
 | Row copied to another region (only with a topology) | only by `Get`, on writes and with `VerifyIntegrity` |
 | Row deleted | no |

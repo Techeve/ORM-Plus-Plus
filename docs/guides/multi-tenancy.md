@@ -53,8 +53,8 @@ err     = tenants.Archive(ctx, id)   // blockiert neue Schreibvorgänge, Bestand
 // inkl. Events, Snapshots und Archiv):
 err = tenants.Export(ctx, id, w)
 
-// Recht auf Vergessenwerden: physisches Löschen ALLER Daten des Tenants.
-// Zweistufig: Tenant muss archiviert sein (sonst ErrTenantNotArchived);
+// Recht auf Vergessenwerden: physisches Löschen ALLER Daten des Tenants,
+// auch in den Tabellen einer laufenden Migration. Zweistufig: Tenant muss archiviert sein (sonst ErrTenantNotArchived);
 // der Vorgang wird auditiert.
 err = tenants.Purge(ctx, id)
 ```
@@ -72,11 +72,28 @@ err = tenants.Import(orm.WithGeo(ctx, "eu-central"), id, r)
 
 Worauf Verlass ist:
 
+- **Erst prüfen, dann löschen.** Jeder Satz wird geprüft, bevor er
+  geschrieben wird; ein fehlerhafter Strom ergibt `ErrInvalidExport`. Hält der
+  Tenant Daten, prüft der Import den ganzen Strom, bevor er etwas löscht.
+  Dafür liest er ihn zweimal: Ein `io.ReadSeeker` wird zurückgespult, jeder
+  andere Strom landet verschlüsselt in einer Datei in `os.TempDir()`, die danach
+  wieder verschwindet. Ein leerer Tenant wird stapelweise geprüft und
+  geschrieben.
+- **Einer zur Zeit.** Je Tenant läuft ein Import oder `Purge`, sonst
+  `ErrTenantBusy`. Laufen weitere Instanzen, wartet der Import vor dem
+  Schreiben rund 16,5 s.
 - **Kein stiller Halb-Zustand.** Während des Imports steht der Tenant auf
-  `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`.
-  Bricht der Import ab, bleibt der Status stehen — der Tenant ist danach
-  erkennbar unvollständig, nicht heimlich halb gefüllt. Ein erneuter Import
-  verwirft den Rest und führt zum korrekten Endstand.
+  `importing`, jeder Schreibzugriff und `Export` scheitern mit
+  `ErrImportIncomplete`. Bricht der Import ab, nachdem er etwas geändert hat,
+  bleibt der Status stehen — der Tenant ist erkennbar unvollständig. Ein
+  erneuter Import verwirft den Rest und führt zum korrekten Endstand. Ein
+  `Archive` während des Imports bleibt gültig.
+- **Verweise bleiben im Tenant.** Fehlt ein Ziel ganz, auf das kein
+  Fremdschlüssel zeigt (event-sourced oder geo-partitioniert), wird der Verweis
+  wie im Bestand übernommen und im Log als Warnung gemeldet.
+- **Reaktoren warten.** `OnEvent` bekommt die Events erst nach dem Import.
+  Solange er läuft, wartet der Reaktor der Region. Reste eines abgebrochenen
+  Imports überspringt er.
 - **Abgeschnittene Ströme fallen auf.** Der Export endet mit einer
   Schlusszeile; fehlt sie, lehnt der Import ab.
 - **Geheimnisse werden neu verschlüsselt** — mit dem aktuellen Schlüssel

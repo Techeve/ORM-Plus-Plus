@@ -18,7 +18,7 @@ type Repository[T any] interface {
 	Get(ctx, id orm.ID) (*T, error)           // ErrNotFound
 	GetForUpdate(ctx, id orm.ID) (*T, error)  // Tx only (else ErrRequiresTx)
 	Update(ctx, entity *T) error              // ErrVersionConflict with `version`
-	Upsert(ctx, entity *T) error
+	Upsert(ctx, entity *T) error              // create or overwrite
 	Delete(ctx, id orm.ID) error
 	Query(ctx) QueryBuilder[T]
 }
@@ -35,6 +35,17 @@ acc.Name = "Cloudflare Production"
 err = accounts.Update(ctx, acc)    // version conflict ⇒ ErrVersionConflict
 err = accounts.Delete(ctx, acc.ID)
 ```
+
+**`Upsert`** creates the row or overwrites the existing one with the values you
+pass, **empty ones included**. `default` and `autocreate` apply only when the row
+is created. Tag whatever an existing row must always keep as `immutable`. Two
+exceptions: `autocreate` fields and `enum` fields whose set lacks `""` keep the
+stored value when you pass an empty one. Version, default and `autocreate` fields hold
+the stored values in the object afterwards. If the ID belongs to another tenant,
+`Upsert` returns `ErrUniqueConflict`.
+
+`Delete` and the `ondelete` rules apply completely or not at all, also inside
+your own `Tx`, which stays usable.
 
 ## Query builder
 
@@ -53,6 +64,9 @@ Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
 `IsNull`, `NotNull`, `And`, `Or`, `Not`. Field names are the struct's **Go field
 names**; unknown fields ⇒ error at build time, not at runtime. The tenant
 filter (and geo scope) is **always** injected automatically.
+
+`And()` without conditions matches every row, `Or()` and `In` without values
+match none. A negative `Limit` or `Offset` is an error (`ErrInvalidValue`).
 
 For search-as-you-type there is `orm.Prefix("Name", text)`: matches at the start
 of a value, case-insensitively. With the `orm:"prefix"` tag an index carries the
@@ -75,10 +89,16 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-The **insert strategy is chosen by the engine**, not the caller — today one
-prepared statement per transaction on every backend. `Limit` and `Offset` apply
-to reads only; with `UpdateSet`/`Delete` they are an error.
-Tenant, reference, `enum` and `required` checks apply in every path.
+The **insert strategy is chosen by the engine**, not the caller: PostgreSQL and
+YugabyteDB get up to 500 rows per statement, SQLite one prepared statement per
+transaction. If `InsertMany` fails inside your own `Tx`, nothing of it remains.
+`Limit` and `Offset` apply to reads only; with `UpdateSet`/`Delete` they are an
+error. Tenant, reference, `enum` and `required` checks apply in every path.
+
+`UpdateSet` and `Delete` change everything or nothing. `UpdateSet` checks every
+assignment, even if no row matches: the value must fit the field type without
+loss (else `ErrInvalidValue`), and `required`, `enum` and references apply as on
+insert. `nil` empties a pointer field.
 
 ## Pessimistic locking & transactions
 

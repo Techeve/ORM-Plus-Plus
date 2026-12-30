@@ -53,8 +53,8 @@ err     = tenants.Archive(ctx, id)   // blocks new writes, existing data stays r
 // snapshots and archive):
 err = tenants.Export(ctx, id, w)
 
-// Right to be forgotten: physical deletion of ALL of the tenant's data.
-// Two-stage: the tenant must be archived (else ErrTenantNotArchived);
+// Right to be forgotten: physical deletion of ALL of the tenant's data,
+// also in the tables of a running migration. Two-stage: the tenant must be archived (else ErrTenantNotArchived);
 // the operation is audited.
 err = tenants.Purge(ctx, id)
 ```
@@ -72,11 +72,26 @@ err = tenants.Import(orm.WithGeo(ctx, "eu-central"), id, r)
 
 What you can rely on:
 
+- **Check first, delete later.** Every record is checked before it is written;
+  a faulty stream yields `ErrInvalidExport`. If the tenant holds data, the import
+  checks the whole stream before it deletes anything. It reads the stream twice
+  for that: an `io.ReadSeeker` is rewound, any other stream goes encrypted into a
+  file in `os.TempDir()` that is removed afterwards. An empty tenant is checked
+  and written batch by batch.
+- **One at a time.** One import or `Purge` runs per tenant, else
+  `ErrTenantBusy`. If other instances are running, the import waits about 16.5 s
+  before writing.
 - **No silent half state.** During the import the tenant sits at
-  `importing` and every write fails with `ErrImportIncomplete`. If the
-  import aborts, that status stays — the tenant is visibly incomplete
-  rather than quietly half filled. Running the import again discards the
-  remains and reaches the correct end state.
+  `importing`; every write and `Export` fail with `ErrImportIncomplete`. If the
+  import aborts after it changed something, that status stays — the tenant is
+  visibly incomplete. Running the import again discards the remains and reaches
+  the correct end state. An `Archive` during the import stays in effect.
+- **References stay within the tenant.** If a target is missing altogether and no
+  foreign key points at it (event-sourced or geo-partitioned), the reference is
+  taken over as it was and reported as a warning in the log.
+- **Reactors wait.** `OnEvent` receives the events only after the import. While
+  it runs, the region's reactor waits. It skips the remains of an aborted
+  import.
 - **Truncated streams are caught.** The export ends with a terminator
   line; without it the import refuses.
 - **Secrets are re-encrypted** with the target database's current key,

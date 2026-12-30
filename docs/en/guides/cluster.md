@@ -70,5 +70,7 @@ db.StartWorkers(ctx)
   takes over at the checkpoint.
 - **`Append`/CRUD during migration:** allowed at any time (online migration);
   the engine handles dual-write.
+- **Broken aggregate** (error or panic in `Apply`/upcaster): the others keep
+  going. The projection skips it, reports it in the log and catches it up later.
 - **Network split to the DB:** operations return pool errors; workers pause and
   resume at the checkpoint after reconnect.
