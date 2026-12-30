@@ -66,6 +66,7 @@ state without waiting for a worker. Every `Append` then triggers the chain:
 built-in projection (catches up, forward only) → `OnEvent` reactors →
 `Watch` streams.
 
+- A `unique` value already taken is `ErrUniqueConflict`.
 - On writing, `Apply` receives the stored payload, the same as on reading: fields
   with `json:"-"` and unexported fields are empty.
 - If an `Append` sets or changes a `ref` field, the target must exist in the same

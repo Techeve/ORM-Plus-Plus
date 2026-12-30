@@ -45,7 +45,8 @@ für die er geschrieben wurde. Kopiert ihn jemand mit Schreibzugriff auf die
 Datenbank woandershin, schlägt das Lesen fehl. Einen älteren Wert derselben
 Zelle zurückzuspielen, fällt dagegen nicht auf.
 
-Der Suchindex eines `lookup`-Felds ist nicht gebunden. Dafür vergleichen
+Der Suchindex eines `lookup`-Felds gilt je Tabelle, Spalte und Tenant, aber nicht
+je Zeile. Dafür vergleichen
 `First`, `All` und `Iter` jeden Treffer mit dem gesuchten Wert und melden einen
 Fehler, wenn er nicht passt. `UpdateSet` und `Delete` tun das ebenso: Sie lesen
 die Treffer vorher gesperrt, in derselben Transaktion. `Count` und `Exists` tun
@@ -70,6 +71,12 @@ Werte mehr annimmt. Ist noch etwas übrig, meldet `Migrate`
 `ErrUnboundCiphertext`. Auch `orm.EncryptFields` verschlüsselt damit keinen
 Klartext mehr; für einen solchen Schritt muss `RequireBound` einmal weg.
 
+Kommt eine `encrypted`-Pflichtspalte nachträglich dazu, sind ihre Zellen zuerst
+leer. `Migrate` füllt sie mit einem verschlüsselten Leerwert. Mit `RequireBound`
+lehnt ORM++ leere Zellen danach ab: ab dem ersten Start, der mindestens einen Tag
+später liegt, wenn `FinalizeMigration` gelaufen ist und keine Instanz mit älterem
+Schema mehr läuft. `NULL` in Pointer-Feldern bleibt erlaubt.
+
 Läuft nur eine Instanz, darf Schritt 1 entfallen: alte Version beenden, neue
 starten.
 
@@ -81,6 +88,32 @@ immer Klartext. Sieht ein Wert wie Ciphertext aus und lässt sich nicht öffnen,
 gilt er in `string`-Feldern als Klartext, wenn er gültiges UTF-8 ist. In
 `[]byte`-Feldern, ohne gültiges UTF-8 oder mit `RequireBound` bricht der Schritt
 ab und nennt Tabelle, Schlüssel und Feld.
+
+Klartext nimmt der Schritt nur an, solange die Umstellung der Spalte läuft. Ist
+sie abgeschlossen, bricht ein erneuter Lauf an Klartext ab; den Wert dann über die
+Anwendung neu setzen. Einen unterbrochenen Schritt vor einem Update von ORM++ mit
+der bisherigen Version zu Ende bringen.
+
+## Suchindex
+
+Der Index eines `lookup`-Felds entsteht mit einem eigenen Schlüssel. Er liegt in
+der Tabelle `ormpp_lookup_key`, verpackt mit dem Hauptschlüssel.
+
+- **Schlüsselwechsel:** Suche und `unique` wirken weiter, neu aufgebaut wird
+  nichts. ORM++ verpackt nur den Indexschlüssel neu, beim Start oder wenige
+  Sekunden nach einem Wechsel im Betrieb. So lange muss der alte Hauptschlüssel
+  noch verfügbar sein.
+- **Sicherung:** `ormpp_lookup_key` gehört dazu. Fehlt die Zeile, startet die
+  Anwendung nicht.
+- **Update von einer älteren Version:** `Migrate` stellt vorhandene Werte um,
+  sobald keine Instanz der alten Version mehr läuft. Bei einem rollenden Update
+  ist das der nächste Start danach. **Zurück auf die ältere Version geht es dann
+  nicht mehr**, sie fände die neuen Werte nicht. Bis alles umgestellt ist, den
+  Hauptschlüssel nicht wechseln.
+- **Grenze:** Der Indexschlüssel bleibt bei einem Wechsel derselbe. Wer den alten
+  Hauptschlüssel und eine alte Kopie der Datenbank hat, könnte auch neue
+  Suchwerte durch Ausprobieren zuordnen. Neue verschlüsselte Werte öffnet er
+  damit nicht.
 
 ## Beispiel: Schlüsselrotation
 
@@ -109,6 +142,7 @@ db, err := orm.Open(orm.Postgres(dsn),
 Rotation braucht keinen Migrationsschritt: sobald das KMS eine neue
 `CurrentKeyID()` liefert, verschlüsseln alle folgenden Schreibvorgänge damit.
 Alte Zeilen bleiben lesbar, weil ihr Ciphertext die ursprüngliche Key-ID trägt
-und `Key(id)` sie auflöst — Alt- und Neuschlüssel koexistieren, bis ein
+und `Key(id)` sie auflöst. Suchfelder finden sie weiterhin
+([Suchindex](#suchindex)). Alt- und Neuschlüssel koexistieren, bis ein
 Batch-Migrationsprozess (siehe [Migration](/guides/migration/)) die
 Bestandszeilen bei Gelegenheit neu verschlüsselt.

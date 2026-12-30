@@ -86,6 +86,7 @@ the tenant and topology registers — are themselves tenant-scoped:
 | `ormpp_event_types` | Dictionary of event types |
 | `ormpp_dualwrite_queue` / `ormpp_dualwrite_ids` | Changes of the old generation during a migration, ID mapping old→new |
 | `ormpp_tenant_imports` | Mark of a started import |
+| `ormpp_lookup_key` | Key of the search index, wrapped with the master key (exactly one row; belongs in every backup) |
 
 Details on the migration state machine and geo modes live in the respective
 guides — this table is the map, not the manual.

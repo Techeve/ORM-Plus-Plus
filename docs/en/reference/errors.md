@@ -34,6 +34,6 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrWaitTimeout` | WaitFor deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a SchemaVersion bump |
 | `orm.ErrMigrationPending` | Operation requires a completed migration, also `FinalizeMigration` with open changes and a move during a `ReplaceModel` |
-| `orm.ErrUnboundCiphertext` | Encrypted value without a binding although RequireBound is set |
+| `orm.ErrUnboundCiphertext` | Encrypted value without a binding, or an empty cell, although `orm.RequireBound()` is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
 | `orm.ErrReadOnlyReplica` | Deprecated: never returned, there are no read copies |

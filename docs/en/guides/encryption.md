@@ -43,7 +43,8 @@ Every ciphertext is valid only for the table, column, tenant and row it was
 written for. If someone with write access to the database copies it elsewhere,
 reading fails. Replaying an older value of the same cell is not detected.
 
-The search index of a `lookup` field is not bound. Instead, `First`, `All` and
+The search index of a `lookup` field is specific to table, column and tenant, but
+not to the row. Instead, `First`, `All` and
 `Iter` compare every hit with the value searched for and return an error if it
 does not match. `UpdateSet` and `Delete` do the same: they read the hits locked
 first, in the same transaction. `Count` and `Exists` do not: never base
@@ -68,6 +69,12 @@ old values. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
 `orm.EncryptFields` no longer encrypts plain text either; such a step needs
 `RequireBound` removed once.
 
+When a mandatory `encrypted` column is added later, its cells are empty at first.
+`Migrate` fills them with an encrypted empty value. With `RequireBound`, ORM++
+rejects empty cells afterwards: from the first start at least one day later, once
+`FinalizeMigration` has run and no instance with an older schema is left. `NULL` in
+pointer fields stays allowed.
+
 With a single instance, step 1 can be skipped: stop the old version, start the
 new one.
 
@@ -79,6 +86,30 @@ as plain text there. If a value looks like ciphertext and cannot be opened, it
 counts as plain text in `string` fields if it is valid UTF-8. In `[]byte` fields,
 without valid UTF-8 or with `RequireBound`, the step aborts and names table, key
 and field.
+
+The step accepts plain text only while the column is being converted. Once that is
+complete, another run aborts on plain text; set the value again through the
+application. Finish an interrupted step with the version it started under before
+updating ORM++.
+
+## Search index
+
+The index of a `lookup` field uses a key of its own. It is stored in the table
+`ormpp_lookup_key`, wrapped with the master key.
+
+- **Key rotation:** searches and `unique` keep working, nothing is rebuilt. ORM++
+  only re-wraps the index key, at startup or a few seconds after a change at
+  runtime. Until then the old master key must still be available.
+- **Backup:** `ormpp_lookup_key` belongs in it. Without the row the application
+  does not start.
+- **Updating from an older version:** `Migrate` converts existing values as soon as
+  no instance of the old version is running. With a rolling update that is the next
+  start afterwards. **From then on there is no way back to the older version**, it
+  would not find the new values. Do not change the master key until everything is
+  converted.
+- **Limit:** the index key stays the same across a rotation. Someone holding the
+  old master key and an old copy of the database could match new index values by
+  trial. It does not let them open new encrypted values.
 
 ## Example: key rotation
 
@@ -107,6 +138,7 @@ db, err := orm.Open(orm.Postgres(dsn),
 Rotation needs no migration step: as soon as the KMS returns a new
 `CurrentKeyID()`, every subsequent write encrypts with it. Old rows stay
 readable because their ciphertext carries the original key ID and `Key(id)`
-resolves it — old and new keys coexist until a batch migration script (see
+resolves it. Search fields still find them ([search index](#search-index)) — old and
+new keys coexist until a batch migration script (see
 [Migration](/en/guides/migration/)) re-encrypts the existing rows whenever
 convenient.

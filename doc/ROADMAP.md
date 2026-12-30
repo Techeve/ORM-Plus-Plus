@@ -189,6 +189,7 @@ In geo-partitionierten Clustern (Yugabyte: EU-Daten liegen nur auf EU-Knoten usw
 | `ormpp_deprecated` | Markierte, noch nicht entfernte Felder/Tabellen | `model`, `column`, `deprecated_in_version` |
 | `ormpp_leases` | Koordination (Migrations-Leader, Projektions-Worker) | `name`, `holder_instance`, `fencing_token`, `expires_at` |
 | `ormpp_tenants` | Eingebautes Tenant-Register (GeoGlobal); Insert-Verifikation, write-once-Regel | `tenant_id`, `name`, `status` (active/archived), `created_at` |
+| `ormpp_lookup_key` | Schlüssel des Suchindex, verpackt mit dem Hauptschlüssel (1 Zeile) | `wrapped`, `created_at` |
 | `ormpp_outbox` / `ormpp_checkpoints` | Event-Trigger-Kette und Projektions-Stände | — |
 
 Das Instanzregister ist der Schlüssel für Dual-Write: Jede Instanz trägt sich bei `Open()` mit ihrer Schema-Version ein und heartbeatet; Instanzen ohne Heartbeat > TTL gelten als beendet. `FinalizeMigration` verweigert, solange eine lebende Instanz eine ältere Version meldet.

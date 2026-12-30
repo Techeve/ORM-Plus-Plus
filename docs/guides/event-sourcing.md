@@ -66,6 +66,7 @@ neuen Stand, ohne auf einen Worker zu warten. Jedes `Append` löst danach
 die Trigger-Kette aus: eingebaute Projektion (zieht nach, nur vorwärts) →
 `OnEvent`-Reaktoren → `Watch`-Streams.
 
+- Ein vergebener `unique`-Wert ist `ErrUniqueConflict`.
 - `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie
   beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
 - Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant

@@ -88,6 +88,7 @@ mandantenfähig:
 | `ormpp_event_types` | Wörterbuch der Ereignistypen |
 | `ormpp_dualwrite_queue` / `ormpp_dualwrite_ids` | Änderungen der alten Generation während einer Migration, ID-Zuordnung alt→neu |
 | `ormpp_tenant_imports` | Marke eines begonnenen Imports |
+| `ormpp_lookup_key` | Schlüssel des Suchindex, verpackt mit dem Hauptschlüssel (genau eine Zeile; gehört in jede Sicherung) |
 
 Details zu Migrations-Zustandsmaschine und Geo-Modi stehen in den jeweiligen
 Anleitungen — diese Tabelle ist die Landkarte, nicht die Bedienungsanleitung.
