@@ -172,6 +172,18 @@ func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
 		ORDER BY m.name, x.seqno`)
 }
 
+// columnIndexes: SQLite entfernt keine Spalte, auf der noch ein Index liegt.
+func (sqliteDialect) columnIndexes(q queryer, table, column string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `
+		SELECT DISTINCT m.name FROM sqlite_master m JOIN pragma_index_xinfo(m.name) x
+		WHERE m.type = 'index' AND m.sql IS NOT NULL AND m.tbl_name = ? AND x."key" = 1 AND x.name = ?`,
+		[]any{table, column})
+}
+
+func (sqliteDialect) blobColumns(q queryer, table string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `SELECT name FROM pragma_table_info(?) WHERE type = 'BLOB'`, []any{table})
+}
+
 // swapIndex: die Transaktion hält die Eindeutigkeit, ein Zwischenname ist nicht nötig.
 func (p sqliteDialect) swapIndex(ctx ctxType, d *DB, s indexSpec) error {
 	tx, err := d.sql.BeginTx(ctx, nil)

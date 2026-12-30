@@ -103,6 +103,10 @@ type dialect interface {
 	// swapIndex legt s an oder ersetzt den Index gleichen Namens, ohne die
 	// Eindeutigkeit zu lösen.
 	swapIndex(ctx ctxType, d *DB, s indexSpec) error
+	// columnIndexes nennt die Indizes, die auf der Spalte liegen.
+	columnIndexes(q queryer, table, column string) ([]string, error)
+	// blobColumns nennt die Binärspalten einer Tabelle.
+	blobColumns(q queryer, table string) ([]string, error)
 	// lockGeoSeq serialisiert die Vergabe der Geo-Sequenz eines Event-Logs
 	// bis zum Ende der laufenden Transaktion. Ohne das lesen zwei parallele
 	// Appends dasselbe MAX(seq) und kollidieren auf dem Unique-Index.

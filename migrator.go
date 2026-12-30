@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -724,21 +725,11 @@ func (d *DB) dropRemovedDeprecated(ctx context.Context) error {
 			}
 			continue
 		}
-		if m.fieldByColumn(e.column) != nil {
+		if m.usesColumn(e.column) {
 			continue // Feld noch im Struct — Spalte bleibt bis zur nächsten Contract-Runde
 		}
-		cols, err := d.dial.tableColumns(d.q(), m.table)
-		if err != nil {
-			return err
-		}
-		for _, c := range cols {
-			if c == e.column {
-				stmt := fmt.Sprintf("ALTER TABLE %q DROP COLUMN %q", m.table, e.column)
-				if _, err := d.q().ExecContext(ctx, stmt); err != nil {
-					return fmt.Errorf("orm: deprecated-Spalte %s.%s entfernen: %w", m.table, e.column, err)
-				}
-				break
-			}
+		if err := d.dropRemovedColumn(ctx, m, e.column); err != nil {
+			return fmt.Errorf("orm: deprecated-Spalte %s.%s entfernen: %w", m.table, e.column, err)
 		}
 		if _, err := d.q().ExecContext(ctx,
 			`DELETE FROM ormpp_deprecated WHERE model = ? AND column_name = ?`, e.model, e.column); err != nil {
@@ -746,4 +737,50 @@ func (d *DB) dropRemovedDeprecated(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// usesColumn: ein heutiges Feld schreibt in die Spalte, selbst oder als Suchspalte.
+func (m *model) usesColumn(column string) bool {
+	return m.fieldByColumn(column) != nil ||
+		slices.ContainsFunc(m.fields, func(f *field) bool { return f.lookup && f.lookupColumn() == column })
+}
+
+// dropRemovedColumn entfernt die Spalte eines Feldes samt Indizes. Die Suchspalte
+// eines verschlüsselten Feldes geht zuerst: bricht es dazwischen ab, bleibt der
+// Vermerk und die Spalte, an der beides wieder erkannt wird.
+func (d *DB) dropRemovedColumn(ctx context.Context, m *model, column string) error {
+	cols, err := d.dial.tableColumns(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	blobs, err := d.dial.blobColumns(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	// Nur ein Paar aus Binärspalten ist Feld und Suchindex, nicht zufällig gleich benannt.
+	lookup := column + lookupSuffix
+	if slices.Contains(blobs, lookup) && !m.usesColumn(lookup) &&
+		(slices.Contains(blobs, column) || !slices.Contains(cols, column)) {
+		if err := d.dropColumn(ctx, m.table, lookup); err != nil {
+			return err
+		}
+	}
+	if !slices.Contains(cols, column) {
+		return nil
+	}
+	return d.dropColumn(ctx, m.table, column)
+}
+
+func (d *DB) dropColumn(ctx context.Context, table, column string) error {
+	indexes, err := d.dial.columnIndexes(d.q(), table, column)
+	if err != nil {
+		return err
+	}
+	for _, name := range indexes {
+		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %q", name)); err != nil {
+			return err
+		}
+	}
+	_, err = d.q().ExecContext(ctx, fmt.Sprintf("ALTER TABLE %q DROP COLUMN %q", table, column))
+	return err
 }
