@@ -255,12 +255,13 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 			return fmt.Sprintf("%q IS NOT NULL", col), nil, nil
 		}
 	case "and", "or":
-		if len(c.children) == 0 {
-			return "1 = 1", nil, nil
-		}
-		join := " AND "
+		join, empty := " AND ", "1 = 1"
 		if c.op == "or" {
-			join = " OR "
+			// Ohne Alternative trifft nichts, sonst löschte ein Filter aus leerer Liste alles.
+			join, empty = " OR ", "1 = 0"
+		}
+		if len(c.children) == 0 {
+			return empty, nil, nil
 		}
 		var parts []string
 		var args []any
