@@ -32,4 +32,5 @@ var (
 	ErrExportSchemaMismatch = errors.New("orm: Export stammt von einem anderen Schemastand")
 	ErrUnknownEventType     = errors.New("orm: Event-Typ ist in dieser Anlage nicht deklariert")
 	ErrTenantBusy           = errors.New("orm: für den Tenant läuft bereits ein Import oder Purge")
+	ErrInvalidExport        = errors.New("orm: Export-Strom ist fehlerhaft")
 )
