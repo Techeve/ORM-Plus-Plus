@@ -335,16 +335,6 @@ func scanModelRows[T any](h Handle, m *model, tenant ID, rows *sql.Rows) ([]*T, 
 	return out, rows.Err()
 }
 
-func scanModelRow[T any](h Handle, m *model, tenant ID, rows *sql.Rows) (*T, error) {
-	n := m.selectWidth()
-	raws := make([]any, n)
-	ptrs := make([]any, n)
-	for i := range raws {
-		ptrs[i] = &raws[i]
-	}
-	return scanModelRowInto[T](h, m, tenant, rows, raws, ptrs)
-}
-
 func scanModelRowInto[T any](h Handle, m *model, tenant ID, rows *sql.Rows, raws, ptrs []any) (*T, error) {
 	if err := rows.Scan(ptrs...); err != nil {
 		return nil, err

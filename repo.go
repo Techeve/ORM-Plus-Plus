@@ -620,7 +620,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return err
 	}
 	d := r.h.db()
-	if !r.m.sealedRefs && !(d.geoEngine(r.m) && len(r.m.referencedBy) > 0) {
+	if !r.m.sealedRefs && (!d.geoEngine(r.m) || len(r.m.referencedBy) == 0) {
 		return r.deleteOne(ctx, r.h, id, tenant)
 	}
 	return allOrNothing(ctx, r.h, func(h Handle) error {
