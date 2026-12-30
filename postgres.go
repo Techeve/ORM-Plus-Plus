@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
@@ -62,7 +63,12 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	d := pgDialect{advisory: advisoryLocksAvailable(ctx, sdb), conns: int(cfg.MaxConns)}
+	advisory, err := advisoryLocksAvailable(ctx, sdb)
+	if err != nil {
+		_ = sdb.Close()
+		return nil, nil, fmt.Errorf("orm: %s auf Advisory-Sperren prüfen: %w", which, err)
+	}
+	d := pgDialect{advisory: advisory, conns: int(cfg.MaxConns)}
 	if p.yb {
 		d.n = "yugabyte"
 	} else {
@@ -197,14 +203,39 @@ func serversOf(c *pgx.ConnConfig) [][]*pgconn.FallbackConfig {
 // Advisory-Sperren kennt. YugabyteDB bis 2024.2 meldet "advisory locks are
 // not yet implemented" — und zwar als Fehler, der die laufende Transaktion
 // abbricht. Deshalb eine eigene Probe statt eines Rückfalls im Schreibpfad.
-func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) bool {
-	tx, err := sdb.BeginTx(ctx, nil)
-	if err != nil {
-		return false
+func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) (bool, error) {
+	return probeAdvisory(ctx, func(ctx context.Context) error {
+		tx, err := sdb.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		// try: Die Probe wartet nicht, hält gerade jemand die Sperre.
+		_, err = tx.ExecContext(ctx, `SELECT pg_try_advisory_xact_lock(0)`)
+		return err
+	})
+}
+
+// probeAdvisory schaltet die Sperren nur ab, wenn das Backend sie nicht kennt:
+// Nach einer Störung liefen sonst Instanzen mit und ohne Sperren nebeneinander.
+func probeAdvisory(ctx context.Context, probe func(context.Context) error) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		err := probe(ctx)
+		var pgErr *pgconn.PgError
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.As(err, &pgErr) && (pgErr.Code == "0A000" || strings.Contains(pgErr.Message, "advisory locks are not")):
+			return false, nil
+		case attempt >= retryAttempts:
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, errors.Join(ctx.Err(), err)
+		case <-time.After(min(retryBackoff<<(attempt-1), retryBackoffMax)):
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(0)`)
-	return err == nil
 }
 
 type pgDialect struct {
