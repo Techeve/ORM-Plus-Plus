@@ -1,0 +1,89 @@
+package orm
+
+import (
+	"reflect"
+	"strings"
+)
+
+// Prüfungen der Deklaration: was die Engine nicht einlösen kann, lehnt sie ab.
+
+// losesFields: das eingebettete Struct hat Felder, die nirgends gespeichert würden.
+func losesFields(sf reflect.StructField) bool {
+	return sf.Type != aggregateType && sf.Tag.Get("orm") != "-" &&
+		hasExportedFields(sf.Type, map[reflect.Type]bool{})
+}
+
+func hasExportedFields(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || seen[t] {
+		return false
+	}
+	seen[t] = true
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		switch {
+		case sf.Tag.Get("orm") == "-":
+		case sf.Anonymous && isStructOrPointer(sf.Type):
+			if hasExportedFields(sf.Type, seen) {
+				return true
+			}
+		case sf.IsExported():
+			return true
+		}
+	}
+	return false
+}
+
+func isStructOrPointer(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct || t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct
+}
+
+// secretField nennt das erste Feld unter t, das verschlüsselt werden soll, aber
+// mit dem Payload im Klartext in den Event-Log ginge; "" wenn es keines gibt.
+func secretField(t reflect.Type, seen map[reflect.Type]bool) string {
+	if seen[t] {
+		return ""
+	}
+	seen[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return secretField(t.Elem(), seen)
+	case reflect.Map:
+		if path := secretField(t.Key(), seen); path != "" {
+			return path
+		}
+		return secretField(t.Elem(), seen)
+	case reflect.Struct:
+		return secretStructField(t, seen)
+	}
+	return ""
+}
+
+func secretStructField(t reflect.Type, seen map[reflect.Type]bool) string {
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		// Nur was encoding/json schreibt, landet im Log.
+		if !sf.IsExported() && !sf.Anonymous || sf.Tag.Get("json") == "-" {
+			continue
+		}
+		if asksForSecrecy(sf.Tag.Get("orm")) {
+			return sf.Name
+		}
+		if path := secretField(sf.Type, seen); path != "" {
+			return sf.Name + "." + path
+		}
+	}
+	return ""
+}
+
+func asksForSecrecy(tag string) bool {
+	for _, part := range strings.Split(tag, ",") {
+		key, _, _ := strings.Cut(part, "=")
+		if key = strings.TrimSpace(key); key == "encrypted" || key == "lookup" {
+			return true
+		}
+	}
+	return false
+}

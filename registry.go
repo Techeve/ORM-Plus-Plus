@@ -228,7 +228,14 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		if !sf.IsExported() || sf.Anonymous {
+		if sf.Anonymous {
+			if losesFields(sf) {
+				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — Felder direkt ins Model schreiben, "+
+					`als benanntes Feld mit orm:"json" führen oder mit orm:"-" ausschließen`, m.name, sf.Name)
+			}
+			continue
+		}
+		if !sf.IsExported() {
 			continue
 		}
 		tag := sf.Tag.Get("orm")
@@ -345,6 +352,10 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 		}
 		if d.version < 1 {
 			return fmt.Errorf("Event %q: Version muss ≥ 1 sein", d.name)
+		}
+		if path := secretField(d.payload, map[reflect.Type]bool{}); path != "" {
+			return fmt.Errorf("Event %q: %s ist encrypted oder lookup, Payloads stehen aber im Klartext im Event-Log — "+
+				`Geheimnis aus dem Payload nehmen oder mit json:"-" ausschließen`, d.name, path)
 		}
 		if _, dup := es.byName[d.name]; dup {
 			return fmt.Errorf("Event %q doppelt deklariert", d.name)
