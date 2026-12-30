@@ -2,17 +2,56 @@ package orm
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"time"
 )
+
+// Der Nachlauf zieht die Änderungen der alten Generation aus der Warteschlange,
+// die die Trigger füllen, in die neuen Tabellen.
 
 // dualWriteLease ist der Lease-Name älterer Bibliotheksstände. Sie halten ihn auch
 // ohne eigene Replace-Schritte, deshalb gilt je Zielversion ein eigener.
 const dualWriteLease = "worker:dualwrite"
 
+// Abstand zum nächsten Versuch eines zurückgestellten Eintrags; er verdoppelt sich.
+const (
+	queueBackoff    = time.Second
+	queueBackoffMax = 10 * time.Minute
+	queueErrorMax   = 500 // Bytes Fehlertext je Eintrag
+)
+
+const queueIndex = "ormpp_dualwrite_failed"
+
+// heldBack findet den gescheiterten Eintrag, hinter dem q derselben Zeile wartet.
+const heldBack = `SELECT 1 FROM ormpp_dualwrite_queue f
+	WHERE f.attempts > 0 AND f.tbl = q.tbl AND f.pk = q.pk AND f.id <= q.id`
+
+type queueEntry struct {
+	id          int64
+	tbl, pk, op string
+	attempts    int
+}
+
 func (d *DB) replaces() map[string]*compiledReplace {
 	d.dwMu.Lock()
 	defer d.dwMu.Unlock()
 	return d.activeReplace
+}
+
+// ensureQueueIndex hält die Suche nach Zurückgestelltem kurz, auch bei langer Warteschlange.
+func (d *DB) ensureQueueIndex(ctx context.Context) error {
+	have, err := d.dial.indexes(d.q())
+	if _, ok := have[queueIndex]; ok || err != nil {
+		return err
+	}
+	return d.execDDL(ctx, d.q(), `CREATE INDEX IF NOT EXISTS `+queueIndex+
+		` ON ormpp_dualwrite_queue (tbl, pk) WHERE attempts > 0`)
 }
 
 // mayDrain: den Nachlauf führt je Zielversion genau eine Instanz.
@@ -31,4 +70,181 @@ func (d *DB) heldByOldGeneration(ctx context.Context) bool {
 		SELECT COUNT(*) FROM ormpp_leases l JOIN ormpp_instances i ON i.instance_id = l.holder
 		WHERE l.name = ? AND i.schema_version >= ?`, dualWriteLease, d.schemaVersion).Scan(&n)
 	return err == nil && n == 0
+}
+
+// drainDualWrite verarbeitet die Warteschlange. Ein Eintrag wird erst nach
+// Erfolg gelöscht. keep hält die Lease zwischen den Stapeln; false beendet den Lauf.
+func (d *DB) drainDualWrite(ctx context.Context, keep func() bool) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.drainQueue(ctx, keep, false)
+}
+
+// blockedRows sind die in diesem Lauf gescheiterten Zeilen: ihre späteren
+// Einträge warten, damit die Reihenfolge bleibt.
+type blockedRows map[[2]string]bool
+
+// drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
+// retryAll versucht Zurückgestelltes sofort erneut.
+func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) error {
+	active := d.replaces()
+	if len(active) == 0 {
+		return nil
+	}
+	blocked := blockedRows{}
+	var after int64
+	for keep() {
+		page, err := d.queuePage(ctx, active, after, retryAll)
+		if err != nil || len(page) == 0 {
+			return err
+		}
+		for _, e := range page {
+			after = e.id
+			if blocked[[2]string{e.tbl, e.pk}] {
+				continue
+			}
+			if err := d.drainEntry(ctx, active[e.tbl], e, blocked); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// drainEntry stellt einen Eintrag zurück, der an seinen Daten scheitert.
+func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, blocked blockedRows) error {
+	err := d.applyEntry(ctx, cr, e)
+	if err == nil || !isDataError(ctx, err) {
+		return err
+	}
+	blocked[[2]string{e.tbl, e.pk}] = true
+	return d.setAside(ctx, e, err)
+}
+
+// queueTables liefert Platzhalter und Argumente der eigenen Alt-Tabellen: Einträge
+// einer fremden Generation blieben sonst vorn liegen und verdeckten die eigenen.
+func queueTables(active map[string]*compiledReplace) (string, []any) {
+	var args []any
+	for _, tbl := range slices.Sorted(maps.Keys(active)) {
+		args = append(args, tbl)
+	}
+	return strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "), args
+}
+
+func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, after int64, retryAll bool) ([]queueEntry, error) {
+	due := nowUTC()
+	if retryAll {
+		due = due.AddDate(100, 0, 0)
+	}
+	marks, args := queueTables(active)
+	rows, err := d.q().QueryContext(ctx, `
+		SELECT q.id, q.tbl, q.pk, q.op, q.attempts FROM ormpp_dualwrite_queue q
+		WHERE q.tbl IN (`+marks+`) AND q.id > ? AND NOT EXISTS (`+heldBack+` AND f.retry_at > ?)
+		ORDER BY q.id LIMIT 200`, append(args, after, due.Format(timeFormat))...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var page []queueEntry
+	for rows.Next() {
+		var e queueEntry
+		if err := rows.Scan(&e.id, &e.tbl, &e.pk, &e.op, &e.attempts); err != nil {
+			return nil, err
+		}
+		page = append(page, e)
+	}
+	return page, rows.Err()
+}
+
+func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry) error {
+	if err := d.applyQueued(ctx, cr, e.pk, e.op); err != nil {
+		return err
+	}
+	_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE id = ?`, e.id)
+	return err
+}
+
+func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string) error {
+	if op == "delete" {
+		return d.deleteReplaced(ctx, cr.newM, pk)
+	}
+	cond := fmt.Sprintf("WHERE %q = ?", cr.oldM.pk.column)
+	rows, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, []any{pk}, 1)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		// Zeile inzwischen gelöscht — Delete nachziehen.
+		return d.deleteReplaced(ctx, cr.newM, pk)
+	}
+	return d.transformAndUpsert(ctx, d.q(), cr, rows[0])
+}
+
+// setAside vermerkt den Fehler am Eintrag; der nächste Versuch kommt später.
+func (d *DB) setAside(ctx context.Context, e queueEntry, cause error) error {
+	wait := min(queueBackoff<<min(e.attempts, 20), queueBackoffMax)
+	// PostgreSQL nimmt weder NUL noch zerschnittene Zeichen.
+	msg := strings.ReplaceAll(cause.Error(), "\x00", "")
+	msg = strings.ToValidUTF8(msg[:min(len(msg), queueErrorMax)], "")
+	slog.Error("orm: Änderung der alten Generation zurückgestellt",
+		"tabelle", e.tbl, "schluessel", e.pk, "versuche", e.attempts+1, "pause", wait, "fehler", cause)
+	_, err := d.q().ExecContext(ctx, `
+		UPDATE ormpp_dualwrite_queue SET attempts = attempts + 1, last_error = ?, retry_at = ?
+		WHERE id = ? AND tbl = ? AND pk = ?`,
+		msg, nowUTC().Add(wait).Format(timeFormat), e.id, e.tbl, e.pk)
+	return err
+}
+
+// deferredEntries zählt die zurückgestellten samt den dahinter wartenden.
+func (d *DB) deferredEntries(ctx context.Context) (int, error) {
+	var n int
+	err := d.q().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_dualwrite_queue q WHERE EXISTS (`+heldBack+`)`).Scan(&n)
+	return n, err
+}
+
+// catchUp arbeitet die Warteschlange ganz ab und scheitert, solange etwas
+// liegen bleibt. Der Aufrufer hält drainMu.
+func (d *DB) catchUp(ctx context.Context) error {
+	active := d.replaces()
+	for tbl := range active {
+		// Eine abgebrochene Finalisierung hat die Tabelle schon entfernt.
+		cols, err := d.dial.tableColumns(d.q(), tbl)
+		if err != nil {
+			return err
+		}
+		if len(cols) == 0 {
+			if err := d.dropQueue(ctx, tbl); err != nil {
+				return err
+			}
+		}
+	}
+	if err := d.drainQueue(ctx, func() bool { return true }, true); err != nil {
+		return err
+	}
+	return d.pendingEntries(ctx, active)
+}
+
+func (d *DB) pendingEntries(ctx context.Context, active map[string]*compiledReplace) error {
+	if len(active) == 0 {
+		return nil
+	}
+	marks, args := queueTables(active)
+	var n int
+	if err := d.q().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_dualwrite_queue WHERE tbl IN (`+marks+`)`, args...).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	var tbl, pk, msg string
+	err := d.q().QueryRowContext(ctx, `SELECT tbl, pk, last_error FROM ormpp_dualwrite_queue
+		WHERE tbl IN (`+marks+`) ORDER BY attempts DESC, id LIMIT 1`, args...).Scan(&tbl, &pk, &msg)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("orm: %d Nachlauf-Einträge zurückgestellt, etwa %s %s: %s: %w", n, tbl, pk, msg, ErrMigrationPending)
+}
+
+func (d *DB) dropQueue(ctx context.Context, tbl string) error {
+	_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE tbl = ?`, tbl)
+	return err
 }
