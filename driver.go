@@ -101,6 +101,11 @@ type dialect interface {
 	// tableKind klassifiziert eine Tabelle: 'r' normal, 'p' partitioniert,
 	// 0 = existiert nicht. Backends ohne Partitionierung melden nie 'p'.
 	tableKind(q queryer, table string) (byte, error)
+	// forKeyShare hält das Ziel eines Verweises bis zum Schreiben gegen Löschen
+	// fest, nicht gegen Änderungen ("" = emuliert).
+	forKeyShare() string
+	// foreignKeys liest die einspaltigen Fremdschlüssel des Schemas.
+	foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error)
 	// incomingFKs liefert Fremdschlüssel ANDERER Tabellen, die auf diese
 	// Tabelle zeigen — als DROP-CONSTRAINT-Paare (Tabelle, Constraint).
 	incomingFKs(q queryer, table string) ([][2]string, error)

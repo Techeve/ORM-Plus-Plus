@@ -675,6 +675,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.validateUpcasters(); err != nil {
 		return err
 	}
+	// Zuletzt und auf jeder Instanz: erst jetzt steht das Schema fest.
+	if err := d.loadForeignKeys(ctx); err != nil {
+		return err
+	}
 	d.migrated = true
 	return d.startIndexSync(ctx)
 }

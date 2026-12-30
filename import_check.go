@@ -220,19 +220,14 @@ func (j *importJob) refBatch(batches map[*model]*refBatch, m *model) *refBatch {
 	return batches[m]
 }
 
-// nativeFK: Auf dieses Ziel legt createTableSQL einen Fremdschlüssel. Ohne ihn
-// kann der Bestand verwaiste Verweise enthalten.
-func (d *DB) nativeFK(target *model) bool {
-	return target.kind != kindEventSourced && !d.partModel(target)
-}
-
 // judgeMissing entscheidet über Ziele, die weder der Import noch der Tenant hat.
 // Ein verwaister Verweis aus dem Bestand geht durch; abgelehnt wird, was einem
 // anderen Tenant gehört oder was der Fremdschlüssel ohnehin ablehnt.
 func (j *importJob) judgeMissing(ctx context.Context, q queryer, m *model, missing []rowRef) error {
 	targets := map[*field][]string{}
 	for _, ref := range missing {
-		if j.t.d.nativeFK(ref.f.ref) {
+		// Ohne Fremdschlüssel kann der Bestand verwaiste Verweise enthalten.
+		if ref.f.hasFK {
 			return refError(m, ref.f, ref.target)
 		}
 		if ref.f.ref.tenanted() {

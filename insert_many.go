@@ -114,7 +114,7 @@ func (b *refBatch) missing(ctx context.Context, h Handle, m *model, tenant ID) (
 			}
 			query, args = d.scopeToHome(ctx, f.ref, query, args)
 			if d.locksRef(f) {
-				query += forKeyShare
+				query += d.dial.forKeyShare()
 			}
 			part, err := queryStrings(ctx, readQ(h), query, args)
 			if err != nil {

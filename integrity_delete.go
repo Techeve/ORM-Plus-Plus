@@ -42,11 +42,15 @@ func (d *DB) rowScope(m *model, tenant, geo, query string, args []any) (string, 
 }
 
 // childScope begrenzt auf die Kinder, deren Ziel dem Mandanten owner gehört.
-// Ohne owner (Ziel ohne Mandant) zählen alle.
+// Ohne owner (Ziel ohne Mandant) zählen alle. Die Heimatregion aus dem Context
+// gilt nur für dessen Mandanten.
 func (d *DB) childScope(ctx context.Context, by *model, where string, args []any, owner ID) (string, []any) {
 	if !owner.IsZero() && by.tenanted() {
 		where += ` AND "tenant_id" = ?`
 		args = append(slices.Clip(args), owner.String())
+	}
+	if t, ok := tenantFrom(ctx); owner.IsZero() || !ok || t != owner {
+		return where, args
 	}
 	return d.scopeToHome(ctx, by, where, args)
 }
@@ -159,29 +163,24 @@ type deletedRows struct {
 // doomedKey: Ohne Mandant gilt der Eintrag für jeden.
 func doomedKey(tenant, pk string) string { return tenant + "/" + pk }
 
-// releaseSealedRefs leert vor dem Löschen der Zeilen ids alle setnull-Verweise
-// versiegelter Zeilen und versiegelt diese neu.
-func (d *DB) releaseSealedRefs(ctx context.Context, h Handle, m *model, ids []string, tenant ID) error {
-	levels, doomed, err := d.lockCascade(ctx, h, m, ids, tenant)
-	if err != nil {
-		return err
-	}
+// releaseSealedRefs leert vor dem Löschen alle setnull-Verweise versiegelter
+// Zeilen auf die Ebenen der Kaskade und versiegelt diese neu; tenant ist der
+// Mandant des Löschens, doomed sind die Zeilen, die mitgelöscht werden.
+func (d *DB) releaseSealedRefs(ctx context.Context, h Handle, levels []deletedRows, doomed map[*model]map[string]bool, tenant ID) error {
 	for _, level := range levels {
-		for _, by := range slices.Compact(slices.Clone(level.m.referencedBy)) {
-			for _, f := range by.fields {
-				if f.ref != level.m || f.refOn != odSetNull || !by.opts.verified {
-					continue
-				}
-				// Eine veränderte Zeile stört nicht, wenn sie selbst gelöscht
-				// wird. Die eines fremden Tenants bleibt ungültig liegen, statt
-				// im Fehler ihre ID zu verraten.
-				tolerate := func(r *sealedRow) bool {
-					dies := doomed[by][doomedKey(r.cell.tenant, r.cell.pk)] || doomed[by][doomedKey("", r.cell.pk)]
-					return dies || by.tenanted() && !tenant.IsZero() && r.cell.tenant != tenant.String()
-				}
-				if err := d.nullSealed(ctx, h, by, f, level.ids, level.owner, tolerate); err != nil {
-					return err
-				}
+		for by, f := range refsTo(level.m) {
+			if f.refOn != odSetNull || !by.opts.verified {
+				continue
+			}
+			// Eine veränderte Zeile stört nicht, wenn sie selbst gelöscht
+			// wird. Die eines fremden Tenants bleibt ungültig liegen, statt
+			// im Fehler ihre ID zu verraten.
+			tolerate := func(r *sealedRow) bool {
+				dies := doomed[by][doomedKey(r.cell.tenant, r.cell.pk)] || doomed[by][doomedKey("", r.cell.pk)]
+				return dies || by.tenanted() && !tenant.IsZero() && r.cell.tenant != tenant.String()
+			}
+			if err := d.nullSealed(ctx, h, by, f, level.ids, level.owner, tolerate); err != nil {
+				return err
 			}
 		}
 	}
@@ -190,10 +189,10 @@ func (d *DB) releaseSealedRefs(ctx context.Context, h Handle, m *model, ids []st
 
 // refScope begrenzt die Kinder auf das, was das Löschen wirklich trifft: ein
 // nativer Fremdschlüssel wirkt in allen Regionen und über alle Mandanten, die
-// Emulation (Ziel partitioniert) nur beim Mandanten des Ziels und in der
+// Durchsetzung ohne ihn nur beim Mandanten des Ziels und in dessen
 // Heimatregion.
 func (d *DB) refScope(ctx context.Context, by *model, f *field, where string, args []any, owner ID) (string, []any) {
-	if d.partModel(f.ref) {
+	if !f.hasFK {
 		return d.childScope(ctx, by, where, args, owner)
 	}
 	return where, args
@@ -226,20 +225,20 @@ func (d *DB) lockCascade(ctx context.Context, h Handle, m *model, ids []string, 
 	add(m, ownedRows{owner: owner, ids: ids})
 	for i := 0; i < len(levels); i++ { // wächst währenddessen
 		parent := levels[i]
-		for _, by := range slices.Compact(slices.Clone(parent.m.referencedBy)) {
-			for _, f := range by.fields {
-				if f.ref != parent.m || f.refOn != odCascade {
-					continue
+		for by, f := range refsTo(parent.m) {
+			// Für versiegelte Verweise zählt die ganze Kaskade: Was ohnehin
+			// gelöscht wird, braucht keinen neuen Hash.
+			if f.refOn != odCascade || !m.sealedRefs && !d.collects(parent.m, by, f) {
+				continue
+			}
+			for in, args := range inIDs(parent.ids) {
+				where, args := d.refScope(ctx, by, f, fmt.Sprintf(" WHERE %q", f.column)+in, args, parent.owner)
+				children, err := d.lockOwned(ctx, h, by, where, args)
+				if err != nil {
+					return nil, nil, err
 				}
-				for in, args := range inIDs(parent.ids) {
-					where, args := d.refScope(ctx, by, f, fmt.Sprintf(" WHERE %q", f.column)+in, args, parent.owner)
-					children, err := d.lockOwned(ctx, h, by, where, args)
-					if err != nil {
-						return nil, nil, err
-					}
-					for _, rows := range children {
-						add(by, rows)
-					}
+				for _, rows := range children {
+					add(by, rows)
 				}
 			}
 		}
@@ -304,16 +303,12 @@ func (d *DB) deleteReplaced(ctx context.Context, tx Tx, m *model, pk string, ten
 	if err != nil || len(ids) == 0 {
 		return err
 	}
-	if err := d.checkRestrict(ctx, tx, m, ids, tenant); err != nil {
+	levels, err := d.beforeDelete(ctx, tx, m, ids, tenant)
+	if err != nil {
 		return err
-	}
-	if m.sealedRefs {
-		if err := d.releaseSealedRefs(ctx, tx, m, ids, tenant); err != nil {
-			return err
-		}
 	}
 	if _, err := tx.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q", m.table)+where, args...); err != nil {
 		return constraintErr(err, ErrReferenceInUse)
 	}
-	return d.emulateOnDelete(ctx, tx, m, ids, tenant)
+	return d.afterDelete(ctx, tx, levels)
 }

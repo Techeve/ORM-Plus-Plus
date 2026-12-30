@@ -303,6 +303,8 @@ func (d pgDialect) unnest(kinds []colKind) string {
 
 func (pgDialect) forUpdate() string { return " FOR UPDATE" }
 
+func (pgDialect) forKeyShare() string { return " FOR KEY SHARE" }
+
 func (pgDialect) like(col string) string { return fmt.Sprintf(`%q ILIKE ?`, col) }
 
 // Sortierfolge "C": Bytefolge wie in SQLite, und nur so trägt ein Index den Bereich.
@@ -457,6 +459,19 @@ func (pgDialect) incomingFKs(q queryer, table string) ([][2]string, error) {
 		fks = append(fks, [2]string{t, c})
 	}
 	return fks, rows.Err()
+}
+
+func (pgDialect) foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error) {
+	return queryForeignKeys(ctx, q, `
+		SELECT cl.relname, a.attname, tg.relname,
+			CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'RESTRICT' END
+		FROM pg_constraint c
+		JOIN pg_class cl ON cl.oid = c.conrelid
+		JOIN pg_class tg ON tg.oid = c.confrelid
+		JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+		WHERE c.contype = 'f' AND array_length(c.conkey, 1) = 1
+		  AND cl.relnamespace = current_schema()::regnamespace
+		  AND tg.relnamespace = cl.relnamespace`)
 }
 
 func (pgDialect) tableIndexes(q queryer, table string) ([]string, error) {
