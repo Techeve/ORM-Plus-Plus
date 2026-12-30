@@ -62,6 +62,8 @@ func TestNachlaufFehlerHaeltAndereNichtAuf(t *testing.T) {
 	mussOk(t, Repo[Customer](alt).Update(ctx, kaputt))
 	gut.City = "Bonn"
 	mussOk(t, Repo[Customer](alt).Update(ctx, gut))
+	// Der Abstand soll sicher nicht abgelaufen sein, auch auf langsamen Backends.
+	vonHand(t, neu, `UPDATE ormpp_dualwrite_queue SET retry_at = '2100-01-01T00:00:00.000000000Z' WHERE attempts > 0`)
 	bisher := aufrufe.Load()
 	nlNachlauf(t, neu)
 	if got := mussLesen[Account](t, neu, ctx, gut.ID); got.Address != "Bonn" {
