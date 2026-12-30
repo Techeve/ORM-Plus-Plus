@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -822,9 +823,12 @@ func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
 		n, err = strconv.ParseFloat(text, t.Bits())
 		v.SetFloat(n)
 	case reflect.Pointer: // wirkt nur als Spaltendefault, nil bleibt NULL
+		if t.Elem() == timeType {
+			return reflect.Value{}, checkTimeDefault(text)
+		}
 		switch t.Elem().Kind() {
 		case reflect.Struct, reflect.Array, reflect.Slice, reflect.Map:
-			return reflect.Value{}, nil // Zeit, ID, JSON: der Text gilt wie geschrieben
+			return reflect.Value{}, nil // ID, JSON: der Text gilt wie geschrieben
 		}
 		return parseDefault(t.Elem(), text)
 	default:
@@ -833,7 +837,22 @@ func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
 	if err != nil {
 		return v, fmt.Errorf("default %q passt nicht zu %s", text, t)
 	}
+	if problem := unstorable(v); problem != "" {
+		return v, fmt.Errorf("%w: default %q: %s", ErrInvalidValue, text, problem)
+	}
 	return v, nil
+}
+
+// yearOutside: ein Jahr mit Vorzeichen oder mehr als vier Stellen liest niemand zurück.
+var yearOutside = regexp.MustCompile(`^([+-]|\d{5,}-)`)
+
+// checkTimeDefault: der Text eines Zeit-Defaults steht wie geschrieben in der Spalte.
+func checkTimeDefault(text string) error {
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if yearOutside.MatchString(text) || err == nil && unstorable(reflect.ValueOf(at)) != "" {
+		return fmt.Errorf("%w: default %q: das Jahr (UTC) liegt nicht zwischen 0 und 9999", ErrInvalidValue, text)
+	}
+	return nil
 }
 
 func joinErrs(errs []error) error {

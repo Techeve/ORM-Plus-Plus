@@ -425,6 +425,9 @@ func encodeQueryValue(f *field, v any) (any, error) {
 		}
 		v = rv.Elem().Interface()
 	}
+	if err := checkStorable(f.name, reflect.ValueOf(v)); err != nil {
+		return nil, err
+	}
 	switch val := v.(type) {
 	case ID:
 		return val.String(), nil
