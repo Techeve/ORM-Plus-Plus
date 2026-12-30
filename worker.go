@@ -189,6 +189,10 @@ const (
 	maintainIdle = 10 * time.Second
 )
 
+// maintainBatch begrenzt, wie viele Aggregate ein Snapshot- oder Archivlauf
+// bearbeitet; der nächste Lauf setzt fort.
+const maintainBatch = 200
+
 // maintenanceDue meldet, ob Snapshots und Archiv eines Models wieder dran sind.
 func (w *regionWorker) maintenanceDue(m *model) bool {
 	wait := maintainIdle

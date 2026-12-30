@@ -695,10 +695,10 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 		}
 	}
 
-	now := nowUTC()
+	now, taken := nowUTC(), 0
 	return keepGoing(cands, func(c candidate) error {
 		st := snaps[c.aggRef]
-		if c.cur <= st.seq {
+		if taken == maintainBatch || c.cur <= st.seq {
 			return nil
 		}
 		need := every > 0 && c.cur-st.seq >= int64(every)
@@ -712,7 +712,11 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 		if !need {
 			return nil
 		}
-		return d.snapshotAggregate(ctx, m, c.id, c.tenant, region)
+		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant, region); err != nil {
+			return err
+		}
+		taken++
+		return nil
 	})
 }
 
@@ -848,9 +852,9 @@ func (d *DB) archiveCandidates(ctx context.Context, m *model, region string) ([]
 		JOIN %[3]q e ON e.aggregate_id = b.aggregate_id%[4]s AND e.aggregate_seq =
 			(SELECT MIN(f.aggregate_seq) FROM %[3]q f WHERE f.aggregate_id = b.aggregate_id%[5]s%[6]s)
 		JOIN ormpp_checkpoints c ON c.consumer = ? AND c.geo = e.geo
-		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s`,
+		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s LIMIT %[8]d`,
 		aggColumns(m, "b."), bounds, ev, sameOwner(m, "e", "b"), sameOwner(m, "f", "b"),
-		andRegion("f.geo", region), andRegion("e.geo", region))
+		andRegion("f.geo", region), andRegion("e.geo", region), maintainBatch)
 	rows, err := d.qr().QueryContext(ctx, query, "projection:"+m.table)
 	if err != nil {
 		return nil, err
