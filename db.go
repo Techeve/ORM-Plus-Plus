@@ -284,7 +284,7 @@ func (d *DB) persistTopology(ctx context.Context) error {
 		if _, err := d.q().ExecContext(ctx, `
 			INSERT INTO ormpp_geo_regions (name, status, placement, topology_version, created_at)
 			VALUES (?, 'active', ?, 1, ?)
-			ON CONFLICT (name) DO UPDATE SET placement = excluded.placement`,
+			ON CONFLICT (name) DO UPDATE SET placement = excluded.placement, status = excluded.status`,
 			r.name, r.placement, nowUTC().Format(timeFormat)); err != nil {
 			return fmt.Errorf("orm: Region %s registrieren: %w", r.name, err)
 		}

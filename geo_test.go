@@ -441,6 +441,14 @@ func TestRemoveRegion(t *testing.T) {
 			t.Fatalf("Partition der Region na besteht weiter: %v", parts)
 		}
 	}
+	db2.Close()
+
+	// Wieder deklariert ist die Region wieder aktiv.
+	db3, _ := geoTestDB(t, store, Region("eu-central"), Region("na"))
+	if err := db3.q().QueryRowContext(bg,
+		`SELECT status FROM ormpp_geo_regions WHERE name = ?`, "na").Scan(&status); err != nil || status != "active" {
+		t.Fatalf("Registerstatus nach erneuter Deklaration: %q, %v", status, err)
+	}
 }
 
 // placementRegions liest die Regionen samt Tablespace aus ORMPP_TEST_PLACEMENTS.
