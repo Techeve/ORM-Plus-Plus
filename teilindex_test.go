@@ -3,7 +3,6 @@ package orm
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 )
 
@@ -12,14 +11,8 @@ func fremdeForm(t *testing.T, store func() Driver, zusatz string) {
 	t.Helper()
 	db := mussAnlage(t, store, 1, registerAnmeldung)
 	waitIndexes(t, db)
-	for _, stmt := range []string{
-		fmt.Sprintf("DROP INDEX %q", "ux_anmeldung_login"),
-		fmt.Sprintf("CREATE UNIQUE INDEX %q ON anmeldung (tenant_id, login) %s", "ux_anmeldung_login", zusatz),
-	} {
-		if _, err := db.q().ExecContext(context.Background(), stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
-		}
-	}
+	neuAnlegen(t, db, "ux_anmeldung_login",
+		`CREATE UNIQUE INDEX "ux_anmeldung_login" ON anmeldung (tenant_id, login) `+zusatz)
 	db.Close()
 }
 
