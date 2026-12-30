@@ -527,12 +527,46 @@ func geoPartName(table, region string) string {
 
 func sqlLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
-func (pgDialect) dualWriteTriggerSQL(table, pk string) []string {
+// Der Trigger bleibt stehen, geänderter Inhalt kommt über die Funktion: So geht
+// keine Änderung verloren, und YugabyteDB braucht kein DDL in Transaktionen.
+func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string) error {
 	fn := "ormpp_dw_" + table
-	// Eine Funktion + ein Zeilen-Trigger für alle drei Operationen;
-	// DROP+CREATE macht die Anlage idempotent (PG kennt kein IF NOT EXISTS).
-	return []string{
-		fmt.Sprintf(`CREATE OR REPLACE FUNCTION %q() RETURNS trigger AS $ormpp$
+	if err := replacePGFunction(ctx, d, fn, pgDualWriteBody(table, pk)); err != nil {
+		return err
+	}
+	trigger := fn + "_t"
+	var n int
+	if err := d.q().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM pg_trigger t
+		JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = ? AND t.tgname = ?`,
+		table, pgName(trigger)).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	return d.execDDL(ctx, d.q(), fmt.Sprintf(`CREATE TRIGGER %q AFTER INSERT OR UPDATE OR DELETE ON %q
+		FOR EACH ROW EXECUTE FUNCTION %q()`, trigger, table, fn))
+}
+
+// pgName kürzt wie der Katalog.
+func pgName(name string) string { return name[:min(len(name), pgMaxName)] }
+
+func replacePGFunction(ctx ctxType, d *DB, name, body string) error {
+	var have string
+	err := d.q().QueryRowContext(ctx, `
+		SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = current_schema() AND p.proname = ?`, pgName(name)).Scan(&have)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if have == body {
+		return nil
+	}
+	return d.execDDL(ctx, d.q(), fmt.Sprintf(
+		`CREATE OR REPLACE FUNCTION %q() RETURNS trigger AS $ormpp$%s$ormpp$ LANGUAGE plpgsql`, name, body))
+}
+
+func pgDualWriteBody(table, pk string) string {
+	return fmt.Sprintf(`
 BEGIN
   IF TG_OP = 'DELETE' THEN
     INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at)
@@ -542,9 +576,5 @@ BEGIN
   INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at)
   VALUES ('%s', NEW.%q, 'upsert', to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
   RETURN NEW;
-END $ormpp$ LANGUAGE plpgsql`, fn, table, pk, table, pk),
-		fmt.Sprintf(`DROP TRIGGER IF EXISTS %q ON %q`, fn+"_t", table),
-		fmt.Sprintf(`CREATE TRIGGER %q AFTER INSERT OR UPDATE OR DELETE ON %q
-			FOR EACH ROW EXECUTE FUNCTION %q()`, fn+"_t", table, fn),
-	}
+END `, table, pk, table, pk)
 }

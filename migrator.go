@@ -255,10 +255,8 @@ func (d *DB) markDeprecated(ctx context.Context, version int) error {
 // plpgsql-Funktion + Zeilen-Trigger).
 func (d *DB) createDualWriteTriggers(ctx context.Context, cr *compiledReplace) error {
 	t := cr.oldM.table
-	for _, stmt := range d.dial.dualWriteTriggerSQL(t, cr.oldM.pk.column) {
-		if _, err := d.q().ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("orm: Dual-Write-Trigger auf %s: %w", t, err)
-		}
+	if err := d.dial.installDualWriteTriggers(ctx, d, t, cr.oldM.pk.column); err != nil {
+		return fmt.Errorf("orm: Dual-Write-Trigger auf %s: %w", t, err)
 	}
 	return nil
 }

@@ -52,8 +52,9 @@ type dialect interface {
 	limitAll() string
 	// forUpdate ist der Suffix für pessimistisches Sperren ("" = emuliert).
 	forUpdate() string
-	// dualWriteTriggerSQL erzeugt die Nachlauf-Trigger auf einer Alt-Tabelle.
-	dualWriteTriggerSQL(table, pk string) []string
+	// installDualWriteTriggers sorgt für die Nachlauf-Trigger auf einer
+	// Alt-Tabelle: Fehlende entstehen, veraltete werden ohne Lücke ersetzt.
+	installDualWriteTriggers(ctx ctxType, d *DB, table, pk string) error
 	// blobColumnSQL liefert die DDL, die eine Bestands-Spalte auf den
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
