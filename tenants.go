@@ -42,25 +42,26 @@ type TenantRegistry struct {
 
 	mu       sync.RWMutex
 	cache    map[ID]string // tenant_id → status
-	loadedAt time.Time     // Stand der letzten vollständigen Ladung
-	gen      uint64        // zählt lokale Änderungen (verwirft überholte Ladungen)
+	loadedAt time.Time     // Beginn der letzten vollständigen Ladung
+	gen      uint64        // zählt lokale Änderungen
+	changed  map[ID]uint64 // gen der letzten lokalen Änderung je Tenant
+	loading  *registryLoad // laufende Ladung, höchstens eine
 
-	refreshing atomic.Bool
-	lookupSem  chan struct{} // ein Nachschlagen zugleich, Nachzügler lesen den Cache
+	lookupSem chan struct{} // ein Nachschlagen zugleich, Nachzügler lesen den Cache
 
-	tokenMu sync.Mutex
-	tokens  float64
-	tokenAt time.Time
+	tokenMu           sync.Mutex
+	unknown, inactive tokenBucket // Budget fürs Nachschlagen unbekannter und inaktiver Tenants
 
 	refreshAfter, maxAge time.Duration // Vorgaben, in Tests verkürzt
 	lookups              atomic.Int64  // Einzelabfragen (Tests, Betriebssicht)
+	afterRead            func()        // Testhaken: nach jedem Lesen aus dem Register
 }
 
 func newTenantRegistry(d *DB) *TenantRegistry {
 	return &TenantRegistry{
-		d: d, cache: map[ID]string{},
+		d: d, cache: map[ID]string{}, changed: map[ID]uint64{},
 		lookupSem: make(chan struct{}, 1),
-		tokens:    tenantLookupBurst, tokenAt: time.Now(),
+		unknown:   newTokenBucket(), inactive: newTokenBucket(),
 		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge,
 	}
 }
@@ -70,6 +71,7 @@ func (t *TenantRegistry) set(id ID, status string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.gen++
+	t.changed[id] = t.gen
 	if status == "" {
 		delete(t.cache, id)
 		return
@@ -95,54 +97,107 @@ const tenantSelect = `SELECT t.tenant_id, t.name,
 		CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END, t.created_at
 	FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`
 
-func (t *TenantRegistry) reload(ctx context.Context) error {
+func (t *TenantRegistry) generation() uint64 {
 	t.mu.RLock()
-	gen := t.gen
-	t.mu.RUnlock()
+	defer t.mu.RUnlock()
+	return t.gen
+}
+
+func (t *TenantRegistry) reload(ctx context.Context) error {
+	since, start := t.generation(), time.Now()
+	fresh, err := t.readStatuses(ctx)
+	if err != nil {
+		return err
+	}
+	if t.afterRead != nil {
+		t.afterRead()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.keepNewer(fresh, since)
+	t.cache, t.loadedAt = fresh, start
+	return nil
+}
+
+func (t *TenantRegistry) readStatuses(ctx context.Context) (map[ID]string, error) {
 	// Lese-Pool, auch mitten in einer Transaktion: die hält unter SQLite die
 	// einzige Schreibverbindung. Das Register gilt im festgeschriebenen Stand.
 	rows, err := t.d.qr().QueryContext(ctx, `SELECT t.tenant_id,
 			CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
-	fresh := map[ID]string{}
+	statuses := map[ID]string{}
 	for rows.Next() {
 		var id ID
 		var status string
 		if err := rows.Scan(&id, &status); err != nil {
-			return err
+			return nil, err
 		}
-		fresh[id] = status
+		statuses[id] = status
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.gen != gen {
-		// Eine lokale Änderung ist dazwischengekommen; die Ladung kann sie
-		// überholt haben. Der Cache bleibt, der nächste Zugriff lädt neu.
-		return nil
-	}
-	t.cache, t.loadedAt = fresh, time.Now()
-	return nil
+	return statuses, rows.Err()
 }
 
-// refreshAsync lädt das Register im Hintergrund neu, höchstens eine Ladung
-// zugleich. Scheitert sie, setzt tenantMaxAge die Grenze.
-func (t *TenantRegistry) refreshAsync() {
-	if !t.refreshing.CompareAndSwap(false, true) {
-		return
+// keepNewer übernimmt in fresh, was sich seit dem Stand since lokal geändert hat.
+func (t *TenantRegistry) keepNewer(fresh map[ID]string, since uint64) {
+	for id, at := range t.changed {
+		if at <= since {
+			continue
+		}
+		if status, ok := t.cache[id]; ok {
+			fresh[id] = status
+		} else {
+			delete(fresh, id)
+		}
 	}
-	go func() {
-		defer t.refreshing.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = t.reload(ctx)
-	}()
+}
+
+// registryLoad ist eine laufende Ladung, auf die mehrere Aufrufer warten.
+type registryLoad struct {
+	started time.Time
+	done    chan struct{}
+	err     error
+}
+
+// startLoad stößt eine Ladung an oder liefert die laufende. Scheitert eine
+// Ladung im Hintergrund, setzt tenantMaxAge die Grenze.
+func (t *TenantRegistry) startLoad() *registryLoad {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.loading == nil {
+		t.loading = &registryLoad{started: time.Now(), done: make(chan struct{})}
+		go t.runLoad(t.loading)
+	}
+	return t.loading
+}
+
+func (t *TenantRegistry) runLoad(load *registryLoad) {
+	// Eigener Context: der Abbruch eines Wartenden träfe sonst alle.
+	ctx, cancel := context.WithTimeout(context.Background(), tenantMaxAge)
+	defer cancel()
+	load.err = t.reload(ctx)
+	t.mu.Lock()
+	t.loading = nil
+	t.mu.Unlock()
+	close(load.done)
+}
+
+// loadSince wartet auf eine Ladung, die frühestens bei earliest begonnen hat.
+func (t *TenantRegistry) loadSince(ctx context.Context, earliest time.Time) error {
+	for {
+		load := t.startLoad()
+		select {
+		case <-load.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if load.err != nil || !load.started.Before(earliest) {
+			return load.err
+		}
+	}
 }
 
 func (t *TenantRegistry) cached(tenant ID) (status string, age time.Duration) {
@@ -159,12 +214,12 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 	switch {
 	case age > t.maxAge:
 		// Veraltet (Hintergrundladung blieb aus): nicht auf Altem entscheiden.
-		if err := t.reload(ctx); err != nil {
+		if err := t.loadSince(ctx, time.Now().Add(-t.maxAge)); err != nil {
 			return fmt.Errorf("orm: Tenant-Register veraltet und nicht ladbar: %w", err)
 		}
 		status, _ = t.cached(tenant)
 	case age > t.refreshAfter:
-		t.refreshAsync()
+		t.startLoad()
 	}
 	if status != "active" {
 		var err error
@@ -190,7 +245,7 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 // Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt der Cache.
 // Gelesen wird wie in reload über den Lese-Pool.
 func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (string, error) {
-	if !t.takeLookupToken() {
+	if !t.takeLookupToken(cached) {
 		return cached, nil
 	}
 	select {
@@ -204,33 +259,61 @@ func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (
 		return status, nil
 	}
 	t.lookups.Add(1)
+	since := t.generation()
 	var status string
 	err := t.d.qr().QueryRowContext(ctx, `SELECT CASE WHEN i.tenant_id IS NULL THEN t.status ELSE 'importing' END
 		FROM ormpp_tenants t LEFT JOIN ormpp_tenant_imports i ON i.tenant_id = t.tenant_id
 		WHERE t.tenant_id = ?`, tenant.String()).Scan(&status)
-	switch err {
-	case nil:
-		t.mu.Lock()
-		t.cache[tenant] = status
-		t.mu.Unlock()
-		return status, nil
-	case sql.ErrNoRows:
-		return "", nil
-	default:
+	if t.afterRead != nil {
+		t.afterRead()
+	}
+	if err != nil && err != sql.ErrNoRows {
 		return "", fmt.Errorf("orm: Tenant %s nachschlagen: %w", tenant, err)
 	}
+	return t.remember(tenant, status, since), nil
 }
 
-func (t *TenantRegistry) takeLookupToken() bool {
+// remember trägt einen gelesenen Status ein, außer eine lokale Änderung ist neuer.
+func (t *TenantRegistry) remember(tenant ID, status string, since uint64) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.changed[tenant] > since {
+		return t.cache[tenant]
+	}
+	if status != "" {
+		t.cache[tenant] = status
+	}
+	return status
+}
+
+// takeLookupToken: Bekannte, aber inaktive Tenants haben ein eigenes Budget,
+// sonst sperrten ihre Schreibversuche neue Tenants aus.
+func (t *TenantRegistry) takeLookupToken(cached string) bool {
 	t.tokenMu.Lock()
 	defer t.tokenMu.Unlock()
+	if cached != "" {
+		return t.inactive.take()
+	}
+	return t.unknown.take()
+}
+
+type tokenBucket struct {
+	tokens float64
+	at     time.Time
+}
+
+func newTokenBucket() tokenBucket {
+	return tokenBucket{tokens: tenantLookupBurst, at: time.Now()}
+}
+
+func (b *tokenBucket) take() bool {
 	now := time.Now()
-	t.tokens = min(tenantLookupBurst, t.tokens+now.Sub(t.tokenAt).Seconds()*tenantLookupRate)
-	t.tokenAt = now
-	if t.tokens < 1 {
+	b.tokens = min(tenantLookupBurst, b.tokens+now.Sub(b.at).Seconds()*tenantLookupRate)
+	b.at = now
+	if b.tokens < 1 {
 		return false
 	}
-	t.tokens--
+	b.tokens--
 	return true
 }
 
