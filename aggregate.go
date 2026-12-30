@@ -425,7 +425,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		err = a.appendInTx(ctx, p)
 	}
 	if err != nil {
-		err = classifyAppendErr(err, esEventsTable(m))
+		err = classifyAppendErr(nameTable(ctx, a.rt.h.q(), err), esEventsTable(m))
 		// Nach einem Konflikt trägt das Objekt wieder seinen geladenen Stand; bei
 		// anderen Fehlern lädt es der nächste Append neu.
 		if p.applied && (!errors.Is(err, ErrVersionConflict) || a.restore(ctx, tenant) != nil) {
@@ -951,8 +951,10 @@ func classifyAppendErr(err error, eventsTable string) error {
 		return nil
 	}
 	msg := err.Error()
-	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") ||
-		violatesPartIndex(err, eventsTable, "_pkey") {
+	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") {
+		return ErrVersionConflict
+	}
+	if onTable, primary := violatesTable(err, eventsTable); onTable && primary {
 		return ErrVersionConflict
 	}
 	// Die Sequenzkollision ist kein vergebener Wert, sondern ein Fall zum Wiederholen.
@@ -976,16 +978,11 @@ func onEventLog(err error, eventsTable string) bool {
 // zwei parallele Appends verschiedener Aggregate; wiederholbar.
 func isSeqCollision(err error, eventsTable string) bool {
 	msg := err.Error()
-	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo") ||
-		violatesPartIndex(err, eventsTable, "geo_seq")
-}
-
-// violatesPartIndex: bei langen Tabellennamen kürzt der Name eines Index
-// die Tabelle; der Fehler nennt dann noch die Tabelle oder Partition.
-func violatesPartIndex(err error, table, marker string) bool {
-	var pg *pgconn.PgError
-	return errors.As(err, &pg) && pg.Code == "23505" &&
-		strings.HasPrefix(pg.TableName, table) && strings.Contains(pg.ConstraintName, marker)
+	if violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo") {
+		return true
+	}
+	onTable, primary := violatesTable(err, eventsTable)
+	return onTable && !primary // neben dem Primärschlüssel ist im Event-Log nur (geo, seq) eindeutig
 }
 
 // fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.

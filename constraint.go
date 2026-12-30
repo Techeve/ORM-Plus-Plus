@@ -1,9 +1,12 @@
 package orm
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"modernc.org/sqlite"
@@ -34,5 +37,49 @@ func constraintErr(err, fk error) error {
 	case foreign:
 		return fmt.Errorf("%w: %w", fk, err)
 	}
+	return err
+}
+
+var (
+	uniqueName  = regexp.MustCompile(`unique constraint "([^"]+)"`)
+	primaryName = regexp.MustCompile(`_pkey\d*$`)
+)
+
+// violatedIndex liest den Namen des verletzten Unique-Index, YugabyteDB nennt
+// ihn nur im Text.
+func violatedIndex(pg *pgconn.PgError) string {
+	if pg.ConstraintName != "" {
+		return pg.ConstraintName
+	}
+	if found := uniqueName.FindStringSubmatch(pg.Message); found != nil {
+		return found[1]
+	}
+	return ""
+}
+
+// violatesTable: Der Fehler ist eine Dublette in table oder einer ihrer
+// Partitionen; primary heißt, sie betrifft den Primärschlüssel.
+func violatesTable(err error, table string) (onTable, primary bool) {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23505" || !strings.HasPrefix(pg.TableName, clipName(table, pgMaxName)) {
+		return false, false
+	}
+	return true, primaryName.MatchString(violatedIndex(pg))
+}
+
+// nameTable trägt nach, zu welcher Tabelle der verletzte Index gehört:
+// YugabyteDB nennt nur ihn, und gekürzt verrät sein Name die Tabelle nicht.
+func nameTable(ctx context.Context, q queryer, err error) error {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23505" || pg.TableName != "" {
+		return err
+	}
+	index := violatedIndex(pg)
+	if len(index) <= pgMaxName-utf8.UTFMax {
+		return err
+	}
+	// Ohne Antwort bleibt der Fehler, wie er ist.
+	_ = q.QueryRowContext(ctx, `SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+		WHERE i.indexrelid = to_regclass(quote_ident(?))`, index).Scan(&pg.TableName)
 	return err
 }

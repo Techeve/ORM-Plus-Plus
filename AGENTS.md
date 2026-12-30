@@ -74,7 +74,7 @@ DB-Details.
 | `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen, `MoveTenant`, `RemoveRegion` |
 | `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (Umzug eines Datensatzes) |
 | `foreign_keys.go`, `ondelete.go` | Vorhandene Fremdschlüssel aus dem Katalog lesen; `restrict`/`cascade`/`setnull` durchsetzen, wo sie fehlen oder anders handeln |
-| `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
+| `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden, bei gekürzten Indexnamen die Tabelle im Katalog nachschlagen (YugabyteDB nennt sie nicht) |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `encrypt.go`, `encrypt_open.go`, `lookup.go` | `EncryptFields` (Klartext nur, solange die Umstellung der Spalte läuft); Blind-Index der `lookup`-Felder |
 | `lookup_key.go`, `lookup_convert.go` | Indexschlüssel der `lookup`-Felder (`ormpp_lookup_key`, verpackt mit dem Hauptschlüssel), Format im Instanzregister, Umstellung alter Suchwerte |

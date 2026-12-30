@@ -471,7 +471,8 @@ func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 		}
 	}()
 	if err := fn(th); err != nil {
-		return err
+		_ = stx.Rollback() // gibt die Verbindung für die Nachfrage frei
+		return nameTable(ctx, d.q(), err)
 	}
 	if err := stx.Commit(); err != nil {
 		return err
