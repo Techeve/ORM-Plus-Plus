@@ -239,3 +239,42 @@ func TestZwischendateiNurVerschluesselt(t *testing.T) {
 		t.Fatalf("Zwischendatei bleibt liegen: %v", err)
 	}
 }
+
+// Die Hintergrundarbeit unterscheidet einen laufenden von einem abgebrochenen Import.
+func TestImportStand(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	stand := func(name string, tenant ID, importing, running bool) {
+		t.Helper()
+		gotImporting, gotRunning, err := db.Tenants().importState(bg, db.q(), tenant)
+		mussOk(t, err)
+		if gotImporting != importing || gotRunning != running {
+			t.Errorf("%s: importing %v, running %v", name, gotImporting, gotRunning)
+		}
+	}
+
+	ganz, _ := pruefTenant(t, db)
+	stand("kein Import", ganz, false, false)
+	r, ende := importiereAngehalten(t, db, ganz, sicherung(t, db, eroeffnet(db, NewID())))
+	stand("laufend", ganz, true, true)
+	close(r.weiter)
+	mussOk(t, <-ende)
+	stand("fertig", ganz, false, false)
+
+	halb, _ := pruefTenant(t, db)
+	var saetze []satz
+	for range importBatch + 1 {
+		saetze = append(saetze, eroeffnet(db, NewID()))
+	}
+	err := importiere(db, halb, ohneSchlusszeile(sicherung(t, db, saetze...)))
+	if !errors.Is(err, ErrImportIncomplete) {
+		t.Fatalf("abgeschnittener Strom: %v", err)
+	}
+	stand("abgebrochen", halb, true, false)
+
+	// Eine abgelaufene Belegung zählt nicht, die Instanz dahinter ist verschwunden.
+	_, err = db.acquireLease(bg, importLeaseName(halb), -time.Second)
+	mussOk(t, err)
+	stand("abgelaufen", halb, true, false)
+}

@@ -10,12 +10,14 @@ import (
 // Instanzen, über eine Lease. Sie läuft ab, wenn die Instanz verschwindet.
 const importLeaseTTL = 30 * time.Second
 
+func importLeaseName(id ID) string { return "tenant-import:" + id.String() }
+
 func (t *TenantRegistry) claimTenant(ctx context.Context, id ID) (held context.Context, release func(), err error) {
 	busy := fmt.Errorf("%w: %s", ErrTenantBusy, id)
 	if _, taken := t.claims.LoadOrStore(id, true); taken {
 		return nil, nil, busy
 	}
-	name := "tenant-import:" + id.String()
+	name := importLeaseName(id)
 	ok, err := t.d.acquireLease(ctx, name, importLeaseTTL)
 	if err != nil || !ok {
 		t.claims.Delete(id)
@@ -26,6 +28,18 @@ func (t *TenantRegistry) claimTenant(ctx context.Context, id ID) (held context.C
 	}
 	held, releaseLease := t.d.holdLease(ctx, name, importLeaseTTL)
 	return held, func() { releaseLease(); t.claims.Delete(id) }, nil
+}
+
+// importState sagt, wie es um einen Import steht: importing = die Marke steht,
+// running = die Belegung ist gehalten. Beides kommt aus EINEM Lesestand, sonst
+// sähe ein gerade fertiger Import wie ein abgebrochener aus.
+func (t *TenantRegistry) importState(ctx context.Context, q queryer, id ID) (importing, running bool, err error) {
+	var marks, leases int
+	err = q.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM ormpp_tenant_imports WHERE tenant_id = ?),
+			(SELECT COUNT(*) FROM ormpp_leases WHERE name = ? AND expires_at > ?)`,
+		id.String(), importLeaseName(id), nowUTC().Format(timeFormat)).Scan(&marks, &leases)
+	return marks > 0, leases > 0, err
 }
 
 // mark stellt den Tenant auf „importing". ormpp_tenants.status hält, was nach dem
