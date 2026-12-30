@@ -529,9 +529,9 @@ func sqlLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "
 
 // Der Trigger bleibt stehen, geänderter Inhalt kommt über die Funktion: So geht
 // keine Änderung verloren, und YugabyteDB braucht kein DDL in Transaktionen.
-func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string) error {
+func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error {
 	fn := "ormpp_dw_" + table
-	if err := replacePGFunction(ctx, d, fn, pgDualWriteBody(table, pk)); err != nil {
+	if err := replacePGFunction(ctx, d, fn, pgDualWriteBody(table, pk, tenanted)); err != nil {
 		return err
 	}
 	trigger := fn + "_t"
@@ -565,16 +565,22 @@ func replacePGFunction(ctx ctxType, d *DB, name, body string) error {
 		`CREATE OR REPLACE FUNCTION %q() RETURNS trigger AS $ormpp$%s$ormpp$ LANGUAGE plpgsql`, name, body))
 }
 
-func pgDualWriteBody(table, pk string) string {
+// pgDualWriteBody: Tenant und Region stammen aus der Zeile vor der Änderung.
+func pgDualWriteBody(table, pk string, tenanted bool) string {
+	queue := func(pkRow, row, op string) string {
+		return fmt.Sprintf(`INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, tenant_id, geo, changed_at)
+    VALUES ('%s', %s.%q, '%s', %s, %s.geo, to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));`,
+			table, pkRow, pk, op, triggerTenant(row, tenanted), row)
+	}
 	return fmt.Sprintf(`
 BEGIN
-  IF TG_OP = 'DELETE' THEN
-    INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at)
-    VALUES ('%s', OLD.%q, 'delete', to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
-    RETURN OLD;
+  IF TG_OP = 'INSERT' THEN
+    %s
+  ELSIF TG_OP = 'UPDATE' THEN
+    %s
+  ELSE
+    %s
   END IF;
-  INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at)
-  VALUES ('%s', NEW.%q, 'upsert', to_char(now() AT TIME ZONE 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'));
-  RETURN NEW;
-END `, table, pk, table, pk)
+  RETURN NULL;
+END `, queue("NEW", "NEW", "insert"), queue("NEW", "OLD", "update"), queue("OLD", "OLD", "delete"))
 }

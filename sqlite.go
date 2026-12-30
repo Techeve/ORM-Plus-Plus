@@ -194,9 +194,9 @@ func (sqliteDialect) lockGeoSeq(ctxType, queryer, string, string) error { return
 func (sqliteDialect) serializesAppends() bool { return true }
 
 // SQLite-DDL ist transaktional: Ein veralteter Trigger wird ohne Lücke ersetzt.
-func (sqliteDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string) error {
+func (sqliteDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error {
 	return d.Tx(ctx, func(tx Tx) error {
-		for _, t := range sqliteDualWriteTriggers(table, pk) {
+		for _, t := range sqliteDualWriteTriggers(table, pk, tenanted) {
 			if err := replaceSQLiteTrigger(ctx, tx.q(), t); err != nil {
 				return err
 			}
@@ -207,19 +207,29 @@ func (sqliteDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk stri
 
 type sqliteTrigger struct{ name, create string }
 
-func sqliteDualWriteTriggers(table, pk string) []sqliteTrigger {
+func sqliteDualWriteTriggers(table, pk string, tenanted bool) []sqliteTrigger {
 	now := `strftime('%Y-%m-%dT%H:%M:%fZ','now')`
-	trigger := func(suffix, event, row, op string) sqliteTrigger {
+	// Tenant und Region stammen aus der Zeile vor der Änderung.
+	trigger := func(suffix, event, pkRow, row, op string) sqliteTrigger {
 		name := "ormpp_dw_" + table + "_" + suffix
 		return sqliteTrigger{name: name, create: fmt.Sprintf(`CREATE TRIGGER %q AFTER %s ON %q BEGIN
-			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at) VALUES ('%s', %s.%q, '%s', %s);
-		END`, name, event, table, table, row, pk, op, now)}
+			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, tenant_id, geo, changed_at)
+			VALUES ('%s', %s.%q, '%s', %s, %s.geo, %s);
+		END`, name, event, table, table, pkRow, pk, op, triggerTenant(row, tenanted), row, now)}
 	}
 	return []sqliteTrigger{
-		trigger("ins", "INSERT", "NEW", "upsert"),
-		trigger("upd", "UPDATE", "NEW", "upsert"),
-		trigger("del", "DELETE", "OLD", "delete"),
+		trigger("ins", "INSERT", "NEW", "NEW", "insert"),
+		trigger("upd", "UPDATE", "NEW", "OLD", "update"),
+		trigger("del", "DELETE", "OLD", "OLD", "delete"),
 	}
+}
+
+// triggerTenant ist der Ausdruck für den Tenant der Zeile row (NEW oder OLD).
+func triggerTenant(row string, tenanted bool) string {
+	if !tenanted {
+		return "''"
+	}
+	return row + ".tenant_id"
 }
 
 // replaceSQLiteTrigger vergleicht mit dem Text, den SQLite zum Trigger speichert.

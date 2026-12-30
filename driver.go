@@ -54,7 +54,7 @@ type dialect interface {
 	forUpdate() string
 	// installDualWriteTriggers sorgt für die Nachlauf-Trigger auf einer
 	// Alt-Tabelle: Fehlende entstehen, veraltete werden ohne Lücke ersetzt.
-	installDualWriteTriggers(ctx ctxType, d *DB, table, pk string) error
+	installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error
 	// blobColumnSQL liefert die DDL, die eine Bestands-Spalte auf den
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).

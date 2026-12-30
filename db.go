@@ -848,6 +848,8 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			pk TEXT NOT NULL,
 			op TEXT NOT NULL,
 			changed_at TEXT NOT NULL,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			geo TEXT NOT NULL DEFAULT '',
 			attempts %s NOT NULL DEFAULT 0,
 			last_error TEXT NOT NULL DEFAULT '',
 			retry_at TEXT NOT NULL DEFAULT ''
@@ -898,6 +900,8 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "tenant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "geo", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_dualwrite_queue", "attempts", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_dualwrite_queue", "last_error", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_dualwrite_queue", "retry_at", "TEXT NOT NULL DEFAULT ''"},

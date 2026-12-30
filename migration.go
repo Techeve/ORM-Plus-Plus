@@ -124,6 +124,8 @@ type compiledReplace struct {
 	oldM *model // Scratch-Plan des Alt-Structs (Tabelle: V-Suffix-Konvention)
 	newM *model // registriertes Ziel-Model
 	name string // Schritt-Schlüssel für Checkpoints
+	// version ist die Zielversion des Schritts.
+	version int
 }
 
 // compileReplace validiert und kompiliert einen ReplaceModel-Schritt.

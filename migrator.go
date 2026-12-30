@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 )
 
@@ -100,6 +99,7 @@ func (d *DB) compileSteps(from, to int) ([]versionSteps, error) {
 				if err != nil {
 					return nil, err
 				}
+				cr.version = v
 				vs.replaces = append(vs.replaces, cr)
 			case *encryptFieldsStep:
 				ce, err := d.compileEncrypt(step)
@@ -255,7 +255,7 @@ func (d *DB) markDeprecated(ctx context.Context, version int) error {
 // plpgsql-Funktion + Zeilen-Trigger).
 func (d *DB) createDualWriteTriggers(ctx context.Context, cr *compiledReplace) error {
 	t := cr.oldM.table
-	if err := d.dial.installDualWriteTriggers(ctx, d, t, cr.oldM.pk.column); err != nil {
+	if err := d.dial.installDualWriteTriggers(ctx, d, t, cr.oldM.pk.column, cr.oldM.tenanted()); err != nil {
 		return fmt.Errorf("orm: Dual-Write-Trigger auf %s: %w", t, err)
 	}
 	return nil
@@ -289,14 +289,14 @@ func (m *model) rawScopedCell(raws []any) (cellRef, error) {
 }
 
 // queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert).
-func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int) ([]oldRow, error) {
+func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int, lock string) ([]oldRow, error) {
 	sel := m.readColumns()
 	if m.tenanted() {
 		sel = append(sel, "tenant_id")
 	}
 	sel = append(sel, "geo")
-	query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d",
-		quoteAll(sel...), m.table, cond, m.pk.column, limit)
+	query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d%s",
+		quoteAll(sel...), m.table, cond, m.pk.column, limit, lock)
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -343,116 +343,6 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 	return out, rows.Err()
 }
 
-// transformRow rechnet eine Alt-Zeile um; eine Panik ist ein Fehler wie jeder andere.
-func transformRow(ctx context.Context, cr *compiledReplace, old any) (newPtr any, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("Panik: %v", p)
-		}
-		if err != nil {
-			err = badRow(fmt.Errorf("orm: Transformation %s: %w", cr.name, err))
-		}
-	}()
-	return cr.step.fwd(ctx, old)
-}
-
-// rowError nennt die Alt-Zeile, an der etwas scheitert.
-func rowError(m *model, pk string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("orm: Zeile %s %s: %w", m.table, pk, err)
-}
-
-// transformAndUpsert wendet die alt→neu-Transformation an und schreibt die
-// Zeile in die neue Tabelle — Tenant, Geo und (Default) die ID bleiben erhalten.
-func (d *DB) transformAndUpsert(ctx context.Context, q queryer, cr *compiledReplace, r oldRow) error {
-	return rowError(cr.oldM, r.pk, d.upsertTransformed(ctx, q, cr, r))
-}
-
-func (d *DB) upsertTransformed(ctx context.Context, q queryer, cr *compiledReplace, r oldRow) error {
-	newPtr, err := transformRow(ctx, cr, r.ptr)
-	if err != nil {
-		return err
-	}
-	m := cr.newM
-	rv := reflect.ValueOf(newPtr).Elem()
-	pkv := rv.FieldByIndex(m.pk.index)
-	if pkv.Interface().(ID).IsZero() {
-		id, err := ParseID(r.pk)
-		if err != nil {
-			return err
-		}
-		pkv.Set(reflect.ValueOf(id))
-	}
-
-	var tenant ID
-	if m.tenanted() {
-		if tenant, err = ParseID(r.tenant); err != nil {
-			return err
-		}
-	}
-	cell := m.cell(tenant, pkv.Interface().(ID).String())
-
-	cols := make([]string, 0, len(m.fields)+2)
-	vals := make([]any, 0, len(m.fields)+2)
-	for _, f := range m.fields {
-		fv := rv.FieldByIndex(f.index)
-		if f.required && fv.IsZero() {
-			return fmt.Errorf("%w: %s.%s (Backfill %s)", ErrRequiredField, m.name, f.name, cr.name)
-		}
-		if err := checkEnum(m, f, fv); err != nil {
-			return err
-		}
-		v, err := encodeField(d, f, cell, fv)
-		if err != nil {
-			return badRow(err)
-		}
-		cols = append(cols, f.column)
-		vals = append(vals, v)
-	}
-	for _, f := range m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-		if err != nil {
-			return err
-		}
-		cols = append(cols, f.lookupColumn())
-		vals = append(vals, v)
-	}
-	if m.tenanted() {
-		cols = append(cols, "tenant_id")
-		vals = append(vals, r.tenant)
-	}
-	cols = append(cols, "geo")
-	vals = append(vals, r.geo)
-	if m.opts.verified {
-		mac, err := d.sealValues(m, cell, vals)
-		if err != nil {
-			return err
-		}
-		cols = append(cols, rowMACColumn)
-		vals = append(vals, mac)
-	}
-
-	var updates []string
-	for _, c := range cols {
-		if c == m.pk.column {
-			continue
-		}
-		updates = append(updates, fmt.Sprintf("%q = excluded.%q", c, c))
-	}
-	// Partitionierte Ziel-Tabelle: der Unique hinter ON CONFLICT ist
-	// (pk, geo); das Geo kommt unverändert aus der Alt-Zeile mit.
-	target := fmt.Sprintf("%q", m.pk.column)
-	if d.partModel(m) {
-		target = quoteAll(m.pk.column, "geo")
-	}
-	query := insertSQL(m.table, cols) + fmt.Sprintf(
-		" ON CONFLICT (%s) DO UPDATE SET %s", target, strings.Join(updates, ", "))
-	_, err = q.ExecContext(ctx, query, vals...)
-	return err
-}
-
 // backfillReplace kopiert/transformiert die Alt-Tabelle in Batches —
 // checkpointed (wiederaufnehmbar) und drosselbar.
 func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledReplace, plan MigrationPlan) error {
@@ -470,7 +360,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 			cond = fmt.Sprintf("WHERE %q > ?", cr.oldM.pk.column)
 			args = append(args, last)
 		}
-		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize)
+		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize, "")
 		if err != nil {
 			return err
 		}
@@ -480,8 +370,8 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		started := time.Now()
 		err = d.Tx(ctx, func(tx Tx) error {
 			for _, r := range batch {
-				if err := d.transformAndUpsert(ctx, tx.q(), cr, r); err != nil {
-					return err
+				if err := d.backfillRow(ctx, tx.q(), cr, r); err != nil {
+					return rowError(cr.oldM, r.pk, err)
 				}
 			}
 			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
@@ -494,6 +384,14 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		throttleBatch(plan.Throttle, len(batch), started)
 	}
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
+}
+
+func (d *DB) backfillRow(ctx context.Context, q queryer, cr *compiledReplace, r oldRow) error {
+	n, err := convertRow(ctx, cr, r)
+	if err != nil {
+		return err
+	}
+	return d.writeRow(ctx, q, cr, n, nil)
 }
 
 // runBatchScript führt ein Skript aus; den Checkpoint verwaltet das Skript

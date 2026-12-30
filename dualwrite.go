@@ -30,11 +30,14 @@ const queueIndex = "ormpp_dualwrite_failed"
 
 // heldBack findet den gescheiterten Eintrag, hinter dem q derselben Zeile wartet.
 const heldBack = `SELECT 1 FROM ormpp_dualwrite_queue f
-	WHERE f.attempts > 0 AND f.tbl = q.tbl AND f.pk = q.pk AND f.id <= q.id`
+	WHERE f.attempts > 0 AND f.tbl = q.tbl AND f.pk = q.pk AND f.id <= q.id
+	AND (f.tenant_id = q.tenant_id OR f.tenant_id = '' OR q.tenant_id = '')`
 
+// queueEntry: tenant und geo sind bei Einträgen älterer Trigger leer.
 type queueEntry struct {
 	id          int64
 	tbl, pk, op string
+	tenant, geo string
 	attempts    int
 }
 
@@ -82,7 +85,18 @@ func (d *DB) drainDualWrite(ctx context.Context, keep func() bool) error {
 
 // blockedRows sind die in diesem Lauf gescheiterten Zeilen: ihre späteren
 // Einträge warten, damit die Reihenfolge bleibt.
-type blockedRows map[[2]string]bool
+type blockedRows map[[2]string][]string // Tabelle, PK → Tenants
+
+func (b blockedRows) holds(e queueEntry) bool {
+	return slices.ContainsFunc(b[[2]string{e.tbl, e.pk}], func(tenant string) bool {
+		return tenant == e.tenant || tenant == "" || e.tenant == ""
+	})
+}
+
+func (b blockedRows) add(e queueEntry) {
+	key := [2]string{e.tbl, e.pk}
+	b[key] = append(b[key], e.tenant)
+}
 
 // drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
 // retryAll versucht Zurückgestelltes sofort erneut.
@@ -92,6 +106,10 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 		return nil
 	}
 	blocked := blockedRows{}
+	backfilled, err := d.backfilledTables(ctx, active)
+	if err != nil {
+		return err
+	}
 	var after int64
 	for keep() {
 		page, err := d.queuePage(ctx, active, after, retryAll)
@@ -100,10 +118,10 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 		}
 		for _, e := range page {
 			after = e.id
-			if blocked[[2]string{e.tbl, e.pk}] {
+			if blocked.holds(e) {
 				continue
 			}
-			if err := d.drainEntry(ctx, active[e.tbl], e, blocked); err != nil {
+			if err := d.drainEntry(ctx, active[e.tbl], e, backfilled[e.tbl], blocked); err != nil {
 				return err
 			}
 		}
@@ -111,13 +129,25 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 	return nil
 }
 
+func (d *DB) backfilledTables(ctx context.Context, active map[string]*compiledReplace) (map[string]bool, error) {
+	done := map[string]bool{}
+	for tbl, cr := range active {
+		p, err := d.readProgress(ctx, cr.version, cr.name)
+		if err != nil {
+			return nil, err
+		}
+		done[tbl] = p.state == "done"
+	}
+	return done, nil
+}
+
 // drainEntry stellt einen Eintrag zurück, der an seinen Daten scheitert.
-func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, blocked blockedRows) error {
-	err := d.applyEntry(ctx, cr, e)
+func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool, blocked blockedRows) error {
+	err := d.applyEntry(ctx, cr, e, backfilled)
 	if err == nil || !isDataError(ctx, err) {
 		return err
 	}
-	blocked[[2]string{e.tbl, e.pk}] = true
+	blocked.add(e)
 	return d.setAside(ctx, e, err)
 }
 
@@ -138,7 +168,7 @@ func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, 
 	}
 	marks, args := queueTables(active)
 	rows, err := d.q().QueryContext(ctx, `
-		SELECT q.id, q.tbl, q.pk, q.op, q.attempts FROM ormpp_dualwrite_queue q
+		SELECT q.id, q.tbl, q.pk, q.op, q.tenant_id, q.geo, q.attempts FROM ormpp_dualwrite_queue q
 		WHERE q.tbl IN (`+marks+`) AND q.id > ? AND NOT EXISTS (`+heldBack+` AND f.retry_at > ?)
 		ORDER BY q.id LIMIT 200`, append(args, after, due.Format(timeFormat))...)
 	if err != nil {
@@ -148,7 +178,7 @@ func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, 
 	var page []queueEntry
 	for rows.Next() {
 		var e queueEntry
-		if err := rows.Scan(&e.id, &e.tbl, &e.pk, &e.op, &e.attempts); err != nil {
+		if err := rows.Scan(&e.id, &e.tbl, &e.pk, &e.op, &e.tenant, &e.geo, &e.attempts); err != nil {
 			return nil, err
 		}
 		page = append(page, e)
@@ -156,28 +186,27 @@ func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, 
 	return page, rows.Err()
 }
 
-func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry) error {
-	if err := d.applyQueued(ctx, cr, e.pk, e.op); err != nil {
-		return err
-	}
-	_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE id = ?`, e.id)
-	return err
+// applyEntry wendet einen Eintrag in einer Transaktion an.
+func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool) error {
+	return d.Tx(ctx, func(tx Tx) error {
+		claimed := e
+		if ok, err := claimEntry(ctx, tx.q(), &claimed); err != nil || !ok {
+			return err
+		}
+		return d.replay(ctx, tx, cr, claimed, backfilled)
+	})
 }
 
-func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string) error {
-	if op == "delete" {
-		return d.deleteReplaced(ctx, cr.newM, pk)
+// claimEntry löscht den Eintrag vor dem Anwenden: genau eine Instanz gewinnt ihn.
+// Verglichen wird mehr als die ID, SQLite vergibt freie IDs erneut.
+func claimEntry(ctx context.Context, q queryer, e *queueEntry) (bool, error) {
+	err := q.QueryRowContext(ctx, `DELETE FROM ormpp_dualwrite_queue
+		WHERE id = ? AND tbl = ? AND pk = ? AND tenant_id = ? AND geo = ? RETURNING op`,
+		e.id, e.tbl, e.pk, e.tenant, e.geo).Scan(&e.op)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
 	}
-	cond := fmt.Sprintf("WHERE %q = ?", cr.oldM.pk.column)
-	rows, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, []any{pk}, 1)
-	if err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		// Zeile inzwischen gelöscht — Delete nachziehen.
-		return d.deleteReplaced(ctx, cr.newM, pk)
-	}
-	return d.transformAndUpsert(ctx, d.q(), cr, rows[0])
+	return err == nil, err
 }
 
 // setAside vermerkt den Fehler am Eintrag; der nächste Versuch kommt später.
