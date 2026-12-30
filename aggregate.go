@@ -951,7 +951,8 @@ func classifyAppendErr(err error, eventsTable string) error {
 		return nil
 	}
 	msg := err.Error()
-	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") {
+	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") ||
+		violatesPartIndex(err, eventsTable, "_pkey") {
 		return ErrVersionConflict
 	}
 	// Die Sequenzkollision ist kein vergebener Wert, sondern ein Fall zum Wiederholen.
@@ -979,8 +980,8 @@ func isSeqCollision(err error, eventsTable string) bool {
 		violatesPartIndex(err, eventsTable, "geo_seq")
 }
 
-// violatesPartIndex: bei langen Tabellennamen kürzt der Name eines Teil-Index
-// die Tabelle; der Fehler nennt dann noch die Partition.
+// violatesPartIndex: bei langen Tabellennamen kürzt der Name eines Index
+// die Tabelle; der Fehler nennt dann noch die Tabelle oder Partition.
 func violatesPartIndex(err error, table, marker string) bool {
 	var pg *pgconn.PgError
 	return errors.As(err, &pg) && pg.Code == "23505" &&

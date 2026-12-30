@@ -559,6 +559,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			}
 		}
 	}
+	if err := d.checkTableNames(); err != nil {
+		return err
+	}
 	if err := d.checkIntegrityKey(); err != nil {
 		return err
 	}

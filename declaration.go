@@ -1,7 +1,9 @@
 package orm
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -121,4 +123,38 @@ func (r *registry) checkColumns(m *model) {
 				m.name, m.fieldByColumn(f.lookupColumn()).name, f.lookupColumn(), f.name)
 		}
 	}
+}
+
+// checkTableNames: PostgreSQL kürzt lange Namen. Zwei Tabellen, die danach gleich
+// heißen, wären dieselbe, ohne dass das Anlegen scheiterte.
+func (d *DB) checkTableNames() error {
+	owned := map[string]string{}
+	for _, m := range d.reg.ordered {
+		for _, name := range d.tableNames(m) {
+			short := clipName(name, pgMaxName)
+			if other, taken := owned[short]; taken && other != name {
+				return fmt.Errorf("orm: %s: Modellname zu lang — %s und %s hießen auf PostgreSQL beide %s", m.name, other, name, short)
+			}
+			owned[short] = name
+		}
+	}
+	return nil
+}
+
+// tableNames sind alle Tabellen eines Models samt Partitionen.
+func (d *DB) tableNames(m *model) []string {
+	names := []string{m.table}
+	if m.kind == kindEventSourced {
+		names = append(names, esEventsTable(m), esSnapsTable(m), esArchiveTable(m))
+	}
+	if !d.geoEngine(m) {
+		return names
+	}
+	for _, table := range slices.Clone(names) {
+		names = append(names, geoPartName(table, geoDefaultRegion))
+		for _, r := range d.regionPlacements() {
+			names = append(names, geoPartName(table, r.name))
+		}
+	}
+	return names
 }
