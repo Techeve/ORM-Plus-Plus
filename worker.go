@@ -287,10 +287,11 @@ func (w *regionWorker) processModel(ctx context.Context, m *model) {
 // processDualWrite zieht Schreibvorgänge von Alt-Instanzen nach. Die Queue kennt
 // keine Region, deshalb läuft das neben den Workern der Regionen.
 func (d *DB) processDualWrite(ctx context.Context) {
-	if !d.migrated {
+	// Ohne eigene Replace-Schritte gibt es nichts abzuarbeiten, also auch keine Lease.
+	if !d.migrated || len(d.replaces()) == 0 {
 		return
 	}
-	keep := func() bool { return d.tryLease(ctx, "worker:dualwrite") }
+	keep := func() bool { return d.mayDrain(ctx) }
 	if keep() {
 		_ = d.drainDualWrite(ctx, keep)
 	}
