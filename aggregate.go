@@ -306,7 +306,9 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	}
 	switch {
 	case a.rt.h.inTx():
-		err = a.writeAppend(ctx, a.rt.h.q(), p)
+		// Der Aufrufer kann trotz Fehler festschreiben: Der Sicherungspunkt nimmt
+		// genau diese Events zurück, auch wenn ctx schon beendet ist.
+		err = atomically(context.WithoutCancel(ctx), a.rt.h, func() error { return a.writeAppend(ctx, a.rt.h.q(), p) })
 	case d.writesInBulk():
 		err = a.queueAppend(ctx, p)
 	default:
