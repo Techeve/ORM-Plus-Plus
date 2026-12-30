@@ -542,6 +542,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkIntegrityKey(); err != nil {
 		return err
 	}
+	if err := d.checkMigrationSteps(); err != nil {
+		return err
+	}
 	d.stopIndexSync()
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
@@ -844,8 +847,20 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			tbl TEXT NOT NULL,
 			pk TEXT NOT NULL,
 			op TEXT NOT NULL,
-			changed_at TEXT NOT NULL
-		)`, d.dial.autoPK()),
+			changed_at TEXT NOT NULL,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			geo TEXT NOT NULL DEFAULT '',
+			attempts %s NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			retry_at TEXT NOT NULL DEFAULT ''
+		)`, d.dial.autoPK(), d.dial.columnType(kInt)),
+		`CREATE TABLE IF NOT EXISTS ormpp_dualwrite_ids (
+			tbl TEXT NOT NULL,
+			tenant_id TEXT NOT NULL,
+			old_id TEXT NOT NULL,
+			new_id TEXT NOT NULL,
+			PRIMARY KEY (tbl, tenant_id, old_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS ormpp_tenants (
 			tenant_id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -892,6 +907,11 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "tenant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "geo", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "attempts", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
+		{"ormpp_dualwrite_queue", "last_error", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "retry_at", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		cols, err := d.dial.tableColumns(d.q(), c.table)
 		if err != nil {
@@ -903,6 +923,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
 			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
+	}
+	if err := d.ensureQueueIndex(ctx); err != nil {
+		return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 	}
 	return nil
 }

@@ -144,22 +144,31 @@ func (d *DB) nullSealed(ctx context.Context, h Handle, by *model, f *field, ids 
 	return nil
 }
 
-// deleteReplaced entfernt beim Migrations-Nachlauf eine Zeile der neuen Tabelle.
-func (d *DB) deleteReplaced(ctx context.Context, m *model, pk string) error {
-	query := fmt.Sprintf("DELETE FROM %q WHERE %q = ?", m.table, m.pk.column)
-	if !m.sealedRefs {
-		_, err := d.q().ExecContext(ctx, query, pk)
+// deleteReplaced entfernt beim Migrations-Nachlauf eine Zeile der neuen Tabelle,
+// mit denselben Folgen wie Repository.Delete im Tenant und in der Region.
+func (d *DB) deleteReplaced(ctx context.Context, tx Tx, m *model, pk string, tenant ID, geo string) error {
+	ctx = rowScope(ctx, m, tenant, geo)
+	owner := ""
+	if m.tenanted() {
+		owner = tenant.String()
+	}
+	where, args := rowFilter(m.pk.column, pk, owner)
+	cond, args := d.geoIs(geo, args)
+	where = " " + where + " AND " + cond
+	ids, err := d.lockRows(ctx, tx, m, where, args)
+	if err != nil || len(ids) == 0 {
 		return err
 	}
-	return d.Tx(ctx, func(tx Tx) error {
-		ids, err := d.lockRows(ctx, tx, m, fmt.Sprintf(" WHERE %q = ?", m.pk.column), []any{pk})
-		if err != nil || len(ids) == 0 {
-			return err
-		}
-		if err := d.releaseSealedRefs(ctx, tx, m, ids, ID{}); err != nil {
-			return err
-		}
-		_, err = tx.q().ExecContext(ctx, query, pk)
+	if err := d.checkRestrict(ctx, tx, m, ids, tenant); err != nil {
 		return err
-	})
+	}
+	if m.sealedRefs {
+		if err := d.releaseSealedRefs(ctx, tx, m, ids, tenant); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q", m.table)+where, args...); err != nil {
+		return constraintErr(err, ErrReferenceInUse)
+	}
+	return d.emulateOnDelete(ctx, tx, m, ids, tenant)
 }

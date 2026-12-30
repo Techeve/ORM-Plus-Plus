@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -32,6 +34,37 @@ func MigrationTo(d *DB, version int, steps ...MigrationStep) {
 		d.migrations = map[int][]MigrationStep{}
 	}
 	d.migrations[version] = append(d.migrations[version], steps...)
+}
+
+// checkMigrationSteps prüft die deklarierten Schritte, bevor Migrate etwas ändert.
+func (d *DB) checkMigrationSteps() error {
+	for _, version := range slices.Sorted(maps.Keys(d.migrations)) {
+		if version < 1 {
+			return fmt.Errorf("orm: MigrationTo(%d): Versionen beginnen bei 1", version)
+		}
+		// Gleiche Schlüssel teilten sich den Checkpoint: der zweite Schritt liefe nie.
+		seen := map[string]bool{}
+		for _, step := range d.migrations[version] {
+			key := stepKey(step)
+			if seen[key] {
+				return fmt.Errorf("orm: MigrationTo(%d): Schritt %q ist doppelt deklariert", version, key)
+			}
+			seen[key] = true
+		}
+	}
+	return nil
+}
+
+func stepKey(step MigrationStep) string {
+	switch s := step.(type) {
+	case *replaceStep:
+		return "replace:" + s.oldType.Name() + "->" + s.newType.Name()
+	case *encryptFieldsStep:
+		return "encrypt:" + s.modelType.Name() + "." + strings.Join(s.fields, "+")
+	case *batchScript:
+		return "script:" + s.name
+	}
+	return fmt.Sprintf("%T", step)
 }
 
 // --- ReplaceModel ---
@@ -91,6 +124,8 @@ type compiledReplace struct {
 	oldM *model // Scratch-Plan des Alt-Structs (Tabelle: V-Suffix-Konvention)
 	newM *model // registriertes Ziel-Model
 	name string // Schritt-Schlüssel für Checkpoints
+	// version ist die Zielversion des Schritts.
+	version int
 }
 
 // compileReplace validiert und kompiliert einen ReplaceModel-Schritt.

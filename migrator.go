@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 )
 
@@ -100,6 +99,7 @@ func (d *DB) compileSteps(from, to int) ([]versionSteps, error) {
 				if err != nil {
 					return nil, err
 				}
+				cr.version = v
 				vs.replaces = append(vs.replaces, cr)
 			case *encryptFieldsStep:
 				ce, err := d.compileEncrypt(step)
@@ -255,10 +255,8 @@ func (d *DB) markDeprecated(ctx context.Context, version int) error {
 // plpgsql-Funktion + Zeilen-Trigger).
 func (d *DB) createDualWriteTriggers(ctx context.Context, cr *compiledReplace) error {
 	t := cr.oldM.table
-	for _, stmt := range d.dial.dualWriteTriggerSQL(t, cr.oldM.pk.column) {
-		if _, err := d.q().ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("orm: Dual-Write-Trigger auf %s: %w", t, err)
-		}
+	if err := d.dial.installDualWriteTriggers(ctx, d, t, cr.oldM.pk.column, cr.oldM.tenanted()); err != nil {
+		return fmt.Errorf("orm: Dual-Write-Trigger auf %s: %w", t, err)
 	}
 	return nil
 }
@@ -291,14 +289,14 @@ func (m *model) rawScopedCell(raws []any) (cellRef, error) {
 }
 
 // queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert).
-func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int) ([]oldRow, error) {
+func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int, lock string) ([]oldRow, error) {
 	sel := m.readColumns()
 	if m.tenanted() {
 		sel = append(sel, "tenant_id")
 	}
 	sel = append(sel, "geo")
-	query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d",
-		quoteAll(sel...), m.table, cond, m.pk.column, limit)
+	query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d%s",
+		quoteAll(sel...), m.table, cond, m.pk.column, limit, lock)
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -319,18 +317,18 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		rv := inst.Elem()
 		cell, err := m.rawScopedCell(raws)
 		if err != nil {
-			return nil, err
+			return nil, badRow(err)
 		}
 		// Alt-Struct einer Verified-Quelle: ungeprüft bekäme ein veränderter
 		// Wert in der neuen Tabelle einen gültigen Hash.
 		if m.opts.verified {
 			if _, err := d.verifyRow(m, cell, raws); err != nil {
-				return nil, err
+				return nil, rowError(m, cell.pk, err)
 			}
 		}
 		for i, f := range m.fields {
 			if err := decodeField(d, f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
-				return nil, err
+				return nil, rowError(m, cell.pk, badRow(err))
 			}
 		}
 		r := oldRow{ptr: inst.Interface(), pk: rv.FieldByIndex(m.pk.index).Interface().(ID).String()}
@@ -343,91 +341,6 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-// transformAndUpsert wendet die alt→neu-Transformation an und schreibt die
-// Zeile in die neue Tabelle — Tenant, Geo und (Default) die ID bleiben erhalten.
-func (d *DB) transformAndUpsert(ctx context.Context, q queryer, cr *compiledReplace, r oldRow) error {
-	newPtr, err := cr.step.fwd(ctx, r.ptr)
-	if err != nil {
-		return fmt.Errorf("orm: Transformation %s (%s): %w", cr.name, r.pk, err)
-	}
-	m := cr.newM
-	rv := reflect.ValueOf(newPtr).Elem()
-	pkv := rv.FieldByIndex(m.pk.index)
-	if pkv.Interface().(ID).IsZero() {
-		id, err := ParseID(r.pk)
-		if err != nil {
-			return err
-		}
-		pkv.Set(reflect.ValueOf(id))
-	}
-
-	var tenant ID
-	if m.tenanted() {
-		if tenant, err = ParseID(r.tenant); err != nil {
-			return err
-		}
-	}
-	cell := m.cell(tenant, pkv.Interface().(ID).String())
-
-	cols := make([]string, 0, len(m.fields)+2)
-	vals := make([]any, 0, len(m.fields)+2)
-	for _, f := range m.fields {
-		fv := rv.FieldByIndex(f.index)
-		if f.required && fv.IsZero() {
-			return fmt.Errorf("%w: %s.%s (Backfill %s)", ErrRequiredField, m.name, f.name, cr.name)
-		}
-		if err := checkEnum(m, f, fv); err != nil {
-			return err
-		}
-		v, err := encodeField(d, f, cell, fv)
-		if err != nil {
-			return err
-		}
-		cols = append(cols, f.column)
-		vals = append(vals, v)
-	}
-	for _, f := range m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-		if err != nil {
-			return err
-		}
-		cols = append(cols, f.lookupColumn())
-		vals = append(vals, v)
-	}
-	if m.tenanted() {
-		cols = append(cols, "tenant_id")
-		vals = append(vals, r.tenant)
-	}
-	cols = append(cols, "geo")
-	vals = append(vals, r.geo)
-	if m.opts.verified {
-		mac, err := d.sealValues(m, cell, vals)
-		if err != nil {
-			return err
-		}
-		cols = append(cols, rowMACColumn)
-		vals = append(vals, mac)
-	}
-
-	var updates []string
-	for _, c := range cols {
-		if c == m.pk.column {
-			continue
-		}
-		updates = append(updates, fmt.Sprintf("%q = excluded.%q", c, c))
-	}
-	// Partitionierte Ziel-Tabelle: der Unique hinter ON CONFLICT ist
-	// (pk, geo); das Geo kommt unverändert aus der Alt-Zeile mit.
-	target := fmt.Sprintf("%q", m.pk.column)
-	if d.partModel(m) {
-		target = quoteAll(m.pk.column, "geo")
-	}
-	query := insertSQL(m.table, cols) + fmt.Sprintf(
-		" ON CONFLICT (%s) DO UPDATE SET %s", target, strings.Join(updates, ", "))
-	_, err = q.ExecContext(ctx, query, vals...)
-	return err
 }
 
 // backfillReplace kopiert/transformiert die Alt-Tabelle in Batches —
@@ -447,7 +360,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 			cond = fmt.Sprintf("WHERE %q > ?", cr.oldM.pk.column)
 			args = append(args, last)
 		}
-		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize)
+		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize, "")
 		if err != nil {
 			return err
 		}
@@ -456,10 +369,8 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		started := time.Now()
 		err = d.Tx(ctx, func(tx Tx) error {
-			for _, r := range batch {
-				if err := d.transformAndUpsert(ctx, tx.q(), cr, r); err != nil {
-					return err
-				}
+			if err := d.backfillRows(ctx, tx, cr, batch); err != nil {
+				return err
 			}
 			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
 		})
@@ -471,6 +382,36 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		throttleBatch(plan.Throttle, len(batch), started)
 	}
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
+}
+
+// backfillRows rechnet den Stapel um, prüft die Verweise und schreibt dann.
+func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch []oldRow) error {
+	ids := make([]string, len(batch))
+	for i, r := range batch {
+		ids[i] = r.pk
+	}
+	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, ids)
+	if err != nil {
+		return err
+	}
+	rows := make([]*newRow, len(batch))
+	for i, r := range batch {
+		if rows[i], err = convertRow(ctx, cr, r, known); err != nil {
+			return rowError(cr.oldM, r.pk, err)
+		}
+	}
+	if bad, err := d.checkRefs(ctx, tx, cr.newM, rows); err != nil {
+		if bad != nil {
+			return rowError(cr.oldM, bad.source.pk, err)
+		}
+		return err
+	}
+	for _, n := range rows {
+		if err := d.writeRow(ctx, tx.q(), cr, n, nil); err != nil {
+			return rowError(cr.oldM, n.source.pk, err)
+		}
+	}
+	return nil
 }
 
 // runBatchScript führt ein Skript aus; den Checkpoint verwaltet das Skript
@@ -502,89 +443,6 @@ func throttleBatch(rate Rate, n int, started time.Time) {
 	if d := minTime - time.Since(started); d > 0 {
 		time.Sleep(d)
 	}
-}
-
-// --- Dual-Write-Nachlauf ---
-
-// drainDualWrite verarbeitet die Trigger-Queue: Schreibvorgänge von
-// Alt-Instanzen werden in die neuen Tabellen nachgezogen. At-least-once —
-// Zeilen werden erst nach erfolgreicher Verarbeitung gelöscht. keep hält die
-// Lease zwischen den Stapeln; false beendet den Lauf.
-func (d *DB) drainDualWrite(ctx context.Context, keep func() bool) error {
-	d.drainMu.Lock()
-	defer d.drainMu.Unlock()
-	return d.drainQueue(ctx, keep)
-}
-
-// drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
-func (d *DB) drainQueue(ctx context.Context, keep func() bool) error {
-	d.dwMu.Lock()
-	active := d.activeReplace
-	d.dwMu.Unlock()
-	if len(active) == 0 {
-		return nil
-	}
-	// Nur eigene Tabellen: Einträge einer fremden Generation blieben sonst
-	// vorn in der Queue liegen und verdeckten die eigenen dahinter.
-	tables := make([]any, 0, len(active))
-	for tbl := range active {
-		tables = append(tables, tbl)
-	}
-	query := fmt.Sprintf(`SELECT id, tbl, pk, op FROM ormpp_dualwrite_queue WHERE tbl IN (%s) ORDER BY id LIMIT 200`,
-		strings.TrimSuffix(strings.Repeat("?, ", len(tables)), ", "))
-	for keep() {
-		type qrow struct {
-			id          int64
-			tbl, pk, op string
-		}
-		var batch []qrow
-		{
-			rows, err := d.q().QueryContext(ctx, query, tables...)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var r qrow
-				if err := rows.Scan(&r.id, &r.tbl, &r.pk, &r.op); err != nil {
-					rows.Close()
-					return err
-				}
-				batch = append(batch, r)
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-		}
-		if len(batch) == 0 {
-			return nil
-		}
-		for _, r := range batch {
-			if err := d.applyQueued(ctx, active[r.tbl], r.pk, r.op); err != nil {
-				return err
-			}
-			if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE id = ?`, r.id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (d *DB) applyQueued(ctx context.Context, cr *compiledReplace, pk, op string) error {
-	if op == "delete" {
-		return d.deleteReplaced(ctx, cr.newM, pk)
-	}
-	cond := fmt.Sprintf("WHERE %q = ?", cr.oldM.pk.column)
-	rows, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, []any{pk}, 1)
-	if err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		// Zeile inzwischen gelöscht — Delete nachziehen.
-		return d.deleteReplaced(ctx, cr.newM, pk)
-	}
-	return d.transformAndUpsert(ctx, d.q(), cr, rows[0])
 }
 
 // --- Finalisierung ---
@@ -628,7 +486,13 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 	ctx, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
 	defer release()
 
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
 	if st.phase != phaseFinalizing {
+		// Bleibt etwas liegen, bleibt es beim Dual-Write.
+		if err := d.catchUp(ctx); err != nil {
+			return err
+		}
 		if err := d.setPhase(ctx, &st, phaseFinalizing); err != nil {
 			return err
 		}
@@ -652,35 +516,15 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 // Wiederaufnehmbar: bis zum Ende bleiben die Schritte bekannt, eine schon
 // entfernte Tabelle verliert nur noch ihre Queue-Einträge.
 func (d *DB) retireOldTables(ctx context.Context) error {
-	d.drainMu.Lock()
-	defer d.drainMu.Unlock()
-	d.dwMu.Lock()
-	active := d.activeReplace
-	d.dwMu.Unlock()
-	dropQueue := func(tbl string) error {
-		_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE tbl = ?`, tbl)
+	if err := d.catchUp(ctx); err != nil {
 		return err
 	}
-	for tbl := range active {
-		cols, err := d.dial.tableColumns(d.q(), tbl)
-		if err != nil {
-			return err
-		}
-		if len(cols) == 0 {
-			if err := dropQueue(tbl); err != nil {
-				return err
-			}
-		}
-	}
-	if err := d.drainQueue(ctx, func() bool { return true }); err != nil {
-		return err
-	}
-	for tbl := range active {
+	for tbl := range d.replaces() {
 		// Trigger fallen mit der Tabelle.
 		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
 		}
-		if err := dropQueue(tbl); err != nil {
+		if err := d.dropLeftovers(ctx, tbl); err != nil {
 			return err
 		}
 	}

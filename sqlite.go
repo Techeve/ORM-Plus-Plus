@@ -193,19 +193,62 @@ func (sqliteDialect) lockGeoSeq(ctxType, queryer, string, string) error { return
 
 func (sqliteDialect) serializesAppends() bool { return true }
 
-func (sqliteDialect) dualWriteTriggerSQL(table, pk string) []string {
+// SQLite-DDL ist transaktional: Ein veralteter Trigger wird ohne Lücke ersetzt.
+func (sqliteDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error {
+	return d.Tx(ctx, func(tx Tx) error {
+		for _, t := range sqliteDualWriteTriggers(table, pk, tenanted) {
+			if err := replaceSQLiteTrigger(ctx, tx.q(), t); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+type sqliteTrigger struct{ name, create string }
+
+func sqliteDualWriteTriggers(table, pk string, tenanted bool) []sqliteTrigger {
 	now := `strftime('%Y-%m-%dT%H:%M:%fZ','now')`
-	return []string{
-		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %q AFTER INSERT ON %q BEGIN
-			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at) VALUES ('%s', NEW.%q, 'upsert', %s);
-		END`, "ormpp_dw_"+table+"_ins", table, table, pk, now),
-		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %q AFTER UPDATE ON %q BEGIN
-			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at) VALUES ('%s', NEW.%q, 'upsert', %s);
-		END`, "ormpp_dw_"+table+"_upd", table, table, pk, now),
-		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %q AFTER DELETE ON %q BEGIN
-			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, changed_at) VALUES ('%s', OLD.%q, 'delete', %s);
-		END`, "ormpp_dw_"+table+"_del", table, table, pk, now),
+	// Tenant und Region stammen aus der Zeile vor der Änderung.
+	trigger := func(suffix, event, pkRow, row, op string) sqliteTrigger {
+		name := "ormpp_dw_" + table + "_" + suffix
+		return sqliteTrigger{name: name, create: fmt.Sprintf(`CREATE TRIGGER %q AFTER %s ON %q BEGIN
+			INSERT INTO ormpp_dualwrite_queue (tbl, pk, op, tenant_id, geo, changed_at)
+			VALUES ('%s', %s.%q, '%s', %s, %s.geo, %s);
+		END`, name, event, table, table, pkRow, pk, op, triggerTenant(row, tenanted), row, now)}
 	}
+	return []sqliteTrigger{
+		trigger("ins", "INSERT", "NEW", "NEW", "insert"),
+		trigger("upd", "UPDATE", "NEW", "OLD", "update"),
+		trigger("del", "DELETE", "OLD", "OLD", "delete"),
+	}
+}
+
+// triggerTenant ist der Ausdruck für den Tenant der Zeile row (NEW oder OLD).
+func triggerTenant(row string, tenanted bool) string {
+	if !tenanted {
+		return "''"
+	}
+	return row + ".tenant_id"
+}
+
+// replaceSQLiteTrigger vergleicht mit dem Text, den SQLite zum Trigger speichert.
+func replaceSQLiteTrigger(ctx ctxType, q queryer, t sqliteTrigger) error {
+	var have string
+	err := q.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, t.name).Scan(&have)
+	switch {
+	case err == nil && have == t.create:
+		return nil
+	case err == nil:
+		if _, err := q.ExecContext(ctx, fmt.Sprintf(`DROP TRIGGER %q`, t.name)); err != nil {
+			return err
+		}
+	case err != sql.ErrNoRows:
+		return err
+	}
+	_, err = q.ExecContext(ctx, t.create)
+	return err
 }
 
 func (sqliteDialect) tableColumns(q queryer, table string) ([]string, error) {
