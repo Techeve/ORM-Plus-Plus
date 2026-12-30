@@ -247,10 +247,11 @@ func TestImportStand(t *testing.T) {
 	db := pruefDB(t, newTestStore(t))
 	stand := func(name string, tenant ID, importing, running bool) {
 		t.Helper()
-		gotImporting, gotRunning, err := db.Tenants().importState(bg, db.q(), tenant)
+		marks, err := db.importMarks(bg)
 		mussOk(t, err)
-		if gotImporting != importing || gotRunning != running {
-			t.Errorf("%s: importing %v, running %v", name, gotImporting, gotRunning)
+		mark, ok := marks[tenant.String()]
+		if ok != importing || mark.running != running {
+			t.Errorf("%s: importing %v, running %v", name, ok, mark.running)
 		}
 	}
 

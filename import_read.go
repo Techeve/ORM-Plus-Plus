@@ -2,6 +2,7 @@ package orm
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -386,5 +387,9 @@ func olderBinaryState(m *model, state []byte) []byte {
 func restores(m *model, id ID, state []byte) error {
 	self := reflect.New(m.goType).Interface()
 	wireAggregate(m, self, nil, id)
-	return restoreSnapshot(self, state)
+	err := restoreSnapshot(m, self, state)
+	if errors.Is(err, errSnapshotIncomplete) {
+		return nil // Laden faltet dann aus den Events
+	}
+	return err
 }

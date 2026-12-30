@@ -525,7 +525,10 @@ func (d *DB) exportEvents(ctx context.Context, q queryer, enc *json.Encoder, m *
 		if err != nil {
 			return err
 		}
-		ce := d.cloudEvent(m, r)
+		ce, err := d.readEvent(ctx, q, m, r)
+		if err != nil {
+			return err
+		}
 		var data any = ce.Data
 		if json.Valid(ce.Data) {
 			data = json.RawMessage(ce.Data)

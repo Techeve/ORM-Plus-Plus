@@ -10,7 +10,9 @@ import (
 // Instanzen, über eine Lease. Sie läuft ab, wenn die Instanz verschwindet.
 const importLeaseTTL = 30 * time.Second
 
-func importLeaseName(id ID) string { return "tenant-import:" + id.String() }
+const importLeasePrefix = "tenant-import:"
+
+func importLeaseName(id ID) string { return importLeasePrefix + id.String() }
 
 func (t *TenantRegistry) claimTenant(ctx context.Context, id ID) (held context.Context, release func(), err error) {
 	busy := fmt.Errorf("%w: %s", ErrTenantBusy, id)
@@ -30,16 +32,51 @@ func (t *TenantRegistry) claimTenant(ctx context.Context, id ID) (held context.C
 	return held, func() { releaseLease(); t.claims.Delete(id) }, nil
 }
 
-// importState sagt, wie es um einen Import steht: importing = die Marke steht,
-// running = die Belegung ist gehalten. Beides kommt aus EINEM Lesestand, sonst
-// sähe ein gerade fertiger Import wie ein abgebrochener aus.
-func (t *TenantRegistry) importState(ctx context.Context, q queryer, id ID) (importing, running bool, err error) {
-	var marks, leases int
-	err = q.QueryRowContext(ctx, `SELECT
-			(SELECT COUNT(*) FROM ormpp_tenant_imports WHERE tenant_id = ?),
-			(SELECT COUNT(*) FROM ormpp_leases WHERE name = ? AND expires_at > ?)`,
-		id.String(), importLeaseName(id), nowUTC().Format(timeFormat)).Scan(&marks, &leases)
-	return marks > 0, leases > 0, err
+// importMark ist die Marke eines begonnenen Imports. running: Seine Belegung ist
+// gehalten; sonst ist er abgebrochen, und der nächste Versuch leert den Tenant.
+type importMark struct {
+	token   string
+	running bool
+}
+
+// importMarks liest alle Marken. Marke und Belegung kommen aus EINEM Lesestand,
+// sonst sähe ein gerade fertiger Import wie ein abgebrochener aus. Instanzen bis
+// v1.5 belegen nichts und tragen sich selbst ein: dort zählt, ob sie noch leben.
+func (d *DB) importMarks(ctx context.Context) (map[string]importMark, error) {
+	now := nowUTC()
+	rows, err := d.q().QueryContext(ctx, `SELECT m.tenant_id, m.started_by,
+			(SELECT COUNT(*) FROM ormpp_leases l WHERE l.name = ? || m.tenant_id AND l.expires_at > ?) +
+			(SELECT COUNT(*) FROM ormpp_instances i WHERE i.instance_id = m.started_by AND i.last_heartbeat > ?)
+		FROM ormpp_tenant_imports m`,
+		importLeasePrefix, now.Format(timeFormat), now.Add(-instanceTTL).Format(timeFormat))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	marks := map[string]importMark{}
+	for rows.Next() {
+		var tenant string
+		var mark importMark
+		var alive int
+		if err := rows.Scan(&tenant, &mark.token, &alive); err != nil {
+			return nil, err
+		}
+		mark.running = alive > 0
+		marks[tenant] = mark
+	}
+	return marks, rows.Err()
+}
+
+// closeImport macht einen abgebrochenen Import endgültig: Kommt sein Prozess doch
+// zurück, ist die Marke nicht mehr seine. false heißt, die Marke ist eine andere.
+func closeImport(ctx context.Context, q queryer, tenant ID, mark importMark) (bool, error) {
+	res, err := q.ExecContext(ctx, `UPDATE ormpp_tenant_imports SET started_by = ''
+		WHERE tenant_id = ? AND started_by = ?`, tenant.String(), mark.token)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // mark stellt den Tenant auf „importing". ormpp_tenants.status hält, was nach dem

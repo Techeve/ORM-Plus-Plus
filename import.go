@@ -464,6 +464,12 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 			return fmt.Errorf("orm: Alt-Tabelle %s leeren: %w", tbl, err)
 		}
 	}
+	// Zuletzt: Das Leeren der Alt-Tabellen trägt selbst noch Änderungen ein.
+	for _, tbl := range []string{"ormpp_dualwrite_queue", "ormpp_dualwrite_ids"} {
+		if _, err := tx.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
+			return fmt.Errorf("orm: %s leeren: %w", tbl, err)
+		}
+	}
 	return nil
 }
 

@@ -579,7 +579,7 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 }
 
 // applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
-// geändert haben, bevor etwas geschrieben ist.
+// geändert haben, bevor etwas festgeschrieben ist.
 func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
 	m := a.rt.m
 	before := a.refTargets()
@@ -694,9 +694,6 @@ func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend)
 	if err := a.lockHome(ctx, q, p); err != nil {
 		return err
 	}
-	if err := a.applyChecked(ctx, h, p); err != nil {
-		return err
-	}
 	last, err := d.lastGeoSeq(ctx, q, m, p.geo)
 	if err != nil {
 		return err
@@ -711,6 +708,11 @@ func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend)
 		if _, err := q.ExecContext(ctx, m.es.sqlInsert, append(row, p.lastSeq)...); err != nil {
 			return err
 		}
+	}
+	// Erst nach dem Log: Vor Apply lässt sich eine Kollision wiederholen, danach
+	// nicht mehr. Ein Fehler hier nimmt die Events mit der Transaktion zurück.
+	if err := a.applyChecked(ctx, h, p); err != nil {
+		return err
 	}
 	state, err := a.stateRow(p)
 	if err != nil {

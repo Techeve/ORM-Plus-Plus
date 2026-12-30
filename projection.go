@@ -577,7 +577,17 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 		if err != nil || len(batch) == 0 {
 			return err
 		}
+		// Erst nach den Events gelesen: Zu jedem Event eines noch offenen Imports
+		// ist dessen Marke dann sichtbar.
+		imports, err := d.importMarks(ctx)
+		if err != nil {
+			return err
+		}
 		for _, row := range batch {
+			unfinished, importing := imports[row.tenant.String()]
+			if importing && unfinished.running {
+				return nil // der Checkpoint wartet, bis der Import fertig ist
+			}
 			ce, err := d.readEvent(ctx, d.qr(), m, row)
 			if err != nil {
 				return err // Checkpoint bleibt stehen
@@ -587,8 +597,16 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			if err != nil {
 				return err
 			}
-			matched = matched && ok
+			matched = matched && ok && !importing
 			err = d.Tx(ctx, func(tx Tx) error {
+				if importing {
+					// Der nächste Versuch ersetzt diese Events, sie gelten nicht.
+					if same, err := closeImport(ctx, tx.q(), row.tenant, unfinished); err != nil {
+						return err
+					} else if !same {
+						return errCheckpointMoved
+					}
+				}
 				if matched {
 					if err := withoutPanic(func() error { return r.fn(finishing(ctx), ce, tx) }); err != nil {
 						return err
