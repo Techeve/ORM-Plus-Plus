@@ -16,6 +16,11 @@ registers the instance in the instance registry (with heartbeat) and loads the
 type dictionary. `Open` performs **no** schema changes — that is `Migrate`'s
 job.
 
+On PostgreSQL/YugabyteDB `Open` checks whether the backend knows advisory
+locks. Only if it rejects them does ORM++ work without them. If the check does
+not get through for any other reason, even after several attempts, `Open`
+fails.
+
 **Drivers:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
 **Connection pool (Postgres/YugabyteDB):** whoever waits first gets a connection

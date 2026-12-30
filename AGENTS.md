@@ -69,10 +69,11 @@ DB-Details.
 | `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |
 | `import_read.go`, `import_check.go`, `import_spool.go` | Export-Strom lesen und jeden Satz prüfen, Vorprüfung vor dem Löschen, verschlüsselte Zwischendatei |
-| `import_claim.go` | Ein Import oder Purge je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
+| `import_claim.go` | Ein Import, Purge oder `MoveTenant` je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
 | `retry.go` | Wiederholung bei Schreibkonflikt und Deadlock (`40001`/`40P01`) |
-| `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen |
-| `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (GeoFlexible) |
+| `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen, `MoveTenant`, `RemoveRegion` |
+| `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (Umzug eines Datensatzes) |
+| `foreign_keys.go`, `ondelete.go` | Vorhandene Fremdschlüssel aus dem Katalog lesen; `restrict`/`cascade`/`setnull` durchsetzen, wo sie fehlen oder anders handeln |
 | `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `encrypt.go`, `lookup.go` | `EncryptFields`; Blind-Index der `lookup`-Felder |

@@ -48,6 +48,8 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error)
 
 Baut den Verbindungspool auf, validiert das Instanz-Geo gegen die Topologie, registriert die Instanz im Instanzregister (mit Heartbeat) und lädt das Typ-Wörterbuch. `Open` führt **keine** Schema-Änderungen aus — das macht `Migrate` (Abschnitt 8).
 
+Auf PostgreSQL/YugabyteDB prüft `Open`, ob das Backend Advisory-Sperren kennt. Nur wenn es sie ablehnt, arbeitet ORM++ ohne sie. Kommt die Prüfung aus einem anderen Grund auch nach mehreren Versuchen nicht durch, schlägt `Open` fehl.
+
 **Treiber:**
 
 ```go
@@ -121,20 +123,20 @@ orm.Topology(db,
 **Regeln:**
 
 - Keine `Topology`-Deklaration ⇒ implizite Region `local`. Der einfachste Fall braucht null Geo-Code.
-- **Region hinzufügen** = zusätzliche `orm.Region(...)`-Zeile + Rollout. Additiv, kein Sondermodus. `Migrate` gleicht die Partitionen bei **jedem** Lauf gegen die Topologie ab — auch wenn die Schema-Version gleich bleibt. Zeilen der neuen Region, die bis dahin in der DEFAULT-Partition lagen, ziehen dabei mit um.
-- **Region entfernen** = aus der Deklaration nehmen, ausrollen, dann `db.RemoveRegion(ctx, name)`. Hält die Region noch Daten, schlägt der Aufruf mit `ErrRegionHasData` fehl und nennt die betroffenen Tabellen — umziehen ist Sache von `MoveTenant`/`SetGeo`. Ein bloßes Weglassen aus `Topology` entfernt nichts: alte Instanzen im Rollout dürfen die Region noch kennen.
+- **Region hinzufügen** = zusätzliche `orm.Region(...)`-Zeile + Rollout. Additiv, kein Sondermodus. `Migrate` gleicht die Partitionen bei **jedem** Lauf gegen die Topologie ab — auch wenn die Schema-Version gleich bleibt. Zeilen der neuen Region, die bis dahin in der DEFAULT-Partition lagen, ziehen dabei mit um, auch nebenher geschriebene. Ein abgebrochener Lauf setzt beim nächsten `Migrate` fort; stehen dabei doppelte Werte im Weg, nennt `Migrate` die Tabelle.
+- **Region entfernen** = aus der Deklaration nehmen, ausrollen, dann `db.RemoveRegion(ctx, name)`. Der Name muss registriert sein, sonst `ErrRegionNotActive`. Hält die Region noch Daten, schlägt der Aufruf mit `ErrRegionHasData` fehl und nennt die betroffenen Tabellen — umziehen ist Sache von `MoveTenant`/`SetGeo`. Ein bloßes Weglassen aus `Topology` entfernt nichts: alte Instanzen im Rollout dürfen die Region noch kennen.
 - Auf SQLite/Single-Region-Postgres kollabieren alle Regionen auf eine — die Deklaration bleibt gültig (Grundprinzip).
 
 **Geo-Partitionierung ist Kernfähigkeit — sie gilt für alle Tabellen:**
 
-Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant` lesen sie über alle Regionen; die Worker lesen je Region nur deren Partition. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
+Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant` lesen sie über alle Regionen; die Worker lesen je Region nur deren Partition. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). Verletzen doppelte Werte dabei eine Eindeutigkeit, bricht `Migrate` ab und nennt Tabelle und Spalten; die Alt-Tabelle bleibt stehen, nach dem Bereinigen setzt der nächste Lauf fort. GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
 
 Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel enthalten muss, sind zwei Dinge nicht mehr nativ darstellbar und wandern in die Engine — **topologie-, nicht backend-gebunden**, damit SQLite sich identisch verhält:
 
-- **FKs auf partitionierte Ziele** entfallen in der DDL. Die Engine prüft weiter: Referenzziel bei jedem Schreiben (`ErrInvalidReference`), restrict vor dem Löschen (`ErrReferenceInUse`), `ondelete=setnull/cascade` als Emulation in der Lösch-Transaktion (rekursiv, restrict-Schutz auf jeder Ebene). FKs, die möglich bleiben (auf `ormpp_tenants`, auf GeoGlobal-Ziele), bleiben in der DDL.
+- **FKs auf partitionierte Ziele** entfallen in der DDL. Die Engine prüft weiter: Referenzziel bei jedem Schreiben (`ErrInvalidReference`), restrict vor dem Löschen (`ErrReferenceInUse`), `ondelete=setnull/cascade` als Emulation in der Lösch-Transaktion (rekursiv, restrict-Schutz auf jeder Ebene). FKs, die möglich bleiben (auf `ormpp_tenants`, auf GeoGlobal-Ziele), bleiben in der DDL. Wo sonst noch ein Fremdschlüssel fehlt, steht in Abschnitt 5.4.
 - **Unique-Constraints** gelten physisch pro Geo; die tenant-globale Eindeutigkeit prüft die Engine vor jedem Insert/Update/Upsert und meldet `ErrUniqueConflict`. Der Restfall zweier zeitgleicher Inserts in verschiedenen Regionen ist über Partitionsgrenzen nicht constraint-durchsetzbar (dieselbe dokumentierte Grenze wie beim ES-Geo-Pinning).
 
-`Upsert` läuft auf Geo-Modellen zweistufig (UPDATE nach pk über alle Regionen, sonst INSERT) — ein natives `ON CONFLICT` träfe nur das Context-Geo und legte einen umgezogenen Datensatz doppelt an.
+`Upsert` läuft auf Geo-Modellen zweistufig (UPDATE nach pk — außerhalb des Heimat-Kontexts über alle Regionen —, sonst INSERT) — ein natives `ON CONFLICT` träfe nur das Context-Geo und legte einen umgezogenen Datensatz doppelt an.
 
 **Placement — physische Residenz:**
 
@@ -179,7 +181,8 @@ orm.ReplicateAll()                   // Kopien in allen aktiven Regionen, folgt 
 - Fehlender Tenant ⇒ `orm.ErrNoTenant` (fail-closed). Nichts läuft versehentlich tenant-los. Single-Tenant-Apps setzen einmal beim Start einen konstanten Tenant.
 - Fehlendes Geo ⇒ Default-Region der Topologie (`local`, wenn keine Topologie deklariert ist); bei Mehr-Regionen-Topologie ohne Default ⇒ `orm.ErrNoGeo`.
 - `WithGeo` bestimmt das **Daten-Geo** (wohin ein Datensatz gehört) — unabhängig vom Instanz-Geo. Eine EU-Instanz darf einen US-Datensatz schreiben; er landet korrekt in der US-Partition (mit Latenz).
-- Geo auf eine nicht-aktive Region ⇒ `orm.ErrRegionNotActive`.
+- `WithGeo` mit einer Region, die nicht zur Topologie gehört ⇒ `orm.ErrRegionNotActive`, beim Lesen wie beim Schreiben, auch bei `SingleTenant`, `TenantFree` und `GeoGlobal`; `Watch` schließt dann den Kanal.
+- Ohne Topologie gibt es nur `local`: `Insert`, `InsertMany`, `Upsert`, `Append` und `Import` lehnen eine andere Region mit demselben Fehler ab, alle übrigen Zugriffe beachten `WithGeo` nicht.
 
 **Beispiel — typischer Request-Handler:**
 
@@ -220,7 +223,7 @@ err = tenants.Purge(ctx, id)
 // ErrTenantNotEmpty); ein abgebrochener Import laesst ihn erkennbar
 // unvollständig zurück (Status "importing", ErrImportIncomplete bei jedem
 // Schreibzugriff), Wiederholen führt zum korrekten Endstand. Je Tenant läuft
-// nur ein Import oder Purge (sonst ErrTenantBusy).
+// nur ein Import, Purge oder MoveTenant (sonst ErrTenantBusy).
 err = tenants.Import(ctx, id, r)
 err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 ```
@@ -236,12 +239,12 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 | Semantik | **Ersetzen, nicht mischen.** Ziel muss `active` und leer sein (sonst `ErrTenantNotEmpty`) oder `archived` — dann ersetzt der Import den Bestand. Ein `Archive` während des Imports bleibt gültig. |
 | Prüfung | Jeder Satz wird geprüft, bevor er geschrieben wird: Kopfzeile, bekannte Modelle, eindeutige IDs, lückenlose Aggregat-Sequenzen, lesbare Payloads und Snapshots, Jahre 0–9999. Sonst `ErrInvalidExport`. Hält der Tenant Daten, prüft der Import den ganzen Strom samt Verweisen, **bevor er etwas löscht**. Ein leerer Tenant wird stapelweise geprüft und geschrieben. |
 | Zwischendatei | Für die Vorprüfung liest der Import den Strom zweimal. Ein `io.ReadSeeker` (Datei) wird zurückgespult, jeden anderen Strom legt der Import verschlüsselt in `os.TempDir()` ab und löscht ihn danach. |
-| Gleichzeitigkeit | Je Tenant läuft ein Import oder `Purge`, auch über Instanzen hinweg; der zweite Aufruf bekommt `ErrTenantBusy`. Leben andere Instanzen, wartet der Import vor dem Schreiben rund 16,5 s, bis keine mehr den Tenant aus ihrem Cache für schreibbar hält. |
+| Gleichzeitigkeit | Je Tenant läuft ein Import, `Purge` oder `MoveTenant`, auch über Instanzen hinweg; der zweite Aufruf bekommt `ErrTenantBusy`. Leben andere Instanzen, wartet der Import vor dem Schreiben rund 16,5 s, bis keine mehr den Tenant aus ihrem Cache für schreibbar hält. |
 | Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`, ebenso `Export`. Hat der Import noch nichts verändert, bekommt der Tenant seinen alten Status zurück, sonst bleibt er stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. |
 | Abgeschnittener Strom | Der Export endet mit einer Schlusszeile (`{"type":"end"}`). Fehlt sie, lehnt der Import mit `ErrImportIncomplete` ab — ein halb geschriebener Sicherungspunkt sieht sonst aus wie ein ganzer. |
 | Verschlüsselung | Der Export enthält `encrypted`-Felder im Klartext; der Import verschlüsselt sie mit dem **aktuellen** Schlüssel der Zieldatenbank neu. Damit ist ein Import nebenbei der Weg für einen Schlüsselwechsel. |
 | Geo | Es gilt die Heimatregion des **Ziels**, nicht die des Exports — dieselbe Semantik wie `MoveTenant`. Bei mehreren Regionen ist `orm.WithGeo` Pflicht (`ErrNoGeo`). Ohne Topologie unverändert `local`. |
-| Verweise | Gelten nur innerhalb des Tenants (`ErrInvalidReference`). Fehlt ein Ziel ganz, das keinen Fremdschlüssel hat (event-sourced oder geo-partitioniert), übernimmt der Import den Verweis wie im Bestand und meldet ihn als Warnung im Log. |
+| Verweise | Gelten nur innerhalb des Tenants (`ErrInvalidReference`). Fehlt ein Ziel ganz, auf das kein Fremdschlüssel zeigt (etwa event-sourced, geo-partitioniert oder ein nachträglich ergänztes Referenzfeld; ORM++ liest das aus der Datenbank), übernimmt der Import den Verweis wie im Bestand und meldet ihn als Warnung im Log. |
 | Read-Models | Werden **nicht** aus dem Strom übernommen, sondern aus den importierten Events neu projiziert — sie sind abgeleiteter Zustand. |
 | Reaktoren | `OnEvent`-Reaktoren bekommen die Events erst nach dem Ende des Imports; solange er läuft, wartet der Reaktor der Region. Reste eines abgebrochenen Imports überspringt er. |
 | Weiterschreiben | Events landen am Ende der Geo-Sequenz der Zielregion. `Append` setzt nahtlos fort, `WaitFor` und Projektionen arbeiten wie auf gewachsenem Bestand. |
@@ -397,8 +400,11 @@ type Document struct {
 1. **Insert/Update-Verifikation:** Der referenzierte Datensatz muss existieren — sonst `orm.ErrInvalidReference`. Geprüft im selben Schritt wie die Tenant-Verifikation.
 2. **Tenant-Kopplung:** Referenzen dürfen nur auf Datensätze **desselben Tenants** zeigen (Ausnahme: das Ziel-Model ist `TenantFree` oder `GeoGlobal`-Stammdaten). Ein `TenantFree`-Model darf **nicht** auf ein tenant-gebundenes Model verweisen — das lehnt bereits die Registrierung ab, denn ohne Tenant-Scope wäre die Referenz nicht eindeutig prüfbar.
 3. **Löschverhalten** (`ondelete`, Default `restrict`): `restrict` — Löschen des Ziels schlägt fehl, solange Verweise existieren (`orm.ErrReferenceInUse`); `cascade` — abhängige Datensätze werden mitgelöscht; `setnull` — Referenzfeld wird `NULL` (nur bei Pointer-Feldern zulässig, sonst Registrierungsfehler).
-4. **Ziel-Typen:** Referenzen zeigen immer auf den Primärschlüssel. Ziel darf auch ein ES-Model sein — geprüft wird gegen dessen Read-Model; `ondelete`-Aktionen löst dort das Lösch-Event aus.
+4. **Ziel-Typen:** Referenzen zeigen immer auf den Primärschlüssel. Ziel darf auch ein ES-Model sein — geprüft wird gegen dessen Read-Model. Ein Lösch-Ereignis (etwa `ZoneDeleted`) löst keine `ondelete`-Regel aus: Die Read-Model-Zeile bleibt, um Verweise auf das Aggregat kümmert sich die Anwendung.
 5. **Geo:** Referenzen über Regionsgrenzen sind erlaubt (z. B. auf `GeoGlobal`-Stammdaten immer lokal prüfbar); bei `GeoScoped`-Zielen in fremden Regionen prüft die Engine remote — mit Latenz, aber korrekt (Grundprinzip Verhaltensgleichheit).
+6. **Ohne Fremdschlüssel:** Keinen Fremdschlüssel haben Verweise auf ES-Models und auf geo-partitionierte Ziele, Referenzfelder in ES-Read-Models und Felder, die nachträglich zu einer bestehenden Tabelle kommen. ORM++ liest beim `Migrate`, was die Datenbank selbst durchsetzt, und übernimmt dort die Zielprüfung und `restrict`/`cascade`/`setnull` — ebenso, wenn sich die Löschregel nachträglich ändert. Zwei Grenzen: Steht in der Datenbank noch das strengere `RESTRICT`, bleibt es bei `ErrReferenceInUse`. Vorhandene verwaiste Verweise bleiben liegen.
+7. **Fremdschlüssel und Umbau:** `Migrate` rüstet für neue Felder keine Fremdschlüssel nach. Baut es eine Tabelle um (neue Topologie, `GeoGlobal`), bekommt sie nur die wieder, die sie vorher hatte. Wechselt ein Ziel auf `GeoGlobal`, legt es die Schlüssel der Kindtabellen an, wo der Bestand sie erfüllt, sonst steht eine Warnung im Log.
+8. **Referenzfelder in ES-Models:** `ondelete` ändert dort nur das Read-Model (`cascade` entfernt die Zeile, `setnull` leert das Feld), nicht das Event-Log. Ein späteres Ereignis oder ein Rebuild schreibt wieder, was im Log steht.
 
 Kein Eager-Loading in v1 — Referenzen sind Integritätswerkzeug; geladen wird explizit (`orm.Repo[User](db).Get(ctx, doc.CreatedBy)`). Komfort-Loading (Joins/Preload) ist Stufe 2.
 
@@ -559,8 +565,11 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
 - Auf **event-sourced** Modellen zieht `SetGeo` das ganze Aggregat um: Event-Log, Archiv und Read-Model gemeinsam — sonst risse das Geo-Pinning. Ob das Aggregat existiert, entscheidet der Event-Log, nicht das (womöglich hinterherhinkende) Read-Model.
 - Auf partitionierten Backends wandern die Zeilen dabei **physisch** in die Partition der Zielregion. Auf kollabierten Backends bleibt es beim Spaltenwert — dieselbe API, dasselbe beobachtbare Verhalten.
 - Die Geo-Sequenz (`seq`) ist pro Region monoton. Umgezogene Events, auch archivierte, bekommen deshalb neue `seq`-Werte am Ende der Zielregion; Projektionen dort sehen sie als Nachzügler und wenden sie erneut an (at-least-once, idempotent).
-- `MoveTenant` läuft batchweise und ist **idempotent**: nach einem Abbruch setzt ein erneuter Aufruf ihn fort. `GeoGlobal`- und `TenantFree`-Modelle bleiben unberührt.
-- Der Umzug läuft neben Workern und Appends. Den Heimat-Kontext (`WithGeo`) erst umstellen, wenn er zurück ist: Vorher findet ein Zugriff in der Zielregion ein Aggregat noch nicht oder nur zum Teil.
+- `MoveTenant` läuft stapelweise und ist **idempotent**: nach einem Abbruch setzt ein erneuter Aufruf ihn fort. Ein Stapel nimmt ganze Aggregate samt Archiv und Snapshots mit. `GeoGlobal`- und `TenantFree`-Modelle bleiben unberührt.
+- Was während des Umzugs mit der alten Heimat entsteht, holt `MoveTenant` in weiteren Durchgängen nach, höchstens fünf. Liegt dann noch etwas außerhalb der Zielregion, liefert es `ErrRegionHasData`.
+- Solange für den Tenant ein Import, `Purge` oder anderer Umzug läuft, liefert `MoveTenant` `ErrTenantBusy`.
+- Während eines offenen `ReplaceModel` liefert `MoveTenant` `ErrMigrationPending`, auf Instanzen der neuen Version auch ein `SetGeo`, das etwas verlegen müsste — erst `FinalizeMigration`.
+- Der Umzug läuft neben Workern und Appends. Den Heimat-Kontext (`WithGeo`) erst umstellen, wenn er zurück ist: Vorher findet ein Zugriff in der Zielregion noch nicht verlegte Daten nicht. Was nach der Rückkehr noch mit der alten Heimat geschrieben wird, bleibt dort liegen — Schreibzugriffe bis zum Umstellen anhalten oder `MoveTenant` danach erneut aufrufen.
 
 ### 6.2 Query-Builder
 
@@ -755,7 +764,7 @@ active, err := orm.Query[DNSZone](db, ctx).
     All()
 ```
 
-`Load` lädt intern: letzter Snapshot + Restevents durch `Apply` — transparent, der Aufrufer merkt nichts davon.
+`Load` lädt intern: letzter Snapshot + Restevents durch `Apply` — transparent, der Aufrufer merkt nichts davon. Gefaltet wird nie mit Lücke: Fehlt ein Event im Hot-Log, liest `Load` das Archiv mit; fehlt es auch dort, liefert es einen Fehler statt eines gekürzten Stands.
 
 ### 7.4 Lesen: Historie & Zeitreisen
 
@@ -885,7 +894,7 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt samt Suchspalte und Indizes bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
 - **Vorab geprüft:** Eine `SchemaVersion` unter 1, ein `MigrationTo` unter 1 oder ein doppelter Schritt lässt `Migrate` vor der ersten Änderung scheitern, ebenso eine neue `enum`-Pflichtspalte (Nicht-Pointer) ohne `default`, deren Menge `""` nicht enthält, auf einer Tabelle mit Zeilen.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).
-- **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`, `enum` und Verweise (im Tenant der Zeile) gelten auch im Backfill; der Fehler nennt Tabelle und Primärschlüssel. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).
+- **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`, `enum` und Verweise (im Tenant der Zeile) gelten auch im Backfill; der Fehler nennt Tabelle und Primärschlüssel. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster). Bis `FinalizeMigration` sind Umzüge gesperrt (Abschnitt 6.1.1).
 - **Eigene IDs:** Setzt die Transformation eine eigene ID, merkt sich ORM++ die Zuordnung zur Alt-Zeile, damit spätere Änderungen und Löschungen dieselbe Zeile treffen. Ein `version`-Wert der Transformation gilt nur beim Anlegen, danach zählt die Version weiter. **Grenze:** Steht eine Migration beim Update der Bibliothek schon im Backfill oder Dual-Write und vergibt eigene IDs, fehlt die Zuordnung für die schon übertragenen Zeilen: Spätere Änderungen der alten Generation erreichen sie nicht. Solche Migrationen vor dem Update abschließen.
 - **`BatchScript`-Checkpoint:** Das Skript arbeitet mit den normalen ORM-APIs und sichert seinen Fortschritt über `b.Checkpoint(ctx)` / `b.SaveCheckpoint(ctx, key, rowsDone)` — bei Wiederaufnahme (Absturz, Neustart) liest es den Schlüssel zurück und setzt dort fort. Erfolgreiche Rückkehr markiert den Schritt als erledigt.
 - **`orm.EncryptFields[T](felder…)` (seit v1.4.0):** In-Place-Nachverschlüsselung bestehender Klartext-Spalten — keine Doppel-Felder, kein eigener Umzugs-Code. Voraussetzung: Das Model trägt zum Zeitpunkt der Migration bereits das `encrypted`-Tag auf den genannten Feldern. Der Schritt liest die Spalten **unter** der Model-Schicht (Klartext-Zeilen würden am Ciphertext-Parser scheitern) und schreibt sie mit dem aktuellen Schlüssel zurück; der Spaltentyp wandert in der expanding-Phase auf `BYTEA` (`ALTER … TYPE BYTEA USING convert_to(…)`, auf SQLite entfällt das). Am Ciphertext-Versionsbyte ist erkennbar, welche Zeilen schon umgezogen sind: der Schritt ist **idempotent** (gültiger Ciphertext wird nie neu verschlüsselt — kein Nonce-Wechsel) und **checkpointfähig** (Abbruch setzt beim letzten gesicherten Primärschlüssel wieder auf; `BatchSize`/`Throttle` aus dem `MigrationPlan` gelten). Er läuft über die ganze Tabelle, also über alle Mandanten einschließlich `SingleTenant`. Als Text gespeicherte Werte (SQLite) sind immer Klartext. Sieht ein Wert wie Ciphertext aus und lässt sich nicht öffnen, gilt er in `string`-Feldern als Klartext, wenn er gültiges UTF-8 ist; in `[]byte`-Feldern, ohne gültiges UTF-8 oder mit `RequireBound` bricht der Schritt ab und nennt Tabelle, Schlüssel und Feld. `lookup`-Felder werden mitgezogen: ihre Index-Spalte wird beim Umzug befüllt, auch für Zeilen, die schon Ciphertext tragen. Während des Umzugs sollten keine Alt-Instanzen auf die betroffenen Spalten schreiben (der Typwechsel setzt ohnehin ein Wartungsfenster für diese Felder voraus).
@@ -987,7 +996,7 @@ st, err := db.MigrationStatus(ctx)
 h, err := db.Health(ctx)
 // h.Instances        lebende Instanzen (Geo, Rolle, App-/Schema-Version, Heartbeat)
 // h.Projections      Lag je Projektion/Region (Events hinter dem Log)
-// h.Regions          Topologie-Status (active/bootstrapping/draining)
+// h.Regions          Topologie-Register (Status active/removed)
 // h.Indexes          Index-Abgleich: Declared, Pending (Namen), Err
 ```
 
@@ -1013,19 +1022,19 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrTenantNotEmpty` | `Import` in einen aktiven Tenant, der noch Daten hält |
 | `orm.ErrImportIncomplete` | Tenant aus einem abgebrochenen Import (Schreiben und `Export`); Strom ohne Schlusszeile |
 | `orm.ErrInvalidExport` | Export-Strom ist fehlerhaft |
-| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import` oder `Purge` |
+| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import`, `Purge` oder `MoveTenant` |
 | `orm.ErrExportSchemaMismatch` | Export von einem anderen Schemastand (ohne `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event im Strom, dessen Typ hier nicht deklariert ist |
 | `orm.ErrNoGeo` | Mehr-Regionen-Topologie, aber kein Daten-Geo im Context |
-| `orm.ErrRegionNotActive` | Daten-Geo zeigt auf `bootstrapping`/`draining`/unbekannte Region |
+| `orm.ErrRegionNotActive` | Genannte Region gehört nicht zur Topologie (`WithGeo`, `ReplicateTo`, `SetGeo`, `MoveTenant`); `RemoveRegion` auf eine nicht registrierte Region |
 | `orm.ErrPlacementNotFound` | `Placement(...)` benennt einen Tablespace, den es im Backend nicht gibt |
 | `orm.ErrPlacementMismatch` | Partition liegt nicht im deklarierten Tablespace (Umbindung ist Betriebsaktion) |
-| `orm.ErrRegionHasData` | `RemoveRegion` auf eine Region, die noch Zeilen hält |
+| `orm.ErrRegionHasData` | `RemoveRegion` auf eine Region, die noch Zeilen hält; `MoveTenant`, wenn nach seinen Durchgängen noch Zeilen außerhalb des Ziels liegen |
 | `orm.ErrUniqueConflict` | Unique verletzt (auf Geo-Modellen prüft die Engine über alle Regionen) oder ID gehört einem anderen Tenant |
 | `orm.ErrVersionConflict` | Optimistisches Locking: CRUD-`version` oder Aggregat-Version veraltet |
 | `orm.ErrWaitTimeout` | `WaitFor`-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne `SchemaVersion`-Erhöhung |
-| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh oder mit offenen Änderungen) |
+| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh oder mit offenen Änderungen, Umzug während eines `ReplaceModel`) |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl `orm.RequireBound()` gesetzt ist |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei `WriteHomeOnly` |

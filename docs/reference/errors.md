@@ -22,15 +22,18 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrTenantNotEmpty` | `Import` in einen aktiven Tenant, der noch Daten hält |
 | `orm.ErrImportIncomplete` | Tenant aus einem abgebrochenen Import (Schreiben und `Export`); Strom ohne Schlusszeile |
 | `orm.ErrInvalidExport` | Export-Strom ist fehlerhaft |
-| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import` oder `Purge` |
+| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import`, `Purge` oder `MoveTenant` |
 | `orm.ErrExportSchemaMismatch` | Export von einem anderen Schemastand (ohne `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event im Strom, dessen Typ hier nicht deklariert ist |
 | `orm.ErrNoGeo` | Mehr-Regionen-Topologie, aber kein Daten-Geo im Context |
-| `orm.ErrRegionNotActive` | Daten-Geo zeigt auf bootstrapping/draining/unbekannte Region |
+| `orm.ErrRegionNotActive` | Genannte Region gehört nicht zur Topologie (`WithGeo`, `ReplicateTo`, `SetGeo`, `MoveTenant`); `RemoveRegion` auf eine nicht registrierte Region |
+| `orm.ErrRegionHasData` | `RemoveRegion` auf eine Region, die noch Zeilen hält; `MoveTenant`, wenn nach seinen Durchgängen noch Zeilen außerhalb des Ziels liegen |
+| `orm.ErrPlacementNotFound` | `Placement(...)` benennt einen Tablespace, den es im Backend nicht gibt |
+| `orm.ErrPlacementMismatch` | Partition liegt nicht im deklarierten Tablespace (Umbindung ist Betriebsaktion) |
 | `orm.ErrVersionConflict` | Optimistisches Locking: CRUD-version oder Aggregat-Version veraltet |
 | `orm.ErrWaitTimeout` | WaitFor-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne SchemaVersion-Erhöhung |
-| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration, auch `FinalizeMigration` mit offenen Änderungen |
+| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration, auch `FinalizeMigration` mit offenen Änderungen und ein Umzug während eines `ReplaceModel` |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl RequireBound gesetzt ist |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei WriteHomeOnly |

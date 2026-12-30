@@ -37,6 +37,10 @@ Generation. Tenant und Region bleiben, ebenso die ID, wenn die Transformation
 keine setzt. `required`, `enum` und Verweise gelten im Tenant der Zeile. Ein
 Fehler im Backfill nennt Tabelle und Primärschlüssel.
 
+Bis `FinalizeMigration` sind Umzüge gesperrt: `MoveTenant` und ein `SetGeo`, das
+etwas verlegen müsste, liefern `ErrMigrationPending`
+([Geo-Partitionierung](/guides/geo/#umzug-in-eine-andere-region)).
+
 Setzt die Transformation eine eigene ID, merkt sich ORM++ die Zuordnung zur
 Alt-Zeile. Spätere Änderungen und Löschungen treffen so dieselbe Zeile. Ein
 `version`-Wert der Transformation gilt nur beim Anlegen.

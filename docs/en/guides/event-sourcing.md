@@ -151,5 +151,6 @@ registered twice: names with upcasters must be unique across all models.
 
 Snapshots are created automatically per model policy (`SnapshotEvery`),
 asynchronously, never in the write path. `Load` folds snapshot + remaining
-events transparently. Fields with `json:"-"` are kept in snapshots and exports;
+events transparently. If an event is missing there and in the archive, `Load`
+returns an error instead of a truncated state. Fields with `json:"-"` are kept in snapshots and exports;
 with your own `SnapshotMarshal` the app is responsible for them.

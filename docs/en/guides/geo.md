@@ -23,10 +23,13 @@ orm.Topology(db,
   zero geo code.
 - **Add a region** = one more `orm.Region(...)` line + rollout. Additive, no
   special mode. `Migrate` reconciles partitions against the topology on
-  **every** run, even without a new schema version.
+  **every** run, even without a new schema version. Rows of the new region move
+  out of the DEFAULT partition, including ones written meanwhile; an aborted run
+  resumes.
 - **Remove a region** = drop it from the declaration, roll out, then call
-  `db.RemoveRegion(ctx, name)`. If the region still holds data, the call fails
-  with `ErrRegionHasData` and names the tables.
+  `db.RemoveRegion(ctx, name)`. The name must be registered, otherwise
+  `ErrRegionNotActive`. If the region still holds data, the call fails with
+  `ErrRegionHasData` and names the tables.
 - On SQLite/single-region Postgres all regions collapse onto one — the
   declaration stays valid (behavioural-equality principle).
 
@@ -37,7 +40,9 @@ non-GeoGlobal model by `geo` on PG/YB — CRUD tables, ES read models, event
 logs, archives and snapshots. The API does not change. Existing
 installations with unpartitioned tables are converted by `Migrate` itself
 (resumable; schedule the first `Migrate` after the upgrade into a quiet
-period).
+period). If duplicate values violate a uniqueness during that, `Migrate` aborts
+and names table and columns; the old table stays, and after cleaning up the next
+run continues.
 
 ### Access stays in the home region
 
@@ -132,9 +137,11 @@ reports `ErrPlacementMismatch` instead of faking a rebind.
 If a geo-partitioned CRUD model switches to `orm.GeoGlobal()`, `Migrate`
 rebuilds the table: indexes and table are renamed aside
 (`<table>_vorglobal`), the table is recreated unpartitioned in the default
-placement, rows are copied (keeping their geo label), the old table is dropped,
-and the foreign keys of child tables are re-added on the now unpartitioned
-target. The rebuild is resumable; the next `Migrate` continues at the marker.
+placement, rows are copied (keeping their geo label), and the old table is
+dropped. `Migrate` creates the foreign keys of child tables on the now
+unpartitioned target where the existing data satisfies them; otherwise it logs a
+warning, and ORM++ enforces the delete rule itself. The rebuild is resumable;
+the next `Migrate` continues at the marker.
 
 Rows are copied in batches of 5000 (by key range, each batch its own short
 statement). A `statement_timeout` in the DSN therefore does not abort the
@@ -176,10 +183,21 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
   the target region (the geo sequence is monotonic per region). Projections
   there re-apply them as latecomers — at-least-once, idempotent.
 - `MoveTenant` runs in batches and is idempotent: after an abort, calling it
-  again resumes.
+  again resumes. A batch takes whole aggregates including archive and
+  snapshots.
+- Whatever appears with the old home during the move, `MoveTenant` picks up in
+  further passes, at most five. If something is still outside the target region
+  then, it returns `ErrRegionHasData`.
+- While an import, `Purge` or another move runs for the tenant, `MoveTenant`
+  returns `ErrTenantBusy`.
+- While a `ReplaceModel` is open, `MoveTenant` returns `ErrMigrationPending`,
+  and on instances of the new version so does a `SetGeo` that would have to move
+  something — run `FinalizeMigration` first.
 - A move runs alongside workers and appends. Switch the home context
   (`WithGeo`) only after it has returned: until then, access in the target
-  region finds an aggregate not at all or only partly.
+  region does not find data that has not moved yet. Whatever is written with the
+  old home after the return stays there — pause writes until you have switched,
+  or call `MoveTenant` again afterwards.
 
 ## Geo modes per model
 
@@ -204,6 +222,12 @@ instance geo. An EU instance may write a US record; it lands correctly in the
 US partition (with latency). Reads are **locality-preferred**: if a copy exists
 in the reading instance's region, it comes from there; otherwise the home
 region answers.
+
+If `WithGeo` names a region that is not part of the topology, reads and writes
+return `ErrRegionNotActive`, also with `SingleTenant`, `TenantFree` and
+`GeoGlobal`; `Watch` closes the channel. Without a topology there is only
+`local`: `Insert`, `InsertMany`, `Upsert`, `Append` and `Import` reject any other
+region, all other accesses ignore `WithGeo`.
 
 **Geo pinning (ES):** the data geo sticks to the aggregate from its first
 event. `WithGeo` sets the home region at creation; subsequent appends always

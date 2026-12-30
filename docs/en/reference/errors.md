@@ -22,15 +22,18 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
 | `orm.ErrImportIncomplete` | Tenant from an aborted import (writes and `Export`); stream without terminator |
 | `orm.ErrInvalidExport` | Export stream is faulty |
-| `orm.ErrTenantBusy` | An `Import` or `Purge` is already running for the tenant |
+| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
 | `orm.ErrNoGeo` | Multi-region topology but no data geo in context |
-| `orm.ErrRegionNotActive` | Data geo points at a bootstrapping/draining/unknown region |
+| `orm.ErrRegionNotActive` | The named region is not part of the topology (`WithGeo`, `ReplicateTo`, `SetGeo`, `MoveTenant`); `RemoveRegion` on an unregistered region |
+| `orm.ErrRegionHasData` | `RemoveRegion` on a region that still holds rows; `MoveTenant` when rows remain outside the target after its passes |
+| `orm.ErrPlacementNotFound` | `Placement(...)` names a tablespace the backend does not have |
+| `orm.ErrPlacementMismatch` | A partition is not in the declared tablespace (rebinding is an ops action) |
 | `orm.ErrVersionConflict` | Optimistic locking: CRUD version or aggregate version stale |
 | `orm.ErrWaitTimeout` | WaitFor deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a SchemaVersion bump |
-| `orm.ErrMigrationPending` | Operation requires a completed migration, also `FinalizeMigration` with open changes |
+| `orm.ErrMigrationPending` | Operation requires a completed migration, also `FinalizeMigration` with open changes and a move during a `ReplaceModel` |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although RequireBound is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under WriteHomeOnly |
