@@ -2,6 +2,7 @@ package orm
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -64,5 +65,35 @@ func TestNegativeGrenzenSindFehler(t *testing.T) {
 	}
 	if list, err := Query[User](db, ctx).Limit(0).All(); err != nil || len(list) != 2 {
 		t.Errorf("Limit(0) begrenzt nicht: %d %v", len(list), err)
+	}
+}
+
+// Die Obergrenze des Bereichs muss jeden Wert mit diesem Anfang einschließen
+// und darf unter keiner Sortierfolge fremde Werte mitnehmen.
+func TestPrefixObergrenze(t *testing.T) {
+	t.Parallel()
+	db, ctx := testDB(t)
+	namen := []string{"ab\U0010FFFF", "ab\U0010FFFFx", "abz", "ac", "a@x", "a[x", "a_x", "aA", "a\x7fx", "a\u0080", "b"}
+	for _, n := range namen {
+		mustInsertUser(t, db, ctx, n)
+	}
+	for text, want := range map[string][]string{
+		"ab":    {"abz", "ab\U0010FFFF", "ab\U0010FFFFx"},
+		"a@":    {"a@x"},
+		"a\x7f": {"a\x7fx"},
+		"aZ":    nil,
+	} {
+		list, err := Query[User](db, ctx).Where(Prefix("Email", text)).All()
+		if err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+		var got []string
+		for _, u := range list {
+			got = append(got, u.Email)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: %q, erwartet %q", text, got, want)
+		}
 	}
 }
