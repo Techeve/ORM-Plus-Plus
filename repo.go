@@ -696,12 +696,7 @@ func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string
 				continue
 			}
 			for in, args := range inIDs(ids) {
-				query := f.restrictSQL + in
-				if !tenant.IsZero() && by.tenanted() {
-					query += ` AND "tenant_id" = ?`
-					args = append(args, tenant.String())
-				}
-				query, args = d.scopeToHome(ctx, by, query, args)
+				query, args := d.childScope(ctx, by, f.restrictSQL+in, args, tenant)
 				var one int
 				err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
 				if err == nil {
@@ -732,7 +727,7 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 			// Vor dem Löschen ist schon geprüft; hier folgen neu dazugekommene
 			// Zeilen. Ungültige leert die Anweisung darunter ohne neuen Hash.
 			if f.refOn == odSetNull && by.opts.verified {
-				if err := d.nullSealed(ctx, h, by, f, ids, func(*sealedRow) bool { return true }); err != nil {
+				if err := d.nullSealed(ctx, h, by, f, ids, tenant, func(*sealedRow) bool { return true }); err != nil {
 					return err
 				}
 			}
@@ -743,8 +738,8 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 					}
 					continue
 				}
-				query, args := d.scopeToHome(ctx, by, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args)
+				query, args := d.childScope(ctx, by, fmt.Sprintf(
+					"UPDATE %q SET %q = NULL WHERE %q", by.table, f.column, f.column)+in, args, tenant)
 				if _, err := h.q().ExecContext(ctx, query, args...); err != nil {
 					return err
 				}
@@ -756,21 +751,28 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 
 // cascadeChildren löscht die Kinder der gelöschten Zeilen samt deren
 // Abhängigen; restrict eine Ebene tiefer hält die Kaskade auf, wie nativ.
+// tenant ist der Mandant der gelöschten Zeilen.
 func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
-	query, scoped := d.scopeToHome(ctx, by, fmt.Sprintf(
-		"SELECT %q FROM %q WHERE %q", by.pkColumn(), by.table, f.column)+in, args)
-	children, err := queryStrings(ctx, h.q(), query+d.dial.forUpdate(), scoped)
+	where, args := d.childScope(ctx, by, fmt.Sprintf(" WHERE %q", f.column)+in, args, tenant)
+	children, err := d.lockOwned(ctx, h, by, where, args)
 	if err != nil || len(children) == 0 {
 		return err
 	}
-	if err := d.checkRestrict(ctx, h, by, children, tenant); err != nil {
-		return err
+	// Ab hier zählt je Kind dessen Mandant: Ein Ziel ohne Mandant hat Kinder vieler.
+	for _, rows := range children {
+		if err := d.checkRestrict(ctx, h, by, rows.ids, rows.owner); err != nil {
+			return err
+		}
 	}
-	query, scoped = d.scopeToHome(ctx, by, fmt.Sprintf("DELETE FROM %q WHERE %q", by.table, f.column)+in, args)
-	if _, err := h.q().ExecContext(ctx, query, scoped...); err != nil {
+	if _, err := h.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q", by.table)+where, args...); err != nil {
 		return constraintErr(err, ErrReferenceInUse)
 	}
-	return d.emulateOnDelete(ctx, h, by, children, tenant)
+	for _, rows := range children {
+		if err := d.emulateOnDelete(ctx, h, by, rows.ids, rows.owner); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {

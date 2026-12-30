@@ -653,20 +653,23 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 func (q *queryBuilder[T]) updateEncrypted(parts []setPart, fields []*field, sets []Assignment, where string, args []any) (int64, error) {
 	tenant, _ := tenantFrom(q.ctx)
 	pk := q.r.m.pk.column
-	ids := fmt.Sprintf("SELECT %q FROM %q%s ORDER BY %q", pk, q.r.m.table, where, pk) + q.r.h.db().dial.forUpdate()
+	d := q.r.h.db()
+	read := fmt.Sprintf("SELECT %q, geo FROM %q%s ORDER BY %q", pk, q.r.m.table, where, pk) + d.dial.forUpdate()
 	var total int64
 	err := inTransaction(q.ctx, q.r.h, func(h Handle) error {
 		return atomically(q.ctx, h, func() error {
 			total = 0
-			rows, err := queryStrings(q.ctx, h.q(), ids, args)
+			rows, err := queryPairs(q.ctx, h.q(), read, args)
 			if err != nil {
 				return err
 			}
-			for _, id := range rows {
+			for _, row := range rows {
+				id, geo := row[0], row[1]
 				if err := q.encryptFor(parts, fields, sets, q.r.m.cell(tenant, id)); err != nil {
 					return err
 				}
-				n, err := q.execSet(h, parts, fmt.Sprintf(" WHERE %q = ?", pk), []any{id})
+				one, oneArgs := d.rowScope(q.r.m, tenant.String(), geo, fmt.Sprintf(" WHERE %q = ?", pk), []any{id})
+				n, err := q.execSet(h, parts, one, oneArgs)
 				if err != nil {
 					return err
 				}
@@ -881,10 +884,11 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 	err = allOrNothing(q.ctx, q.r.h, func(h Handle) error {
 		deleted = 0 // die Tx kann wiederholt werden
 		// Gesperrt gelesen gilt der Filter bis zum Löschen.
-		ids, err := d.lockRows(q.ctx, h, m, where, args)
-		if err != nil || len(ids) == 0 {
+		keys, err := d.lockKeys(q.ctx, h, m, where, args)
+		if err != nil || len(keys) == 0 {
 			return err
 		}
+		ids := firsts(keys)
 		if err := d.checkRestrict(q.ctx, h, m, ids, tenant); err != nil {
 			return err
 		}
@@ -893,16 +897,8 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 				return err
 			}
 		}
-		for in, idArgs := range inIDs(ids) {
-			res, err := h.q().ExecContext(q.ctx, fmt.Sprintf("DELETE FROM %q WHERE %q", m.table, m.pk.column)+in, idArgs...)
-			if err != nil {
-				return constraintErr(err, ErrReferenceInUse)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			deleted += n
+		if deleted, err = d.deleteKeys(q.ctx, h, m, tenant, keys); err != nil {
+			return err
 		}
 		return d.emulateOnDelete(q.ctx, h, m, ids, tenant)
 	})
