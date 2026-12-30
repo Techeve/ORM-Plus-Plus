@@ -730,50 +730,114 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 	if f.version {
 		return setPart{}, fmt.Errorf("orm: %s.%s pflegt die Engine", q.r.m.name, f.name)
 	}
-	one := func(v any, err error) (setPart, error) {
-		return setPart{columns: []string{f.column}, values: []any{v}}, err
+	v, err := q.assignedValue(f, value)
+	if err != nil {
+		return setPart{}, err
 	}
-	rv := reflect.ValueOf(value)
-	isNil := !rv.IsValid() || rv.Kind() == reflect.Pointer && rv.IsNil()
+	one := func(stored any, err error) (setPart, error) {
+		return setPart{columns: []string{f.column}, values: []any{stored}}, err
+	}
 	switch {
 	case f.encrypted:
-		var v, lv any
-		var err error
-		if !isNil {
-			if v, err = encodeField(d, f, cell, rv); err != nil {
-				return setPart{}, err
-			}
-		}
-		if !f.lookup {
-			return one(v, nil)
-		}
-		if !isNil {
-			if lv, err = encodeLookup(d, f, rv); err != nil {
-				return setPart{}, err
-			}
-		}
-		return setPart{columns: []string{f.column, f.lookupColumn()}, values: []any{v, lv}}, nil
-	case isNil:
+		return q.encryptedAssignment(f, cell, v)
+	case !v.IsValid():
 		return one(nil, nil)
-	case f.json && rv.Type().AssignableTo(f.goType):
-		return one(encodeField(d, f, cell, rv))
-	}
-	if rv.Kind() == reflect.Pointer {
-		rv = rv.Elem()
-	}
-	if len(f.enum) > 0 && rv.Kind() == reflect.String && !slices.Contains(f.enum, rv.String()) {
-		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, rv.String())
-	}
-	if f.ref != nil && rv.Type() == idType {
+	case f.json && !v.Type().AssignableTo(f.goType):
+		return one(encodeQueryValue(f, reflect.Indirect(v).Interface()))
+	case len(f.enum) > 0 && !slices.Contains(f.enum, v.String()):
+		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, v.String())
+	case f.ref != nil:
 		tenant, _ := tenantFrom(q.ctx)
-		if err := q.r.checkRef(q.ctx, f, rv, tenant); err != nil {
+		if err := q.r.checkRef(q.ctx, f, v, tenant); err != nil {
 			return setPart{}, err
 		}
-		if rv.IsZero() {
-			return one(nil, nil)
+	}
+	return one(encodeField(d, f, cell, v))
+}
+
+// encryptedAssignment verschlüsselt für die Zeile cell; mit Suchindex sind es zwei Spalten.
+func (q *queryBuilder[T]) encryptedAssignment(f *field, cell cellRef, v reflect.Value) (setPart, error) {
+	d := q.r.h.db()
+	var stored, index any
+	var err error
+	if v.IsValid() {
+		if stored, err = encodeField(d, f, cell, v); err != nil {
+			return setPart{}, err
 		}
 	}
-	return one(encodeQueryValue(f, rv.Interface()))
+	if !f.lookup {
+		return setPart{columns: []string{f.column}, values: []any{stored}}, nil
+	}
+	if v.IsValid() {
+		if index, err = encodeLookup(d, f, v); err != nil {
+			return setPart{}, err
+		}
+	}
+	return setPart{columns: []string{f.column, f.lookupColumn()}, values: []any{stored, index}}, nil
+}
+
+// assignedValue prüft den Wert gegen das Feld und wandelt ihn auf dessen Typ;
+// ein ungültiger reflect.Value heißt NULL.
+func (q *queryBuilder[T]) assignedValue(f *field, value any) (reflect.Value, error) {
+	fail := func(cause error) (reflect.Value, error) {
+		return reflect.Value{}, fmt.Errorf("%w: %s.%s", cause, q.r.m.name, f.name)
+	}
+	v := reflect.ValueOf(value)
+	if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+		switch {
+		case f.required:
+			return fail(ErrRequiredField)
+		case f.notNull:
+			return fail(ErrInvalidValue)
+		}
+		return reflect.Value{}, nil
+	}
+	out, ok := assignValue(f, v)
+	if !ok {
+		return reflect.Value{}, fmt.Errorf("%w: %s.%s nimmt %s, nicht %T", ErrInvalidValue, q.r.m.name, f.name, f.goType, value)
+	}
+	// Wie beim Insert: Ein Zeigerfeld ist mit jedem Wert gesetzt.
+	if f.required && !f.nullable && out.IsZero() {
+		return fail(ErrRequiredField)
+	}
+	return out, nil
+}
+
+// assignValue wandelt v auf den Typ des Felds, nur ohne Verlust. json-Felder
+// nehmen wie bisher auch den fertigen Spaltenwert.
+func assignValue(f *field, v reflect.Value) (reflect.Value, bool) {
+	if f.json {
+		return v, true
+	}
+	v = reflect.Indirect(v)
+	t := f.goType
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch {
+	case v.Type().AssignableTo(t):
+		return v.Convert(t), true
+	case t == idType && v.Kind() == reflect.String:
+		id, err := ParseID(v.String())
+		return reflect.ValueOf(id), err == nil
+	case isNumber(v.Kind()) && isNumber(t.Kind()):
+		return convertNumber(v, t)
+	case v.Kind() == t.Kind() && v.Type().ConvertibleTo(t) &&
+		(t.Kind() == reflect.String || t.Kind() == reflect.Bool || t.Kind() == reflect.Slice):
+		return v.Convert(t), true
+	}
+	return v, false
+}
+
+func isNumber(k reflect.Kind) bool {
+	return k >= reflect.Int && k <= reflect.Uint64 || k == reflect.Float32 || k == reflect.Float64
+}
+
+// convertNumber gelingt nur, wenn Rückweg und Vorzeichen stimmen.
+func convertNumber(v reflect.Value, t reflect.Type) (reflect.Value, bool) {
+	out := v.Convert(t)
+	negative := func(n reflect.Value) bool { return n.CanInt() && n.Int() < 0 || n.CanFloat() && n.Float() < 0 }
+	return out, out.Convert(v.Type()).Equal(v) && negative(out) == negative(v)
 }
 
 func (q *queryBuilder[T]) Delete() (int64, error) {
