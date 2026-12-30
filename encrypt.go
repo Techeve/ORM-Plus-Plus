@@ -48,7 +48,7 @@ var errRowChanged = errors.New("orm: Zeile wurde inzwischen geändert")
 // rowUpdate ändert eine Zeile, sofern sie noch die gelesenen Werte trägt: die
 // Anwendung schreibt während einer Umstellung weiter.
 type rowUpdate struct {
-	pk    string
+	rowKey
 	cols  []string // neu zu schreibende Spalten, je mit args
 	args  []any
 	conds []string
@@ -64,24 +64,20 @@ func (u *rowUpdate) expect(column string, old any) {
 }
 
 // applyRowUpdates schreibt einen Stapel samt also in einer Transaktion.
-// changed: eine Zeile hat sich inzwischen geändert, geschrieben ist nichts.
+// changed: diese Zeile hat sich inzwischen geändert, geschrieben ist nichts.
 // skipped: Verified-Zeilen, deren Hash-Schlüssel fehlt; cause nennt die erste.
-func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate, also func(tx Tx, cause error) error) (changed bool, skipped int, err error) {
+func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate, also func(tx Tx, cause error) error) (changed *rowKey, skipped int, err error) {
 	var cause error
 	err = d.Tx(ctx, func(tx Tx) error {
-		skipped, cause = 0, nil // die Tx kann wiederholt werden
+		changed, skipped, cause = nil, 0, nil // die Tx kann wiederholt werden
 		for _, u := range updates {
-			if m.opts.verified {
-				err := d.resealUpdate(ctx, tx, m, &u)
-				if errors.Is(err, errNoMACKey) {
-					skipped, cause = skipped+1, cmp.Or(cause, err)
-					continue
-				}
-				if err != nil {
-					return err
-				}
-			}
-			if err := u.exec(ctx, tx, m); err != nil {
+			switch err := d.applyRowUpdate(ctx, tx, m, u); {
+			case errors.Is(err, errNoMACKey):
+				skipped, cause = skipped+1, cmp.Or(cause, err)
+			case errors.Is(err, errRowChanged):
+				changed = &u.rowKey
+				return err
+			case err != nil:
 				return err
 			}
 		}
@@ -91,12 +87,21 @@ func (d *DB) applyRowUpdates(ctx context.Context, m *model, updates []rowUpdate,
 		return also(tx, cause)
 	})
 	if errors.Is(err, errRowChanged) {
-		return true, 0, nil
+		return changed, 0, nil
 	}
 	if err == nil {
 		warnSkipped(m, skipped, cause)
 	}
-	return false, skipped, err
+	return nil, skipped, err
+}
+
+func (d *DB) applyRowUpdate(ctx context.Context, tx Tx, m *model, u rowUpdate) error {
+	if m.opts.verified {
+		if err := d.resealUpdate(ctx, tx, m, &u); err != nil {
+			return err
+		}
+	}
+	return u.exec(ctx, tx, m)
 }
 
 func (u rowUpdate) exec(ctx context.Context, tx Tx, m *model) error {
@@ -104,9 +109,9 @@ func (u rowUpdate) exec(ctx context.Context, tx Tx, m *model) error {
 	for i, c := range u.cols {
 		sets[i] = fmt.Sprintf("%q = ?", c)
 	}
-	stmt := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?",
-		m.table, strings.Join(sets, ", "), m.pk.column) + strings.Join(u.conds, "")
-	res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, []any{u.pk}, u.olds)...)
+	where, keyArgs := tx.db().rowWhere(m, u.rowKey)
+	stmt := fmt.Sprintf("UPDATE %q SET %s", m.table, strings.Join(sets, ", ")) + where + strings.Join(u.conds, "")
+	res, err := tx.q().ExecContext(ctx, stmt, slices.Concat(u.args, keyArgs, u.olds)...)
 	if err != nil {
 		return err
 	}
@@ -179,153 +184,161 @@ func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) err
 // dem entschlüsselten Klartext ergänzt.
 func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncrypt, plan MigrationPlan) error {
 	p, err := d.readProgress(ctx, version, ce.name)
-	if err != nil {
+	if err != nil || p.state == "done" {
 		return err
 	}
-	if p.state == "done" {
-		return nil
+	var after *rowKey
+	if p.lastKey != "" {
+		// Gespeichert ist nur der Primärschlüssel: seine Zeilen noch einmal lesen.
+		after = &rowKey{pk: p.lastKey, geo: ""}
 	}
-	m := ce.m
-	keys := d.opts.keys
+	last, done := p.lastKey, p.rowsDone
+	var stale staleBatch
+	for {
+		b, err := d.readEncryptBatch(ctx, ce, after, plan.BatchSize)
+		if err != nil {
+			return err
+		}
+		if b.rows == 0 {
+			break
+		}
+		started := nowUTC()
+		changed, err := d.writeEncryptBatch(ctx, version, ce, b, done+int64(b.rows))
+		if err == nil && changed != nil {
+			if err = stale.wait(ctx, ce.m, *changed); err == nil {
+				continue // Stapel mit dem neuen Stand noch einmal lesen
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("orm: EncryptFields %s: %w", ce.name, err)
+		}
+		stale, done = 0, done+int64(b.rows)
+		after, last = &b.last, b.last.pkText()
+		throttleBatch(plan.Throttle, b.rows, started)
+	}
+	return d.writeProgress(ctx, d.q(), version, ce.name, last, done, "done")
+}
 
-	sel := []string{m.pk.column}
-	if m.tenanted() {
-		sel = append(sel, "tenant_id")
-	}
+// encryptBatch ist, was ein gelesener Stapel zu schreiben hat.
+type encryptBatch struct {
+	updates []rowUpdate
+	rows    int
+	last    rowKey
+}
+
+func (d *DB) readEncryptBatch(ctx context.Context, ce *compiledEncrypt, after *rowKey, limit int) (encryptBatch, error) {
+	m := ce.m
+	sel := m.keyColumns()
 	for _, f := range ce.fields {
 		sel = append(sel, f.column)
 		if f.lookup {
 			sel = append(sel, f.lookupColumn())
 		}
 	}
-
-	last, done := p.lastKey, p.rowsDone
-	for {
-		cond, args := "", []any{}
-		if last != "" {
-			cond = fmt.Sprintf("WHERE %q > ?", m.pk.column)
-			args = append(args, last)
-		}
-		query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d",
-			quoteAll(sel...), m.table, cond, m.pk.column, plan.BatchSize)
-
-		var updates []rowUpdate
-		var batchLast string
-		n := 0
-		{
-			rows, err := d.q().QueryContext(ctx, query, args...)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				raws := make([]any, len(sel))
-				ptrs := make([]any, len(sel))
-				for i := range raws {
-					ptrs[i] = &raws[i]
-				}
-				if err := rows.Scan(ptrs...); err != nil {
-					rows.Close()
-					return err
-				}
-				pk, _ := rawString(raws[0])
-				batchLast = pk
-				n++
-				u := rowUpdate{pk: pk}
-				i := 1
-				var tenant ID
-				if m.tenanted() {
-					if err := tenant.Scan(raws[i]); err != nil {
-						rows.Close()
-						return err
-					}
-					i++
-				}
-				cell := m.cell(tenant, pk)
-				for _, f := range ce.fields {
-					raw := raws[i]
-					i++
-					var storedLookup []byte
-					hasLookup := f.lookup
-					if hasLookup {
-						storedLookup, _ = rawBytes(raws[i])
-						i++
-					}
-					if raw == nil {
-						continue // NULL bleibt NULL, Index bleibt NULL
-					}
-					blob, ok := rawBytes(raw)
-					if !ok {
-						rows.Close()
-						return fmt.Errorf("orm: EncryptFields: %s.%s: unerwarteter Typ %T", m.name, f.name, raw)
-					}
-					before := len(u.cols)
-					plain, already := blob, false
-					if looksEncrypted(blob) {
-						// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
-						// Als Klartext behandelt würde der Wert doppelt verschlüsselt.
-						if plain, err = decryptValue(keys, blob, cell, f.column); err != nil {
-							rows.Close()
-							return fmt.Errorf("orm: EncryptFields: %s.%s (%s): %w", m.name, f.name, pk, err)
-						}
-						already = true
-					}
-					// Auch Klartext nicht: wer die Schema-Version zurücksetzt, ließe
-					// sich sonst einen eigenen Wert verschlüsseln und binden.
-					if d.opts.requireBound && len(blob) > 0 && (!already || blob[0] == cipherUnbound) {
-						rows.Close()
-						return fmt.Errorf("%w: %s.%s (%s)", ErrUnboundCiphertext, m.name, f.name, pk)
-					}
-					if !already {
-						enc, err := encryptValue(keys, plain, cell, f.column)
-						if err != nil {
-							rows.Close()
-							return err
-						}
-						u.set(f.column, enc)
-					}
-					if hasLookup {
-						lk, err := lookupHash(keys, string(plain))
-						if err != nil {
-							rows.Close()
-							return err
-						}
-						lkBytes, _ := lk.([]byte)
-						if !bytes.Equal(lkBytes, storedLookup) {
-							u.set(f.lookupColumn(), lk)
-						}
-					}
-					if len(u.cols) > before {
-						u.expect(f.column, raw)
-					}
-				}
-				if len(u.cols) > 0 {
-					updates = append(updates, u)
-				}
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-		}
-		if n == 0 {
-			break
-		}
-		started := nowUTC()
-		changed, _, err := d.applyRowUpdates(ctx, m, updates, func(tx Tx, cause error) error {
-			if cause != nil {
-				return cause // sonst bliebe Klartext zurück
-			}
-			return d.writeProgress(ctx, tx.q(), version, ce.name, batchLast, done+int64(n), "running")
-		})
-		if changed {
-			continue // Stapel mit dem neuen Stand noch einmal lesen
-		}
-		if err != nil {
-			return fmt.Errorf("orm: EncryptFields %s: %w", ce.name, err)
-		}
-		done += int64(n)
-		last = batchLast
-		throttleBatch(plan.Throttle, n, started)
+	where, args := m.pageWhere("", nil, after)
+	query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(sel...), m.table) + where + m.pageTail(limit)
+	rows, err := queryRaw(ctx, d.q(), query, args, len(sel))
+	if err != nil {
+		return encryptBatch{}, err
 	}
-	return d.writeProgress(ctx, d.q(), version, ce.name, last, done, "done")
+	b := encryptBatch{rows: len(rows)}
+	for _, raws := range rows {
+		key, values := m.splitKey(raws)
+		u, err := d.encryptRow(ce, key, values)
+		if err != nil {
+			return encryptBatch{}, err
+		}
+		if len(u.cols) > 0 {
+			b.updates = append(b.updates, u)
+		}
+		b.last = key
+	}
+	return b, nil
+}
+
+// writeEncryptBatch schreibt Werte und Fortschritt zusammen.
+func (d *DB) writeEncryptBatch(ctx context.Context, version int, ce *compiledEncrypt, b encryptBatch, done int64) (*rowKey, error) {
+	changed, _, err := d.applyRowUpdates(ctx, ce.m, b.updates, func(tx Tx, cause error) error {
+		if cause != nil {
+			return cause // sonst bliebe Klartext zurück
+		}
+		return d.writeProgress(ctx, tx.q(), version, ce.name, b.last.pkText(), done, "running")
+	})
+	return changed, err
+}
+
+// encryptRow stellt zusammen, was an einer Zeile zu schreiben ist; values folgt
+// den Feldern des Schritts.
+func (d *DB) encryptRow(ce *compiledEncrypt, key rowKey, values []any) (rowUpdate, error) {
+	u := rowUpdate{rowKey: key}
+	cell, err := ce.m.cellAt(key)
+	if err != nil {
+		return u, err
+	}
+	for _, f := range ce.fields {
+		raw, lookup := values[0], any(nil)
+		values = values[1:]
+		if f.lookup {
+			lookup, values = values[0], values[1:]
+		}
+		if raw == nil {
+			continue // NULL bleibt NULL, Index bleibt NULL
+		}
+		if err := d.encryptStored(&u, f, cell, raw, lookup); err != nil {
+			return u, fmt.Errorf("orm: EncryptFields: Tabelle %s, Schlüssel %s, Feld %s.%s: %w",
+				ce.m.table, cell.pk, ce.m.name, f.name, err)
+		}
+	}
+	return u, nil
+}
+
+// encryptStored ergänzt u um den verschlüsselten Wert und seinen Suchindex.
+func (d *DB) encryptStored(u *rowUpdate, f *field, cell cellRef, raw, lookup any) error {
+	plain, encrypted, err := d.openStored(f, cell, raw)
+	if err != nil {
+		return err
+	}
+	// Auch Klartext nicht: wer die Schema-Version zurücksetzt, ließe sich sonst
+	// einen eigenen Wert verschlüsseln und binden.
+	if blob, _ := rawBytes(raw); d.opts.requireBound && len(blob) > 0 && (!encrypted || blob[0] == cipherUnbound) {
+		return ErrUnboundCiphertext
+	}
+	before := len(u.cols)
+	if !encrypted {
+		enc, err := encryptValue(d.opts.keys, plain, cell, f.column)
+		if err != nil {
+			return err
+		}
+		u.set(f.column, enc)
+	}
+	if f.lookup {
+		lk, err := lookupHash(d.opts.keys, string(plain))
+		if err != nil {
+			return err
+		}
+		lkBytes, _ := lk.([]byte)
+		if stored, _ := rawBytes(lookup); !bytes.Equal(lkBytes, stored) {
+			u.set(f.lookupColumn(), lk)
+		}
+	}
+	if len(u.cols) > before {
+		u.expect(f.column, raw)
+	}
+	return nil
+}
+
+// openStored liefert den Klartext eines gespeicherten Werts und ob er schon
+// Ciphertext ist.
+func (d *DB) openStored(f *field, cell cellRef, raw any) ([]byte, bool, error) {
+	blob, ok := rawBytes(raw)
+	if !ok {
+		return nil, false, fmt.Errorf("unerwarteter Typ %T", raw)
+	}
+	if !looksEncrypted(blob) {
+		return blob, false, nil
+	}
+	// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
+	// Als Klartext behandelt würde der Wert doppelt verschlüsselt.
+	plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
+	return plain, err == nil, err
 }

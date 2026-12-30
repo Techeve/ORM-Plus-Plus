@@ -132,7 +132,8 @@ func (d *DB) dropSealedMarks(ctx context.Context, st schemaState) error {
 // bleibt er stehen: die Zeile wird umgestellt, aber nicht gültig. Fehlt nur der
 // Schlüssel, meldet errNoMACKey die Zeile — ohne neuen Hash wäre sie verloren.
 func (d *DB) resealUpdate(ctx context.Context, tx Tx, m *model, u *rowUpdate) error {
-	rows, err := d.lockSealed(ctx, tx, m, fmt.Sprintf(" WHERE %q = ?", m.pk.column), []any{u.pk}, "")
+	where, args := d.rowWhere(m, u.rowKey)
+	rows, err := d.lockSealed(ctx, tx, m, where, args, "")
 	if err != nil {
 		return err
 	}
@@ -209,7 +210,7 @@ func (d *DB) SealExisting(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-// checkUniqueKeys: über den Primärschlüssel geblättert fiele ein doppelter durch.
+// checkUniqueKeys: ein doppelter Primärschlüssel ist ein Befund, dann wird nichts versiegelt.
 func (d *DB) checkUniqueKeys(ctx context.Context, m *model) error {
 	dups, err := queryStrings(ctx, d.q(), fmt.Sprintf("SELECT %[1]q FROM %[2]q GROUP BY %[1]q HAVING COUNT(*) > 1 LIMIT 1",
 		m.pk.column, m.table), nil)
@@ -222,43 +223,62 @@ func (d *DB) checkUniqueKeys(ctx context.Context, m *model) error {
 	return nil
 }
 
+// key ist die Stelle der Zeile; der Primärschlüssel bleibt roh, damit sich auch
+// hinter einem binär gespeicherten weiterblättern lässt.
+func (r *sealedRow) key(m *model) rowKey {
+	k := rowKey{pk: r.raws[m.pkPos], geo: r.geo}
+	if k.pk == nil {
+		k.pk = ""
+	}
+	if m.tenanted() {
+		k.tenant = r.cell.tenant
+	}
+	return k
+}
+
 // sealTable versiegelt die Zeilen neu, die pick auswählt.
 func (d *DB) sealTable(ctx context.Context, m *model, pick func(*sealedRow) bool) (total int64, err error) {
-	for last := ""; ; {
-		next, sealed, err := d.sealBatch(ctx, m, last, pick)
+	for after := (*rowKey)(nil); ; {
+		next, sealed, err := d.sealBatch(ctx, m, after, pick)
 		if err != nil {
 			return total, err
 		}
 		total += sealed
-		if next == "" {
+		if next == nil {
 			return total, nil
 		}
-		last = next
+		after = next
 	}
 }
 
-// sealBatch bearbeitet die Zeilen nach dem Schlüssel last in einer
-// Transaktion; next ist der letzte gelesene Schlüssel ("" am Ende).
-func (d *DB) sealBatch(ctx context.Context, m *model, last string, pick func(*sealedRow) bool) (next string, sealed int64, err error) {
-	where := fmt.Sprintf(" WHERE %q > ?", m.pk.column)
-	tail := fmt.Sprintf(" ORDER BY %q LIMIT %d", m.pk.column, integrityBatch)
+// sealBatch bearbeitet die Zeilen hinter after in einer Transaktion; next ist
+// die letzte gelesene (nil am Ende).
+func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, pick func(*sealedRow) bool) (next *rowKey, sealed int64, err error) {
+	where, args := m.pageWhere("", nil, after)
+	tail := m.pageTail(integrityBatch) + d.dial.forUpdate()
 	err = d.Tx(ctx, func(tx Tx) error {
-		next = "" // die Tx kann wiederholt werden
+		next = nil // die Tx kann wiederholt werden
 		var macs [][]any
-		rows, err := d.lockSealed(ctx, tx, m, where, []any{last}, tail)
+		// Doppelte Schlüssel stören nicht: geschrieben wird jede Zeile an ihrer Stelle.
+		rows, err := d.readSealed(ctx, tx.q(), m, where, args, tail)
 		if err != nil {
 			return err
 		}
 		for _, row := range rows {
-			next = row.cell.pk
-			if row.ambiguous || !pick(row) {
+			key := row.key(m)
+			next = &key
+			if row.cell.pk == "" || !pick(row) { // ohne Schlüssel gibt es keine Stelle
 				continue
 			}
 			mac, err := d.sealRow(m, row)
 			if err != nil {
-				return err
+				return fmt.Errorf("orm: Zeile %s: %w", row.cell.pk, err)
 			}
-			macs = append(macs, []any{mac, row.cell.pk})
+			values := []any{mac, key.pk, key.geo}
+			if m.tenanted() {
+				values = append(values, key.tenant)
+			}
+			macs = append(macs, values)
 		}
 		sealed = int64(len(macs))
 		return d.writeMACs(ctx, tx, m, macs)
@@ -266,17 +286,29 @@ func (d *DB) sealBatch(ctx context.Context, m *model, last string, pick func(*se
 	return next, sealed, err
 }
 
-// writeMACs setzt Hashes; jede Zeile ist (Hash, Primärschlüssel).
+// writeMACs setzt Hashes; jede Zeile ist der Hash, dann die Werte zu keyColumns.
 func (d *DB) writeMACs(ctx context.Context, tx Tx, m *model, macs [][]any) error {
 	if len(macs) == 0 {
 		return nil
 	}
+	columns := m.keyColumns()
+	conds := make([]string, len(columns))
 	if d.writesInBulk() {
-		_, err := tx.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q AS t SET %q = v.mac FROM %s AS v(mac, pk) WHERE t.%q = v.pk",
-			m.table, rowMACColumn, d.dial.unnest([]colKind{kBlob, kText}), m.pk.column), columnArrays(macs)...)
+		names := []string{"mac", "pk", "geo", "tenant"}[:len(columns)+1]
+		kinds := []colKind{kBlob, kText, kText, kText}[:len(columns)+1]
+		for i, c := range columns {
+			conds[i] = fmt.Sprintf("t.%q = v.%s", c, names[i+1])
+		}
+		_, err := tx.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q AS t SET %q = v.mac FROM %s AS v(%s) WHERE %s",
+			m.table, rowMACColumn, d.dial.unnest(kinds), strings.Join(names, ", "), strings.Join(conds, " AND ")),
+			columnArrays(macs)...)
 		return err
 	}
-	return execEach(ctx, tx, fmt.Sprintf("UPDATE %q SET %q = ? WHERE %q = ?", m.table, rowMACColumn, m.pk.column), macs)
+	for i, c := range columns {
+		conds[i] = fmt.Sprintf("%q = ?", c)
+	}
+	return execEach(ctx, tx, fmt.Sprintf("UPDATE %q SET %q = ? WHERE %s",
+		m.table, rowMACColumn, strings.Join(conds, " AND ")), macs)
 }
 
 // refreshSeals bringt am Ende einer Migration alle gültigen Hashes auf die

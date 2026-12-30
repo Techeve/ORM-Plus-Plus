@@ -1552,8 +1552,7 @@ func TestSiegelUmstellungOhneSchluessel(t *testing.T) {
 	if clean, err := db.bindTable(bg, m, 10); err != nil || clean {
 		t.Fatalf("bindTable ohne Schlüssel: %v %v", clean, err)
 	}
-	var u rowUpdate
-	u.pk = x.ID.String()
+	u := rowUpdate{rowKey: rowKey{pk: x.ID.String(), geo: "local", tenant: SingleTenant.String()}}
 	u.set("name", "y")
 	_, _, err := db.applyRowUpdates(bg, m, []rowUpdate{u}, func(_ Tx, cause error) error { return cause })
 	if !errors.Is(err, errSchluesselWeg) {
