@@ -630,6 +630,13 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 		`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, tid); err != nil {
 		return err
 	}
+	for _, m := range d.reg.ordered {
+		if m.tenanted() && m.kind == kindCRUD {
+			if err := unlinkSelfRefs(ctx, tx.q(), m, m.table, tid); err != nil {
+				return err
+			}
+		}
+	}
 	for _, tbl := range d.tenantTables() {
 		if _, err := tx.q().ExecContext(ctx,
 			fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
@@ -650,9 +657,27 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 		if !cr.oldM.tenanted() {
 			continue
 		}
+		if err := unlinkSelfRefs(ctx, tx.q(), cr.oldM, tbl, tid); err != nil {
+			return err
+		}
 		if _, err := tx.q().ExecContext(ctx,
 			fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s leeren: %w", tbl, err)
+		}
+	}
+	return nil
+}
+
+// unlinkSelfRefs löst die restrict-Verweise eines Models auf sich selbst:
+// SQLite prüft sie je gelöschter Zeile und nicht erst am Ende der Anweisung.
+func unlinkSelfRefs(ctx context.Context, q queryer, m *model, table, tenant string) error {
+	for _, f := range m.fields {
+		if f.ref != m || !f.nullable || f.refOn != odRestrict {
+			continue
+		}
+		if _, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET %q = NULL WHERE tenant_id = ?`,
+			table, f.column), tenant); err != nil {
+			return fmt.Errorf("orm: %s.%s lösen: %w", table, f.column, err)
 		}
 	}
 	return nil
