@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -144,5 +145,94 @@ func TestImportWartetAufAlteCaches(t *testing.T) {
 	mussOk(t, <-ende)
 	if !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("Schreiben auf der zweiten Instanz: %v, erwartet ErrImportIncomplete", err)
+	}
+}
+
+func ohneSchlusszeile(strom []byte) []byte {
+	return bytes.TrimSuffix(strom, []byte(`{"type":"end"}`+"\n"))
+}
+
+// Ein fehlerhafter Strom löscht nichts, gleich wo der Fehler steht.
+func TestImportPrueftVorDemLeeren(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	_, anderer := pruefTenant(t, db)
+	fremd := New[Ticket](db)
+	_, err := fremd.Append(anderer, TicketOpened{Title: "fremd"})
+	mussOk(t, err)
+	fremdTresor := &Vault{Name: "fremd", APIKey: "k"}
+	mussOk(t, Repo[Vault](db).Insert(anderer, fremdTresor))
+
+	tenant, ctx := pruefTenant(t, db)
+	mussOk(t, Repo[Vault](db).Insert(ctx, &Vault{Name: "behalten", APIKey: "k"}))
+	mussOk(t, db.Tenants().Archive(bg, tenant))
+
+	// Genug gute Sätze für mehrere Stapel vor dem Fehler.
+	var gut []satz
+	for range importBatch + 20 {
+		gut = append(gut, eroeffnet(db, NewID()))
+	}
+	mit := func(s satz) []byte { return sicherung(t, db, append(gut[:len(gut):len(gut)], s)...) }
+	ganz := sicherung(t, db, gut...)
+	fehlt := NewID()
+	faelle := map[string][]byte{
+		"kein JSON":               []byte("kaputt"),
+		"leer":                    nil,
+		"abgeschnitten":           ganz[:len(ganz)-40],
+		"ohne Schlusszeile":       ohneSchlusszeile(ganz),
+		"unlesbarer letzter Satz": mit(ereignisSatz(db, NewID(), 7, "ticket.closed", satz{})),
+		"fremde Aggregat-ID":      mit(eroeffnet(db, fremd.ID())),
+		"fremde Zeilen-ID":        mit(satz{"type": "row", "model": "Vault", "data": fremdTresor}),
+		"Verweis ins Leere":       mit(akteSatz(Akte{ID: NewID(), Tresor: &fehlt})),
+		"Selbstverweis ins Leere": mit(akteSatz(Akte{ID: NewID(), Eltern: &fehlt})),
+	}
+	for name, strom := range faelle {
+		for art, r := range map[string]io.Reader{
+			"spulbar":    bytes.NewReader(strom),
+			"nur lesbar": io.MultiReader(bytes.NewReader(strom)),
+		} {
+			if err := db.Tenants().Import(bg, tenant, r); err == nil {
+				t.Errorf("%s (%s): Import ohne Fehler", name, art)
+			}
+			info, err := db.Tenants().Get(bg, tenant)
+			mussOk(t, err)
+			if n := zaehle(t, db, "vault", tenant); n != 1 || info.Status != "archived" {
+				t.Fatalf("%s (%s): %d Zeilen, Status %q", name, art, n, info.Status)
+			}
+		}
+	}
+	mussOk(t, db.Tenants().Import(bg, tenant, io.MultiReader(bytes.NewReader(ganz))))
+	if zaehle(t, db, "vault", tenant) != 0 || zaehle(t, db, "ticket", tenant) != len(gut) {
+		t.Fatal("der gute Strom hat den Bestand nicht ersetzt")
+	}
+}
+
+// Die Zwischendatei hält den Strom nur verschlüsselt und ist danach weg.
+func TestZwischendateiNurVerschluesselt(t *testing.T) {
+	t.Parallel()
+	klartext := bytes.Repeat([]byte("sehr-geheim "), spoolBlock/4) // mehrere Blöcke
+	s, err := newSpool()
+	mussOk(t, err)
+	_, err = io.Copy(s, bytes.NewReader(klartext))
+	mussOk(t, err)
+	zurueck, err := s.replay()
+	mussOk(t, err)
+
+	platte, err := os.ReadFile(s.file.Name())
+	mussOk(t, err)
+	info, err := os.Stat(s.file.Name())
+	mussOk(t, err)
+	if bytes.Contains(platte, []byte("geheim")) || info.Mode().Perm() != 0o600 {
+		t.Fatalf("Zwischendatei lesbar: %v", info.Mode())
+	}
+	gelesen, err := io.ReadAll(zurueck)
+	mussOk(t, err)
+	if !bytes.Equal(gelesen, klartext) {
+		t.Fatalf("%d statt %d Byte zurück", len(gelesen), len(klartext))
+	}
+	s.remove()
+	if _, err := os.Stat(s.file.Name()); !os.IsNotExist(err) {
+		t.Fatalf("Zwischendatei bleibt liegen: %v", err)
 	}
 }

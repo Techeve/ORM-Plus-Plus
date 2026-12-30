@@ -22,6 +22,10 @@ import (
 // Laufen weitere Instanzen, wartet der Import vor dem Leeren, bis deren
 // Tenant-Cache verfallen ist. Ein Archive während des Imports bleibt gültig.
 //
+// Hält der Tenant Daten, wird vor dem Leeren der ganze Strom geprüft. Ein
+// io.ReadSeeker wird dafür zweimal gelesen, sonst wandert der Strom
+// verschlüsselt in eine Zwischendatei (os.TempDir).
+//
 // Der Zielzustand des Tenants entscheidet über den Einstieg:
 //
 //   - active und leer   → Import
@@ -113,7 +117,8 @@ func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportO
 	return j, nil
 }
 
-// replace markiert den Tenant, leert ihn und schreibt den Strom hinein.
+// replace markiert den Tenant, leert ihn und schreibt den Strom hinein. Hält
+// der Tenant Daten, muss vorher der ganze Strom bestehen.
 func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 	info, err := j.t.Get(ctx, j.id)
 	if err != nil {
@@ -125,6 +130,14 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 	}
 	if info.Status == "active" && hasData != "" {
 		return errNotEmpty(hasData)
+	}
+	if hasData != "" {
+		replay, done, err := checkThenReplay(r, func(r io.Reader) error { return j.checkStream(ctx, r) })
+		if err != nil {
+			return err
+		}
+		defer done()
+		r = replay
 	}
 	j.previous = info.Status
 	if err := j.mark(ctx); err != nil {

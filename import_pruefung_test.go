@@ -321,14 +321,23 @@ func TestImportVerwaisteVerweise(t *testing.T) {
 		t.Fatalf("ES-Ziel: %d Akten, Meldung %q", n, meldungen)
 	}
 
+	// Auch die Prüfung vor dem Leeren lässt ihn durch.
+	mussOk(t, db.Tenants().Archive(bg, ziel))
+	mussOk(t, importiereEU(ziel, akteSatz(Akte{ID: NewID(), Vorgang: &fehlt})))
+	if n := zaehle(t, db, "akte", ziel); n != 1 {
+		t.Fatalf("gefüllter Tenant: %d Akten", n)
+	}
+
 	// Auf CRUD-Ziele liegt ein Fremdschlüssel, außer sie sind partitioniert.
 	partitioniert := db.partModel(db.reg.byName["Vault"])
 	for feld, zeile := range map[string]Akte{
 		"Akte.Tresor": {ID: NewID(), Tresor: &fehlt},
 		"Akte.Eltern": {ID: NewID(), Eltern: &fehlt},
 	} {
+		ziel, ctx := pruefTenant(t, db)
+		mussOk(t, Repo[Akte](db).Insert(WithGeo(ctx, "eu"), &Akte{}))
+		mussOk(t, db.Tenants().Archive(bg, ziel))
 		meldungen.Reset()
-		ziel, _ := pruefTenant(t, db)
 		err := importiereEU(ziel, akteSatz(zeile))
 		gemeldet := strings.Contains(meldungen.String(), feld+":1")
 		if partitioniert && (err != nil || !gemeldet) {

@@ -3,9 +3,98 @@ package orm
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 )
+
+// checkStream prüft den ganzen Strom und was der Bestand anderer Tenants dagegen
+// hat, ohne zu schreiben: erst danach darf gelöscht werden.
+func (j *importJob) checkStream(ctx context.Context, r io.Reader) error {
+	seen := map[string]bool{} // Model/ID aller Zeilen und Aggregate des Stroms
+	var selfs []selfLink
+	err := j.stream(r).batches(func(p *pending) error {
+		links, err := j.checkBatch(ctx, p, seen)
+		selfs = append(selfs, links...)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	unseen := map[*model][]rowRef{}
+	for _, l := range selfs {
+		if !seen[l.m.name+"/"+l.target] {
+			unseen[l.m] = append(unseen[l.m], rowRef{f: l.f, target: l.target})
+		}
+	}
+	return j.judgeUnseen(ctx, unseen)
+}
+
+// judgeUnseen beurteilt Ziele, die der Strom nicht enthält.
+func (j *importJob) judgeUnseen(ctx context.Context, unseen map[*model][]rowRef) error {
+	for m, refs := range unseen {
+		if err := j.judgeMissing(ctx, j.t.d.qr(), m, refs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkBatch liefert die Selbstverweise des Stapels; sie sind erst am Ende prüfbar.
+func (j *importJob) checkBatch(ctx context.Context, p *pending, seen map[string]bool) ([]selfLink, error) {
+	d := j.t.d
+	if err := j.checkAggregateOwners(ctx, d.qr(), p); err != nil {
+		return nil, err
+	}
+	if err := j.checkRowOwners(ctx, d.qr(), p.rows); err != nil {
+		return nil, err
+	}
+	for _, e := range p.events {
+		seen[e.m.name+"/"+e.aggID] = true
+	}
+	var selfs []selfLink
+	free := map[*model]*refBatch{} // TenantFree-Ziele stehen nur in der Datenbank
+	unseen := map[*model][]rowRef{}
+	for _, row := range p.rows {
+		for _, ref := range row.refs() {
+			switch {
+			case ref.f.ref == row.m:
+			case !ref.f.ref.tenanted():
+				j.refBatch(free, row.m).add(row.m, ref.f, ref.target)
+			case !seen[ref.f.ref.name+"/"+ref.target]:
+				unseen[row.m] = append(unseen[row.m], ref)
+			}
+		}
+		selfs = append(selfs, row.takeSelfLinks()...)
+		seen[row.m.name+"/"+row.pk()] = true
+	}
+	if err := j.judgeUnseen(ctx, unseen); err != nil {
+		return nil, err
+	}
+	_, err := j.lookupRefs(ctx, d, free)
+	return selfs, err
+}
+
+// checkRowOwners: ohne Partitionen gilt der Schlüssel über alle Tenants, das
+// Einfügen scheiterte erst nach dem Leeren.
+func (j *importJob) checkRowOwners(ctx context.Context, q queryer, rows []pendingRow) error {
+	ids := map[*model][]string{}
+	for _, row := range rows {
+		if !j.t.d.partModel(row.m) {
+			ids[row.m] = append(ids[row.m], row.pk())
+		}
+	}
+	for m, list := range ids {
+		found, err := foreignID(ctx, q, m.table, m.pkColumn(), j.id, list)
+		if err != nil {
+			return err
+		}
+		if found != "" {
+			return fmt.Errorf("orm: Import: %s %s gehört einem anderen Tenant: %w", m.name, found, ErrUniqueConflict)
+		}
+	}
+	return nil
+}
 
 // foreignID liefert eine der ids, die in der Tabelle schon einem anderen Tenant
 // gehört ("" = keine). Gesucht wird über alle Regionen.
@@ -160,14 +249,14 @@ func (j *importJob) judgeMissing(ctx context.Context, q queryer, m *model, missi
 }
 
 // lookupRefs schlägt die Ziele nach und liefert die hingenommenen ohne Ziel.
-func (j *importJob) lookupRefs(ctx context.Context, tx Tx, batches map[*model]*refBatch) (map[rowRef]bool, error) {
+func (j *importJob) lookupRefs(ctx context.Context, h Handle, batches map[*model]*refBatch) (map[rowRef]bool, error) {
 	orphans := map[rowRef]bool{}
 	for m, b := range batches {
-		missing, err := b.missing(j.refContext(ctx), tx, m, j.id)
+		missing, err := b.missing(j.refContext(ctx), h, m, j.id)
 		if err != nil {
 			return nil, err
 		}
-		if err := j.judgeMissing(ctx, tx.q(), m, missing); err != nil {
+		if err := j.judgeMissing(ctx, readQ(h), m, missing); err != nil {
 			return nil, err
 		}
 		for _, ref := range missing {
