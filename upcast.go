@@ -54,11 +54,8 @@ func (d *DB) decodePayload(m *model, full string, data []byte) (any, *eventDecl,
 		return nil, nil, fmt.Errorf("orm: Event %q liegt in v%d vor, deklariert ist nur v%d", name, v, decl.version)
 	}
 	if v == decl.version {
-		inst := reflect.New(decl.goType)
-		if err := json.Unmarshal(data, inst.Interface()); err != nil {
-			return nil, nil, fmt.Errorf("orm: Payload %s dekodieren: %w", name, err)
-		}
-		return inst.Elem().Interface(), decl, nil
+		cur, err := decodeCurrent(decl, data)
+		return cur, decl, err
 	}
 	first, ok := d.upcasters[name][v]
 	if !ok {
@@ -81,6 +78,15 @@ func (d *DB) decodePayload(m *model, full string, data []byte) (any, *eventDecl,
 		cur = next
 	}
 	return cur, decl, nil
+}
+
+// decodeCurrent dekodiert einen Payload in der deklarierten Version.
+func decodeCurrent(decl *eventDecl, data []byte) (any, error) {
+	inst := reflect.New(decl.goType)
+	if err := json.Unmarshal(data, inst.Interface()); err != nil {
+		return nil, fmt.Errorf("orm: Payload %s dekodieren: %w", decl.name, err)
+	}
+	return inst.Elem().Interface(), nil
 }
 
 // Upcaster hängen nur am Ereignisnamen: Eine zweite Registrierung ersetzte die

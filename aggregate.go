@@ -500,7 +500,12 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
-		sts[i] = stagedEvent{decl: decl, payload: p, data: data, eventID: NewID().String()}
+		// Apply bekommt, was auch das Falten später liest.
+		stored, err := decodeCurrent(decl, data)
+		if err != nil {
+			return nil, err
+		}
+		sts[i] = stagedEvent{decl: decl, payload: stored, data: data, eventID: NewID().String()}
 	}
 	return sts, nil
 }
