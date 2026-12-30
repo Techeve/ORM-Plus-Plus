@@ -355,16 +355,14 @@ func (d *DB) VerifyIntegrity(ctx context.Context) ([]IntegrityFinding, error) {
 	return findings, nil
 }
 
+// verifyTable blättert über (pk, geo): auch doppelte Schlüssel werden gesehen.
 func (d *DB) verifyTable(ctx context.Context, m *model) ([]IntegrityFinding, error) {
-	// Geblättert über (pk, geo): auch doppelte Schlüssel werden gesehen. Der
-	// erste Stapel hat keine Bedingung, sonst entginge ein leerer Schlüssel.
-	next := fmt.Sprintf(" WHERE (%[1]q > ? OR %[1]q = ? AND geo > ?)", m.pk.column)
-	tail := fmt.Sprintf(" ORDER BY %q, geo LIMIT %d", m.pk.column, integrityBatch)
 	var findings []IntegrityFinding
 	var previous *sealedRow
-	where, args := "", []any(nil)
+	var after *rowKey
 	for {
-		rows, err := d.readSealed(ctx, d.qr(), m, where, args, tail)
+		where, args := m.pageWhere("", nil, after)
+		rows, err := d.readSealed(ctx, d.qr(), m, where, args, m.pageTail(integrityBatch))
 		if err != nil {
 			return nil, err
 		}
@@ -381,8 +379,29 @@ func (d *DB) verifyTable(ctx context.Context, m *model) ([]IntegrityFinding, err
 			previous = row
 		}
 		if len(rows) < integrityBatch {
-			return findings, nil
+			stray, err := d.strayTenants(ctx, m)
+			return append(findings, stray...), err
 		}
-		where, args = next, []any{previous.cell.pk, previous.cell.pk, previous.geo}
+		key := previous.key(m)
+		after = &key
 	}
+}
+
+// strayTenants: Eine Zeile, deren tenant_id kein Text ist, findet kein Tenant
+// mehr, obwohl ihr Hash passt.
+func (d *DB) strayTenants(ctx context.Context, m *model) ([]IntegrityFinding, error) {
+	// Nur SQLite lässt in einer Text-Spalte andere Speicherklassen zu.
+	if !m.tenanted() || d.dial.name() != "sqlite" {
+		return nil, nil
+	}
+	rows, err := queryRaw(ctx, d.qr(), fmt.Sprintf(
+		"SELECT %q, tenant_id FROM %q WHERE typeof(tenant_id) <> 'text'", m.pk.column, m.table), nil, 2)
+	var findings []IntegrityFinding
+	for _, row := range rows {
+		pk, _ := rawString(row[0])
+		tenant, _ := rawString(row[1])
+		findings = append(findings, IntegrityFinding{Model: m.name, Tenant: tenant, ID: pk,
+			Err: integrityError(m, pk, "Feld tenant_id verändert")})
+	}
+	return findings, err
 }
