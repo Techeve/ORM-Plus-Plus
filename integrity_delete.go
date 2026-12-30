@@ -10,15 +10,13 @@ import (
 // Ein nativer Fremdschlüssel mit SET NULL änderte Verified-Zeilen ohne neuen
 // Hash. Deshalb leert ORM++ diese Verweise vor dem Löschen selbst.
 
-// deleteTx führt ein Löschen in einer Transaktion aus. Fasst es versiegelte
-// Zeilen an, nimmt ein Fehler auch in einer Tx der Anwendung alles zurück.
-func deleteTx(ctx context.Context, h Handle, m *model, del func(Handle) error) error {
-	return inTransaction(ctx, h, func(h Handle) error {
-		if !m.sealedRefs {
-			return del(h)
-		}
-		return atomically(ctx, h, func() error { return del(h) })
-	})
+// allOrNothing führt fn auf einer Transaktion aus. Scheitert fn, bleibt davon
+// nichts stehen, auch in einer Tx der Anwendung.
+func allOrNothing(ctx context.Context, h Handle, fn func(Handle) error) error {
+	if !h.inTx() {
+		return inTransaction(ctx, h, fn)
+	}
+	return atomically(ctx, h, func() error { return fn(h) })
 }
 
 // lockRows sperrt die zu löschenden Zeilen — das hält neue Kinder fern — und

@@ -617,7 +617,7 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
 	if r.m.sealedRefs || d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
-		return deleteTx(ctx, r.h, r.m, del)
+		return allOrNothing(ctx, r.h, del)
 	}
 	return del(r.h)
 }

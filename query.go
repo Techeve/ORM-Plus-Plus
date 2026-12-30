@@ -871,7 +871,7 @@ func (q *queryBuilder[T]) deleteWithRefs(where string, args []any) (deleted int6
 	if err != nil {
 		return 0, err
 	}
-	err = deleteTx(q.ctx, q.r.h, m, func(h Handle) error {
+	err = allOrNothing(q.ctx, q.r.h, func(h Handle) error {
 		deleted = 0 // die Tx kann wiederholt werden
 		var ids []string
 		var err error
