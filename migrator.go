@@ -189,6 +189,11 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 		return err
 	}
 	for _, vs := range pending {
+		if len(vs.replaces) > 0 {
+			if err := d.ensureQueueIndex(ctx); err != nil {
+				return err
+			}
+		}
 		for _, cr := range vs.replaces {
 			if err := d.createDualWriteTriggers(ctx, cr); err != nil {
 				return err

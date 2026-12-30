@@ -47,7 +47,9 @@ func (d *DB) replaces() map[string]*compiledReplace {
 	return d.activeReplace
 }
 
-// ensureQueueIndex hält die Suche nach Zurückgestelltem kurz, auch bei langer Warteschlange.
+// ensureQueueIndex hält die Suche nach Zurückgestelltem kurz, auch bei langer
+// Warteschlange. Nur vor einem ReplaceModel: Auf YugabyteDB wartet das Anlegen
+// eines Index auf alle Knoten, das soll keinen gewöhnlichen Start aufhalten.
 func (d *DB) ensureQueueIndex(ctx context.Context) error {
 	have, err := d.dial.indexes(d.q())
 	if _, ok := have[queueIndex]; ok || err != nil {

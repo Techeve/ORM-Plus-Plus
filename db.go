@@ -956,8 +956,5 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}
-	if err := d.ensureQueueIndex(ctx); err != nil {
-		return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
-	}
 	return nil
 }
