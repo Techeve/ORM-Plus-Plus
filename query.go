@@ -313,35 +313,40 @@ func inSQL(col string, vals []any) (string, []any) {
 func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error) {
 	d := q.r.h.db()
 	col := f.lookupColumn()
+	tenant, _ := tenantFrom(q.ctx)
+	cell := q.r.m.cell(tenant, "")
 	switch c.op {
 	case "cmp":
 		if c.cmp != "=" && c.cmp != "<>" {
 			return "", nil, fmt.Errorf("orm: %s.%s ist encrypted,lookup — nur Gleichheit (Eq/Ne/In), nicht %q",
 				q.r.m.name, f.name, c.cmp)
 		}
-		v, err := lookupQueryValue(d, q.r.m, f, c.value)
+		values, err := lookupQueryValues(d, q.r.m, cell, f, c.value)
 		if err != nil {
 			return "", nil, err
 		}
-		if v == nil {
+		if len(values) == 0 {
 			// Leerer Klartext liegt als NULL im Index — Gleichheit über IS NULL.
 			if c.cmp == "=" {
 				return fmt.Sprintf("%q IS NULL", col), nil, nil
 			}
 			return fmt.Sprintf("%q IS NOT NULL", col), nil, nil
 		}
-		return fmt.Sprintf("%q %s ?", col, c.cmp), []any{v}, nil
+		return matchSQL(col, c.cmp, values), values, nil
 	case "in":
 		if len(c.values) == 0 {
 			return "1 = 0", nil, nil
 		}
-		vals := make([]any, len(c.values))
-		for i, raw := range c.values {
-			v, err := lookupQueryValue(d, q.r.m, f, raw)
+		var vals []any
+		for _, raw := range c.values {
+			values, err := lookupQueryValues(d, q.r.m, cell, f, raw)
 			if err != nil {
 				return "", nil, err
 			}
-			vals[i] = v
+			if len(values) == 0 {
+				values = []any{nil}
+			}
+			vals = append(vals, values...)
 		}
 		expr, args := inSQL(col, vals)
 		return expr, args, nil
@@ -425,7 +430,7 @@ func (q *queryBuilder[T]) open() (*sql.Rows, func(*sql.Rows) (*T, error), error)
 		return nil, nil, err
 	}
 	m := q.r.m
-	probes, err := lookupProbes(q.r.h.db(), m, q.conds)
+	probes, err := q.probes()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -438,6 +443,11 @@ func (q *queryBuilder[T]) open() (*sql.Rows, func(*sql.Rows) (*T, error), error)
 		return nil, nil, err
 	}
 	return rows, q.rowReader(probes), nil
+}
+
+func (q *queryBuilder[T]) probes() ([]*lookupProbe, error) {
+	tenant, _ := tenantFrom(q.ctx)
+	return lookupProbes(q.r.h.db(), q.r.m, q.r.m.cell(tenant, ""), q.conds)
 }
 
 func (q *queryBuilder[T]) rowReader(probes []*lookupProbe) func(*sql.Rows) (*T, error) {
@@ -596,7 +606,7 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 // checked führt eine Massenänderung aus. Filtert sie nach Suchfeldern, liest und
 // prüft sie ihre Treffer vorher, in derselben Transaktion.
 func (q *queryBuilder[T]) checked(where string, args []any, change func(*queryBuilder[T]) (int64, error)) (int64, error) {
-	probes, err := lookupProbes(q.r.h.db(), q.r.m, q.conds)
+	probes, err := q.probes()
 	if err != nil {
 		return 0, err
 	}
@@ -646,6 +656,24 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 			parts = append(parts, setPart{columns: []string{f.column}, values: []any{nowUTC().Format(timeFormat)}})
 		}
 	}
+	var rules [][]*field
+	if q.r.h.db().searchesBoth(q.r.m) {
+		rules = q.r.m.lookupRules(fields)
+	}
+	if len(rules) == 0 {
+		return q.writeSet(parts, fields, sets, where, args, encrypted)
+	}
+	return q.inTx(func(q *queryBuilder[T]) (int64, error) {
+		if err := q.checkSetUniques(rules, fields, sets, parts, where, args); err != nil {
+			return 0, err
+		}
+		return q.writeSet(parts, fields, sets, where, args, encrypted)
+	})
+}
+
+// writeSet schreibt die kodierten Zuweisungen auf dem Weg, den das Model braucht.
+func (q *queryBuilder[T]) writeSet(parts []setPart, fields []*field, sets []Assignment, where string, args []any,
+	encrypted bool) (int64, error) {
 	switch {
 	case q.r.m.opts.verified:
 		return q.updateSealed(parts, fields, sets, where, args)
@@ -785,7 +813,7 @@ func (q *queryBuilder[T]) encryptedAssignment(f *field, cell cellRef, v reflect.
 		return setPart{columns: []string{f.column}, values: []any{stored}}, nil
 	}
 	if v.IsValid() {
-		if index, err = encodeLookup(d, f, v); err != nil {
+		if index, err = encodeLookup(d, cell, f, v); err != nil {
 			return setPart{}, err
 		}
 	}

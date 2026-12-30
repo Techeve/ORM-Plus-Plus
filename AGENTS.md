@@ -77,6 +77,8 @@ DB-Details.
 | `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `encrypt.go`, `encrypt_open.go`, `lookup.go` | `EncryptFields` (Klartext nur, solange die Umstellung der Spalte läuft); Blind-Index der `lookup`-Felder |
+| `lookup_key.go`, `lookup_convert.go` | Indexschlüssel der `lookup`-Felder (`ormpp_lookup_key`, verpackt mit dem Hauptschlüssel), Format im Instanzregister, Umstellung alter Suchwerte |
+| `unique.go` | Eindeutigkeit, die die Engine selbst prüft: über Regionen und während der Umstellung der Suchwerte |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
 | `fill_empty.go` | Leere Zellen nachträglich ergänzter `encrypted`-Spalten füllen; mit `RequireBound` danach ablehnen |
 | `rowkey.go` | Stelle einer Zeile (PK, Geo, Tenant) für Umstellungen, Blättern |

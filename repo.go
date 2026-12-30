@@ -31,9 +31,10 @@ func Repo[T any](h Handle) Repository[T] {
 }
 
 type repo[T any] struct {
-	h    Handle
-	m    *model
-	refs *refBatch // gesetzt: Verweise sammeln statt einzeln prüfen (InsertMany)
+	h     Handle
+	m     *model
+	refs  *refBatch   // gesetzt: Verweise sammeln statt einzeln prüfen (InsertMany)
+	batch batchValues // gesetzt: eindeutige Werte des Stapels (InsertMany)
 }
 
 // scope löst Tenant und Geo aus dem Context auf (fail-closed).
@@ -124,7 +125,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 		vals = append(vals, v)
 	}
 	for _, f := range r.m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
+		v, err := encodeLookup(d, cell, f, rv.FieldByIndex(f.index))
 		if err != nil {
 			return nil, err
 		}
@@ -235,84 +236,6 @@ func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error
 	return constraintErr(err, ErrInvalidReference)
 }
 
-// checkUniques prüft Unique-Constraints engine-seitig: im Heimat-Kontext in
-// der Heimatregion, sonst über alle Regionen.
-// Nötig auf Geo-Modellen: der physische Unique-Index partitionierter
-// Tabellen enthält den Partitionsschlüssel und gilt damit nur pro Geo.
-// Läuft topologie-, nicht backend-abhängig. Auf SQLite lehnt der gemeinsame
-// Index Dubletten zusätzlich über alle Regionen ab.
-func (r *repo[T]) checkUniques(ctx context.Context, e *T, tenant ID) error {
-	d := r.h.db()
-	if !d.geoEngine(r.m) {
-		return nil
-	}
-	rv := reflect.ValueOf(e).Elem()
-	self := rv.FieldByIndex(r.m.pk.index).Interface().(ID)
-
-	var sets [][]*field
-	for _, f := range r.m.fields {
-		if f.unique {
-			sets = append(sets, []*field{f})
-		}
-	}
-	for _, names := range r.m.opts.uniques {
-		set := make([]*field, len(names))
-		for i, n := range names {
-			set[i] = r.m.fieldByName(n)
-		}
-		sets = append(sets, set)
-	}
-
-check:
-	for _, set := range sets {
-		conds := make([]string, 0, len(set)+2)
-		args := make([]any, 0, len(set)+2)
-		for _, f := range set {
-			// Lookup-Felder vergleichen über die deterministische
-			// Index-Spalte — der Ciphertext selbst ist nie gleich.
-			col, v := f.column, any(nil)
-			var err error
-			if f.lookup {
-				col = f.lookupColumn()
-				v, err = encodeLookup(d, f, rv.FieldByIndex(f.index))
-			} else {
-				v, err = encodeField(d, f, r.m.cell(tenant, self.String()), rv.FieldByIndex(f.index))
-			}
-			if err != nil {
-				return err
-			}
-			if v == nil {
-				continue check // NULL kollidiert per SQL-Semantik nie
-			}
-			conds = append(conds, fmt.Sprintf("%q = ?", col))
-			args = append(args, v)
-		}
-		if r.m.tenanted() {
-			conds = append(conds, `"tenant_id" = ?`)
-			args = append(args, tenant.String())
-		}
-		conds = append(conds, fmt.Sprintf("%q <> ?", r.m.pk.column))
-		args = append(args, self.String())
-
-		query, args := d.scopeToHome(ctx, r.m, fmt.Sprintf(
-			"SELECT 1 FROM %q WHERE %s", r.m.table, strings.Join(conds, " AND ")), args)
-		var one int
-		err := readQ(r.h).QueryRowContext(ctx, query, args...).Scan(&one)
-		switch err {
-		case sql.ErrNoRows:
-		case nil:
-			names := make([]string, len(set))
-			for i, f := range set {
-				names[i] = f.name
-			}
-			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, strings.Join(names, ", "))
-		default:
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	tenant, err := r.tenantScope(ctx)
 	if err != nil {
@@ -400,7 +323,7 @@ func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 		vals = append(vals, v)
 	}
 	for _, f := range r.m.updateLookups {
-		v, err := encodeLookup(r.h.db(), f, rv.FieldByIndex(f.index))
+		v, err := encodeLookup(r.h.db(), cell, f, rv.FieldByIndex(f.index))
 		if err != nil {
 			return err
 		}

@@ -145,7 +145,7 @@ func TestSuchindexAenderungMitPassendemWert(t *testing.T) {
 	}
 }
 
-// Nach einem Schlüsselwechsel erreicht man alte Zeilen nur noch ohne ihren Index.
+// Ein Schlüsselwechsel ändert nichts daran, welche Bedingungen eine Zeile treffen.
 func TestSuchindexNachSchluesselwechsel(t *testing.T) {
 	t.Parallel()
 	keys := map[string][]byte{"k1": testKey(1), "k2": testKey(2)}
@@ -156,10 +156,11 @@ func TestSuchindexNachSchluesselwechsel(t *testing.T) {
 	db, ctx := kontaktDB(t, store, rotatingKeys{current: "k2", keys: keys})
 
 	for name, c := range map[string]Cond{
-		"Ne":      Ne("Email", "a@example.org"),
-		"Not Eq":  Not(Eq("Email", "a@example.org")),
-		"Not In":  Not(In("Email", "a@example.org", "b@example.org")),
-		"Or Name": Or(Eq("Email", "a@example.org"), Eq("Name", "a")),
+		"Eq":       Eq("Email", "a@example.org"),
+		"Not Ne":   Not(Ne("Email", "a@example.org")),
+		"In":       In("Email", "a@example.org", "b@example.org"),
+		"Ne fremd": Ne("Email", "b@example.org"),
+		"Or Name":  Or(Eq("Email", "b@example.org"), Eq("Name", "a")),
 	} {
 		if got := kontaktNamen(t, db, ctx, c); !slices.Equal(got, []string{"a"}) {
 			t.Errorf("%s: %q", name, got)
@@ -168,7 +169,19 @@ func TestSuchindexNachSchluesselwechsel(t *testing.T) {
 			t.Errorf("%s UpdateSet: %d %v", name, n, err)
 		}
 	}
-	if n, err := Query[Kontakt](db, ctx).Where(Ne("Email", "a@example.org")).Delete(); err != nil || n != 1 {
+	for name, c := range map[string]Cond{
+		"Ne":     Ne("Email", "a@example.org"),
+		"Not Eq": Not(Eq("Email", "a@example.org")),
+		"Not In": Not(In("Email", "a@example.org", "b@example.org")),
+	} {
+		if got := kontaktNamen(t, db, ctx, c); got != nil {
+			t.Errorf("%s: %q", name, got)
+		}
+		if n, err := Query[Kontakt](db, ctx).Where(c).Delete(); err != nil || n != 0 {
+			t.Errorf("%s Delete: %d %v", name, n, err)
+		}
+	}
+	if n, err := Query[Kontakt](db, ctx).Where(Eq("Email", "a@example.org")).Delete(); err != nil || n != 1 {
 		t.Errorf("Delete: %d %v", n, err)
 	}
 }

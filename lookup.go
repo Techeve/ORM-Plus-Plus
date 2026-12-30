@@ -3,6 +3,7 @@ package orm
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"reflect"
 	"slices"
@@ -16,17 +17,25 @@ import (
 // erzeugen aber gleiche Indizes (das ist der bewusste Trade-off eines
 // Blind-Index: Gleichheits-Muster sind sichtbar, Werte nicht).
 //
-// Der Index-Schlüssel wird per HKDF-SHA-256 mit fester Ableitungs-Kennung
-// aus dem AKTUELLEN Hauptschlüssel abgeleitet. Bei Schlüsselrotation gilt
-// die Lazy-Strategie der Ciphertexte: Bestandszeilen behalten ihren alten
-// Index, bis sie neu geschrieben werden — bis dahin findet eine
-// Gleichheits-Query (die mit dem aktuellen Schlüssel hasht) sie nicht.
-// tenants.Import berechnet Indizes grundsätzlich neu (abgeleitete Daten).
+// Gerechnet wird mit einem eigenen Indexschlüssel (lookup_key.go), sodass ein
+// Wechsel des Hauptschlüssels nichts ändert, und über Tabelle, Spalte und
+// Tenant, sodass gleiche Werte an verschiedenen Stellen verschieden aussehen.
+//
+// Ältere Versionen leiteten den Schlüssel aus dem Hauptschlüssel ab. Bis der
+// Bestand umgestellt ist (lookup_convert.go), wird in beiden Formaten gesucht.
 
 const lookupSuffix = "_lookup"
 
-// lookupInfo ist die feste HKDF-Ableitungs-Kennung des Index-Schlüssels.
+// lookupInfo ist die HKDF-Ableitungs-Kennung des alten Index-Schlüssels.
 const lookupInfo = "ormpp-lookup-index-v1"
+
+// Ein Suchwert mit eigenem Indexschlüssel trägt eine Kennung vor dem HMAC; der
+// alte ist nur der HMAC, also ein Byte kürzer.
+const (
+	keyedIndexVersion = 0x02
+	legacyIndexSize   = sha256.Size
+	keyedIndexSize    = 1 + sha256.Size
+)
 
 func (f *field) lookupColumn() string { return f.column + lookupSuffix }
 
@@ -45,46 +54,105 @@ func deriveKey(key []byte, info string) []byte {
 	return expand.Sum(nil)
 }
 
-// lookupIndexKey leitet den Index-Schlüssel aus dem aktuellen
-// Hauptschlüssel ab, mit lookupInfo als Ableitungs-Kennung.
-func lookupIndexKey(p KeyProvider) ([]byte, error) {
-	if p == nil {
-		return nil, fmt.Errorf("orm: lookup-Feld ohne Encryption-Provider")
+// keyedIndex ist der Suchwert im neuen Format.
+func (d *DB) keyedIndex(cell cellRef, column, norm string) ([]byte, error) {
+	key := d.lookup.key.Load()
+	if key == nil {
+		return nil, fmt.Errorf("orm: Indexschlüssel nicht geladen — zuerst Migrate aufrufen")
 	}
-	_, key, err := p.CurrentKey()
+	mac := hmac.New(sha256.New, *key)
+	var in []byte
+	for _, part := range []string{cell.table, column, cell.tenant, norm} {
+		in = binary.BigEndian.AppendUint32(in, uint32(len(part)))
+		in = append(in, part...)
+	}
+	mac.Write(in)
+	return mac.Sum([]byte{keyedIndexVersion}), nil
+}
+
+// legacyKey leitet den alten Index-Schlüssel aus dem aktuellen Hauptschlüssel
+// ab und merkt ihn: Nach einem Wechsel im Betrieb bleibt Bestand auffindbar.
+func (d *DB) legacyKey() ([]byte, error) {
+	_, master, err := d.opts.keys.CurrentKey()
 	if err != nil {
 		return nil, err
 	}
-	return deriveKey(key, lookupInfo), nil
+	if key, ok := d.lookup.legacy.Load(string(master)); ok {
+		return key.([]byte), nil
+	}
+	key, _ := d.lookup.legacy.LoadOrStore(string(master), deriveKey(master, lookupInfo))
+	return key.([]byte), nil
 }
 
-// lookupHash berechnet den Index-Wert eines Klartexts. Leere (normalisierte)
-// Werte liefern nil — die Index-Spalte wird NULL und kollidiert per
-// SQL-Semantik nie (wie ein leeres unique-Feld).
-func lookupHash(p KeyProvider, plain string) (any, error) {
+func legacyIndex(key []byte, norm string) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(norm))
+	return mac.Sum(nil)
+}
+
+// lookupValue ist der Suchwert, den diese Instanz für cell schreibt. Leere
+// (normalisierte) Werte liefern nil — die Index-Spalte wird NULL und kollidiert
+// per SQL-Semantik nie (wie ein leeres unique-Feld).
+func (d *DB) lookupValue(cell cellRef, f *field, plain string) (any, error) {
 	norm := normalizeLookup(plain)
 	if norm == "" {
 		return nil, nil
 	}
-	key, err := lookupIndexKey(p)
+	if d.format.Load() >= formatWritesLookupKey {
+		return d.keyedIndex(cell, f.column, norm)
+	}
+	key, err := d.legacyKey()
 	if err != nil {
 		return nil, err
 	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(norm))
-	return mac.Sum(nil), nil
+	return legacyIndex(key, norm), nil
+}
+
+// searchesBoth: Solange der Bestand nicht umgestellt ist oder eine ältere
+// Instanz lebt, kann ein Wert in beiden Formaten vorliegen.
+func (d *DB) searchesBoth(m *model) bool {
+	if len(m.lookups) == 0 {
+		return false
+	}
+	_, settled := d.lookup.settled.Load(m)
+	return !settled || d.format.Load() < formatWritesLookupKey
+}
+
+// searchValues sind die Werte, unter denen plain in der Index-Spalte liegen
+// kann: zuerst immer der neue. Leer bei leerem Wert.
+func (d *DB) searchValues(m *model, cell cellRef, f *field, plain string) ([]any, error) {
+	norm := normalizeLookup(plain)
+	if norm == "" {
+		return nil, nil
+	}
+	keyed, err := d.keyedIndex(cell, f.column, norm)
+	if err != nil {
+		return nil, err
+	}
+	values := []any{keyed}
+	if !d.searchesBoth(m) {
+		return values, nil
+	}
+	if _, err := d.legacyKey(); err != nil {
+		return nil, err
+	}
+	d.lookup.legacy.Range(func(_, key any) bool {
+		values = append(values, legacyIndex(key.([]byte), norm))
+		return true
+	})
+	return values, nil
 }
 
 // encodeLookup erzeugt den Index-Spaltenwert aus dem Struct-Feldwert
 // (Pointer-nil → NULL, sonst Hash des Klartexts).
-func encodeLookup(d *DB, f *field, v reflect.Value) (any, error) {
+func encodeLookup(d *DB, cell cellRef, f *field, v reflect.Value) (any, error) {
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return nil, nil
 		}
 		v = v.Elem()
 	}
-	return lookupHash(d.opts.keys, v.String())
+	return d.lookupValue(cell, f, v.String())
 }
 
 // lookupText liest einen Suchwert; nil und nil-Zeiger gelten als leer, wie beim Speichern.
@@ -102,13 +170,25 @@ func lookupText(v any) (string, bool) {
 	return s, ok
 }
 
-// lookupQueryValue hasht einen Query-Parameter für die Index-Spalte.
-func lookupQueryValue(d *DB, m *model, f *field, v any) (any, error) {
+// lookupQueryValues liefert die Suchwerte zu einem Query-Parameter.
+func lookupQueryValues(d *DB, m *model, cell cellRef, f *field, v any) ([]any, error) {
 	s, ok := lookupText(v)
 	if !ok {
 		return nil, fmt.Errorf("orm: %s.%s: lookup-Vergleich braucht einen string, nicht %T", m.name, f.name, v)
 	}
-	return lookupHash(d.opts.keys, s)
+	return d.searchValues(m, cell, f, s)
+}
+
+// matchSQL ist "Spalte = Wert" bzw. "<>", bei mehreren Werten "IN" bzw. "NOT IN".
+func matchSQL(col, cmp string, values []any) string {
+	if len(values) == 1 {
+		return fmt.Sprintf("%q %s ?", col, cmp)
+	}
+	in := "IN"
+	if cmp == "<>" {
+		in = "NOT IN"
+	}
+	return fmt.Sprintf("%q %s (%s)", col, in, strings.TrimSuffix(strings.Repeat("?, ", len(values)), ", "))
 }
 
 // lookupProbe sind die in einer Abfrage gesuchten Werte eines Suchfelds.
@@ -118,7 +198,7 @@ type lookupProbe struct {
 }
 
 // lookupProbes sammelt die gesuchten Werte aller Bedingungen, gleich wie sie verknüpft sind.
-func lookupProbes(d *DB, m *model, conds []Cond) ([]*lookupProbe, error) {
+func lookupProbes(d *DB, m *model, cell cellRef, conds []Cond) ([]*lookupProbe, error) {
 	var probes []*lookupProbe
 	var walk func(c Cond) error
 	walk = func(c Cond) error {
@@ -139,7 +219,7 @@ func lookupProbes(d *DB, m *model, conds []Cond) ([]*lookupProbe, error) {
 		if c.op == "cmp" {
 			values = []any{c.value}
 		}
-		return probes[at].add(d, values)
+		return probes[at].add(d, m, cell, values)
 	}
 	for _, c := range conds {
 		if err := walk(c); err != nil {
@@ -149,15 +229,15 @@ func lookupProbes(d *DB, m *model, conds []Cond) ([]*lookupProbe, error) {
 	return probes, nil
 }
 
-func (p *lookupProbe) add(d *DB, values []any) error {
+func (p *lookupProbe) add(d *DB, m *model, cell cellRef, values []any) error {
 	for _, v := range values {
 		text, _ := lookupText(v)
-		index, err := lookupHash(d.opts.keys, text)
+		indexes, err := d.searchValues(m, cell, p.f, text)
 		if err != nil {
 			return err
 		}
-		if raw, ok := index.([]byte); ok {
-			p.want[string(raw)] = normalizeLookup(text)
+		for _, index := range indexes {
+			p.want[string(index.([]byte))] = normalizeLookup(text)
 		}
 	}
 	return nil
@@ -171,7 +251,7 @@ func (p *lookupProbe) sought(index any) bool {
 }
 
 // fits: Trägt die Zeile den Index eines gesuchten Werts, muss ihr Klartext dieser
-// Wert sein. Alte Indizes nach einem Schlüsselwechsel stehen für keinen.
+// Wert sein. Indizes, die keinem gesuchten Wert entsprechen, stehen für keinen.
 func (p *lookupProbe) fits(rv reflect.Value, index any) bool {
 	if !p.sought(index) {
 		return true
