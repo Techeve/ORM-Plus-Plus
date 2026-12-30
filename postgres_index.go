@@ -34,6 +34,8 @@ func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
 				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
 				JOIN pg_class ct ON ct.oid = cx.indrelid
 				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((to_jsonb(x)->>'indnullsnotdistinct')::boolean, false),
 			COALESCE(a.attname, '')
 		FROM pg_index x
 		JOIN pg_class c ON c.oid = x.indexrelid

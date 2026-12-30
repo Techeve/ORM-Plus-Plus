@@ -163,7 +163,7 @@ func (sqliteDialect) tableIndexes(queryer, string) ([]string, error) { return ni
 // Ein Präfix-Schlüssel (NOCASE) zählt wie auf den Servern als Ausdruck.
 func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
 	return scanIndexes(q, `
-		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1,
+		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1, l.partial,
 			CASE WHEN x.coll = 'NOCASE' THEN '' ELSE COALESCE(x.name, '') END
 		FROM sqlite_master m
 		JOIN pragma_index_list(m.tbl_name) l ON l.name = m.name

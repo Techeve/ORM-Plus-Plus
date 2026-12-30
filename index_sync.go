@@ -33,10 +33,11 @@ type indexState struct {
 	valid    bool // fertig gebaut
 	attached bool // Teil eines Index der partitionierten Tabelle
 	placed   bool // jeder Partitions-Index liegt im Tablespace seiner Partition
+	special  bool // Teil-Index oder NULLS NOT DISTINCT: nie die deklarierte Form
 }
 
 func (st indexState) fits(s indexSpec) bool {
-	return sameName(st.table, s.table) && st.unique == s.unique && st.valid && st.placed &&
+	return sameName(st.table, s.table) && st.unique == s.unique && st.valid && st.placed && !st.special &&
 		slices.EqualFunc(st.cols, s.catalogCols(), sameName)
 }
 
@@ -74,7 +75,7 @@ func scanIndexes(q queryer, query string) (map[string]indexState, error) {
 	for rows.Next() {
 		var name, col string
 		var st indexState
-		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &col); err != nil {
+		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &st.special, &col); err != nil {
 			return nil, err
 		}
 		st.cols = append(out[name].cols, col)
