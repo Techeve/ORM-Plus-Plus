@@ -68,6 +68,9 @@ func (r *repo[T]) tenantScope(ctx context.Context) (ID, error) {
 	if r.m.kind == kindEventSourced {
 		return ID{}, fmt.Errorf("orm: %s ist event-sourced — orm.New/orm.Load/Append statt CRUD-Repository verwenden", r.m.name)
 	}
+	if err := r.h.db().checkHome(ctx); err != nil {
+		return ID{}, err
+	}
 	if !r.m.tenanted() {
 		return ID{}, nil
 	}

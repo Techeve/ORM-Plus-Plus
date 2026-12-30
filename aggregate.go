@@ -81,7 +81,10 @@ func WaitFor(pos Position, timeout time.Duration) LoadOption {
 	return func(o *loadOpts) { o.wait, o.pos, o.timeout = true, pos, timeout }
 }
 
-func esTenant(ctx context.Context, m *model) (ID, error) {
+func (d *DB) esTenant(ctx context.Context, m *model) (ID, error) {
+	if err := d.checkHome(ctx); err != nil {
+		return ID{}, err
+	}
 	if !m.tenanted() {
 		return ID{}, nil
 	}
@@ -104,7 +107,7 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +363,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	if d.esTypes == nil {
 		return Position{}, fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return Position{}, err
 	}
@@ -793,7 +796,7 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return err
 	}
@@ -830,7 +833,7 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	}
 	d := a.rt.h.db()
 	m := a.rt.m
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -858,7 +861,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 		}
 		d := a.rt.h.db()
 		m := a.rt.m
-		tenant, err := esTenant(ctx, m)
+		tenant, err := d.esTenant(ctx, m)
 		if err != nil {
 			yield(CloudEvent{}, err)
 			return
