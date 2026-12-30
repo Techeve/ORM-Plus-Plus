@@ -7,18 +7,6 @@ import (
 	"time"
 )
 
-// nlBis wartet, bis fertig zutrifft.
-func nlBis(t *testing.T, was string, fertig func() bool) {
-	t.Helper()
-	frist := time.Now().Add(20 * time.Second)
-	for !fertig() {
-		if time.Now().After(frist) {
-			t.Fatalf("Frist abgelaufen: %s", was)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 func nlLeases(t *testing.T, db *DB) string {
 	t.Helper()
 	namen, err := queryStrings(context.Background(), db.q(),
@@ -58,7 +46,7 @@ func TestNachlaufNebenAlterGeneration(t *testing.T) {
 	c := &Customer{Name: "Cesar"}
 	mussEinfuegen(t, alt, ctx, c)
 
-	nlBis(t, "Nachlauf neben der alten Generation", func() bool {
+	bis(t, "Nachlauf neben der alten Generation", func() bool {
 		_, err := Repo[Account](neu).Get(ctx, c.ID)
 		return err == nil
 	})

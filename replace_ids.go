@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"slices"
 	"strings"
 )
@@ -26,21 +27,24 @@ func mappedIDs(ctx context.Context, q queryer, table string, oldIDs []string) (m
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var k oldKey
-			var id string
-			if err := rows.Scan(&k.tenant, &k.id, &id); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[k] = id
-		}
-		if err := rows.Err(); err != nil {
+		if err := scanIDs(rows, out); err != nil {
 			return nil, err
 		}
-		rows.Close()
 	}
 	return out, nil
+}
+
+func scanIDs(rows *sql.Rows, out map[oldKey]string) error {
+	defer rows.Close()
+	for rows.Next() {
+		var k oldKey
+		var id string
+		if err := rows.Scan(&k.tenant, &k.id, &id); err != nil {
+			return err
+		}
+		out[k] = id
+	}
+	return rows.Err()
 }
 
 // rememberID hält nur abweichende IDs fest.

@@ -18,11 +18,15 @@ func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntr
 	if err != nil {
 		return err
 	}
+	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, []string{e.pk})
+	if err != nil {
+		return err
+	}
 	if len(rows) == 0 {
 		if e.op != "delete" {
 			return nil // der Löschung folgt ein eigener Eintrag
 		}
-		return d.replayDelete(ctx, tx, cr, e)
+		return d.replayDelete(ctx, tx, cr, e, known)
 	}
 	// Die Alt-Zeile gibt es noch: Gelöscht wurde sie nur aus ihrer Region.
 	if e.op == "delete" && e.geo != "" && rows[0].geo != e.geo {
@@ -31,10 +35,6 @@ func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntr
 		}
 	}
 	create := e.op == "insert" || e.op == "upsert" || e.op == "update" && !backfilled
-	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, []string{e.pk})
-	if err != nil {
-		return err
-	}
 	for _, r := range rows {
 		if err := d.replayRow(ctx, tx, cr, e, r, known, create); err != nil {
 			return rowError(cr.oldM, r.pk, err)
@@ -170,11 +170,7 @@ func (d *DB) deleteMoved(ctx context.Context, tx Tx, m *model, pk string, at tar
 
 // deletedKey ergänzt den Tenant, den ältere Einträge nicht nennen, und liefert
 // die ID, unter der die Zeile in der neuen Tabelle steht.
-func deletedKey(ctx context.Context, q queryer, table string, e queueEntry) (oldKey, string, error) {
-	known, err := mappedIDs(ctx, q, table, []string{e.pk})
-	if err != nil {
-		return oldKey{}, "", err
-	}
+func deletedKey(known map[oldKey]string, e queueEntry) (oldKey, string, error) {
 	key := oldKey{e.tenant, e.pk}
 	if e.tenant == "" && len(known) > 1 {
 		return key, "", badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen"))
@@ -188,8 +184,8 @@ func deletedKey(ctx context.Context, q queryer, table string, e queueEntry) (old
 }
 
 // replayDelete zieht ein Löschen im eigenen Tenant und in der eigenen Region nach.
-func (d *DB) replayDelete(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry) error {
-	key, id, err := deletedKey(ctx, tx.q(), cr.oldM.table, e)
+func (d *DB) replayDelete(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, known map[oldKey]string) error {
+	key, id, err := deletedKey(known, e)
 	if err == nil {
 		err = d.deleteTarget(ctx, tx, cr.newM, id, key.tenant, e.geo)
 	}
