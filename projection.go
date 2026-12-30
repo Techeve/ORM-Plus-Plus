@@ -726,11 +726,8 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 func (d *DB) holdEvent(ctx context.Context, q queryer, m *model, aggID string, tenant ID, seq int64, geo string) (bool, error) {
 	owned, args := ownedBy(m, tenant, []any{aggID, seq})
 	query := fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? AND aggregate_seq = ?%s`, esEventsTable(m), owned)
-	if d.partModel(m) {
-		var inGeo string
-		inGeo, args = d.geoIs(geo, args)
-		query += ` AND ` + inGeo
-	}
+	inGeo, args := d.geoIs(geo, args)
+	query += ` AND ` + inGeo
 	if d.dial.forUpdate() != "" { // SQLite hat ohnehin nur einen Schreiber
 		query += ` FOR SHARE`
 	}
