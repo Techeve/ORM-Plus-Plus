@@ -407,18 +407,10 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 		return fmt.Errorf("%w: %s", ErrImportIncomplete, id)
 	}
 	enc := json.NewEncoder(w)
-	// Schemastand in die Kopfzeile: ohne ihn kann ein Import nicht wissen,
-	// von welchem Stand der Strom kommt (Zusatzfelder, alte Leser ignorieren
-	// sie). Modelle topologisch sortiert (Referenzziele zuerst), damit der
-	// Strom in seiner eigenen Reihenfolge importierbar ist.
-	if err := enc.Encode(map[string]any{
-		"type": "tenant", "data": info,
-		"schema_version": d.schemaVersion,
-		"models":         d.reg.checksum(),
-		"exported_at":    nowUTC().Format(timeFormat),
-	}); err != nil {
+	if err := d.writeExportHeader(enc, info); err != nil {
 		return err
 	}
+	// Referenzziele zuerst, damit der Strom in seiner eigenen Reihenfolge importierbar ist.
 	ordered, err := d.reg.sortedByDeps()
 	if err != nil {
 		return err
@@ -443,6 +435,18 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	// vollständigen nicht zu unterscheiden — ein halb geschriebener
 	// Sicherungspunkt sähe beim Zurückspielen aus wie ein ganzer.
 	return enc.Encode(map[string]any{"type": "end"})
+}
+
+// writeExportHeader trägt den Schemastand in die Kopfzeile ein: ohne ihn kann
+// ein Import nicht wissen, von welchem Stand der Strom kommt (Zusatzfelder,
+// alte Leser ignorieren sie).
+func (d *DB) writeExportHeader(enc *json.Encoder, info TenantInfo) error {
+	return enc.Encode(map[string]any{
+		"type": "tenant", "data": info,
+		"schema_version": d.schemaVersion,
+		"models":         d.reg.checksum(),
+		"exported_at":    nowUTC().Format(timeFormat),
+	})
 }
 
 // exportRows schreibt die Zeilen eines Models (CRUD oder ES-Read-Model).

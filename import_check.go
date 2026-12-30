@@ -102,8 +102,11 @@ func foreignID(ctx context.Context, q queryer, table, column string, tenant ID, 
 	for in, args := range inIDs(ids) {
 		found, err := queryStrings(ctx, q, fmt.Sprintf(`SELECT %q FROM %q WHERE %q%s AND tenant_id <> ? LIMIT 1`,
 			column, table, column, in), append(args, tenant.String()))
-		if err != nil || len(found) > 0 {
-			return append(found, "")[0], err
+		if err != nil {
+			return "", err
+		}
+		if len(found) > 0 {
+			return found[0], nil
 		}
 	}
 	return "", nil

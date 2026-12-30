@@ -81,6 +81,9 @@ func TestImportNurEinerJeTenant(t *testing.T) {
 			t.Errorf("%s: %v, erwartet ErrTenantBusy", name, err)
 		}
 	}
+	if err := b.Tenants().Purge(context.Background(), tenant); !errors.Is(err, ErrTenantBusy) {
+		t.Errorf("Purge: %v, erwartet ErrTenantBusy", err)
+	}
 	close(r.weiter)
 	mussOk(t, <-ende)
 }
