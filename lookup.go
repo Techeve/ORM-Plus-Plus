@@ -86,9 +86,24 @@ func encodeLookup(d *DB, f *field, v reflect.Value) (any, error) {
 	return lookupHash(d.opts.keys, v.String())
 }
 
+// lookupText liest einen Suchwert; nil und nil-Zeiger gelten als leer, wie beim Speichern.
+func lookupText(v any) (string, bool) {
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return "", true
+		}
+		v = rv.Elem().Interface()
+	}
+	if v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
 // lookupQueryValue hasht einen Query-Parameter für die Index-Spalte.
 func lookupQueryValue(d *DB, m *model, f *field, v any) (any, error) {
-	s, ok := v.(string)
+	s, ok := lookupText(v)
 	if !ok {
 		return nil, fmt.Errorf("orm: %s.%s: lookup-Vergleich braucht einen string, nicht %T", m.name, f.name, v)
 	}
