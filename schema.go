@@ -283,16 +283,14 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	want, err := d.wantedIndexes()
+	if err != nil {
+		return err
+	}
 	var todo []indexSpec
-	for _, m := range d.reg.ordered {
-		part, err := d.physicallyPartitioned(m)
-		if err != nil {
-			return err
-		}
-		for _, s := range modelIndexes(m, part) {
-			if s = s.besides(have); s.unique && !have[s.name].enforces(s) {
-				todo = append(todo, s)
-			}
+	for _, s := range want {
+		if s = s.besides(have); s.unique && !have[s.name].enforces(s) {
+			todo = append(todo, s)
 		}
 	}
 	for _, s := range newNamesFirst(todo, have) {
