@@ -61,8 +61,9 @@ sie nicht auf.
 Folge: **die Zeilen eines Tenants gehören in die Heimatregion des Kontexts.**
 Liegt ein Datensatz woanders (per `SetGeo` oder weil er unter einem anderen
 `WithGeo` geschrieben wurde), sieht ihn ein Kontext mit anderer Heimat nicht
-mehr. `MoveTenant` bleibt der Weg, einen Mandanten samt aller Zeilen
-umzuziehen; danach muss der Kontext die neue Heimat tragen.
+mehr. Ein `Upsert` aus diesem Kontext legt ihn dort ein zweites Mal an (SQLite:
+`ErrUniqueConflict`). `MoveTenant` bleibt der Weg, einen Mandanten samt aller
+Zeilen umzuziehen; danach muss der Kontext die neue Heimat tragen.
 
 Nicht beschnitten wird:
 
@@ -80,14 +81,23 @@ Die Regel hängt an der Topologie, nicht am Backend: SQLite beschneidet
 genauso (Verhaltensgleichheit).
 
 Zwei Dinge übernimmt dabei die Engine, weil sie auf partitionierten Tabellen
-kein natives Pendant haben — auf allen Backends gleich, SQLite eingeschlossen:
+kein natives Pendant haben:
 
 - **Referenzen auf partitionierte Ziele**: Existenz- und Tenant-Prüfung beim
   Schreiben, `restrict` vor dem Löschen, `setnull`/`cascade` als Emulation in
   der Lösch-Transaktion.
-- **Unique-Constraints**: physisch gilt Eindeutigkeit pro Geo; die
-  tenant-globale Eindeutigkeit prüft die Engine vor jedem Schreiben und
-  meldet `orm.ErrUniqueConflict`.
+- **Unique-Constraints**: Eindeutigkeit gilt je Region. In der Heimatregion
+  meldet ORM++ einen doppelten Wert mit `orm.ErrUniqueConflict`, derselbe Wert
+  in einer anderen Region bleibt unbemerkt. Eine Prüfung über alle Regionen
+  würde beim Ausfall einer Region jedes Schreiben aufhalten.
+  - Ohne Heimatregion (Liste oben) prüfen `Insert`, `InsertMany`, `Update` und
+    `Upsert` alle Regionen. Zwei zeitgleiche Schreibzugriffe in verschiedenen
+    Regionen können sich dabei verpassen.
+  - `UpdateSet` und `Append` prüfen immer nur die Region der Zeile.
+  - Muss ein Wert über alle Regionen eindeutig sein, etwa ein Anmeldename,
+    gehört er in ein `GeoGlobal`-Modell.
+  - SQLite hält alle Regionen in einer Tabelle und lehnt den doppelten Wert
+    deshalb immer ab. Verlass dich in Tests auf SQLite nicht darauf.
 
 ## Placement: aus dem Etikett wird physische Residenz
 

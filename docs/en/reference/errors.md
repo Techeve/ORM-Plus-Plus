@@ -16,7 +16,7 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrInvalidReference` | ref target does not exist or belongs to another tenant |
 | `orm.ErrReferenceInUse` | Delete refused: record still referenced |
 | `orm.ErrInvalidValue` | Value outside the enum set, not storable (year outside 0–9999, `NaN`, `±Inf`, `uint64` above `MaxInt64`), not matching the field type in `UpdateSet`; negative `Limit`/`Offset` |
-| `orm.ErrUniqueConflict` | Unique violated, or the ID belongs to another tenant |
+| `orm.ErrUniqueConflict` | Unique violated (with a topology [per region](/en/guides/geo/)), or the ID belongs to another tenant |
 | `orm.ErrRequiresTx` | Operation (e.g. GetForUpdate) outside a transaction |
 | `orm.ErrTenantNotArchived` | Purge on a non-archived tenant |
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |

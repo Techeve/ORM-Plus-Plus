@@ -680,7 +680,7 @@ func TestCRUDGeoPartitioniert(t *testing.T) {
 		}
 	}
 
-	// Unique gilt über ALLE Regionen — nicht nur pro Partition.
+	// Ohne Heimatregion (SingleTenant) prüft die Engine über alle Regionen.
 	if err := Repo[GeoFirma](db).Insert(na, &GeoFirma{Name: "ACME"}); !errors.Is(err, ErrUniqueConflict) {
 		t.Fatalf("Cross-Geo-Unique: %v", err)
 	}

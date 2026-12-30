@@ -58,6 +58,8 @@ orm.Postgres(dsn string)     // Server, On-Prem (pgx-Pool)
 orm.Yugabyte(dsn string)     // verteilt; DSN sollte die regional nahen Endpunkte enthalten
 ```
 
+**SQLite im Arbeitsspeicher:** `orm.SQLite(":memory:")` ist nur für Tests gedacht. Lesezugriffe außerhalb einer Transaktion sehen dort auch Daten einer noch offenen Transaktion, die sie womöglich zurückrollt. Eine Datenbankdatei hat diese Einschränkung nicht.
+
 **Optionen:**
 
 | Option | Bedeutung | Default |
@@ -131,12 +133,12 @@ orm.Topology(db,
 
 Sobald eine Topologie deklariert ist, sind auf PG/YB **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` LIST-partitioniert: CRUD-Tabellen, ES-Read-Models, Event-Logs, Archive und Snapshots. Der Primärschlüssel enthält physisch den Partitionsschlüssel (`(pk, geo)` bzw. `(aggregate_id, aggregate_seq, geo)`); die API ändert sich dadurch nicht. Im Heimat-Kontext (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-gebundenes Model, nicht GeoFlexible/GeoGlobal) beschneiden alle Zugriffe auf `geo = <Heimat>`; ohne `WithGeo`, für `SingleTenant`, `TenantFree`, Export/Import/`MoveTenant` lesen sie über alle Regionen; die Worker lesen je Region nur deren Partition. Bestehende Installationen mit unpartitionierten Tabellen überführt `Migrate` selbsttätig (stepwise, wiederaufnehmbar; während des Umbaus existiert vorübergehend `<tabelle>_vorgeo` — den Umbau in eine ruhige Phase legen). Verletzen doppelte Werte dabei eine Eindeutigkeit, bricht `Migrate` ab und nennt Tabelle und Spalten; die Alt-Tabelle bleibt stehen, nach dem Bereinigen setzt der nächste Lauf fort. GeoGlobal-Modelle bleiben unpartitioniert: sie sind per Definition in allen Regionen.
 
-Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel enthalten muss, sind zwei Dinge nicht mehr nativ darstellbar und wandern in die Engine — **topologie-, nicht backend-gebunden**, damit SQLite sich identisch verhält:
+Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel enthalten muss, sind zwei Dinge nicht mehr nativ darstellbar und wandern in die Engine — **topologie-, nicht backend-gebunden**, damit SQLite sich gleich verhält (eine Ausnahme beim Unique, siehe unten):
 
 - **FKs auf partitionierte Ziele** entfallen in der DDL. Die Engine prüft weiter: Referenzziel bei jedem Schreiben (`ErrInvalidReference`), restrict vor dem Löschen (`ErrReferenceInUse`), `ondelete=setnull/cascade` als Emulation in der Lösch-Transaktion (rekursiv, restrict-Schutz auf jeder Ebene). FKs, die möglich bleiben (auf `ormpp_tenants`, auf GeoGlobal-Ziele), bleiben in der DDL. Wo sonst noch ein Fremdschlüssel fehlt, steht in Abschnitt 5.4.
-- **Unique-Constraints** gelten physisch pro Geo; die tenant-globale Eindeutigkeit prüft die Engine vor jedem Insert/Update/Upsert und meldet `ErrUniqueConflict`. Der Restfall zweier zeitgleicher Inserts in verschiedenen Regionen ist über Partitionsgrenzen nicht constraint-durchsetzbar (dieselbe dokumentierte Grenze wie beim ES-Geo-Pinning).
+- **Unique-Constraints** gelten je Region, der Index enthält das Geo. Im Heimat-Kontext prüfen auch `Insert`, `InsertMany`, `Update` und `Upsert` nur die Heimatregion; derselbe Wert in einer anderen Region bleibt unbemerkt. Eine Prüfung über alle Regionen würde beim Ausfall einer Region jedes Schreiben aufhalten. Außerhalb des Heimat-Kontexts prüfen diese vier Aufrufe alle Regionen, zwei zeitgleiche Schreibzugriffe in verschiedenen Regionen können sich aber verpassen. `UpdateSet` und `Append` prüfen immer nur die Region der Zeile. Muss ein Wert über alle Regionen eindeutig sein, gehört er in ein `GeoGlobal`-Model. **SQLite** hält alle Regionen in einer Tabelle und lehnt den doppelten Wert deshalb immer ab.
 
-`Upsert` läuft auf Geo-Modellen zweistufig (UPDATE nach pk — außerhalb des Heimat-Kontexts über alle Regionen —, sonst INSERT) — ein natives `ON CONFLICT` träfe nur das Context-Geo und legte einen umgezogenen Datensatz doppelt an.
+`Upsert` läuft auf Geo-Modellen zweistufig: UPDATE nach pk, sonst INSERT. Außerhalb des Heimat-Kontexts findet das UPDATE den Datensatz in jeder Region. Im Heimat-Kontext sucht es nur dort: Liegt der Datensatz nach einem `SetGeo` in einer anderen Region, legt `Upsert` ihn in der Heimatregion ein zweites Mal an (SQLite: `ErrUniqueConflict`). Nach einem Umzug deshalb mit der neuen Region im Context schreiben.
 
 **Placement — physische Residenz:**
 
@@ -296,7 +298,7 @@ orm.Register[Record](db, orm.CRUD(),
 )
 ```
 
-Tenant- und Geo-Spalten werden automatisch in Unique-Constraints einbezogen (Eindeutigkeit gilt pro Tenant). Hinweis für YugabyteDB: Sekundärindizes sind dort verteilte Indizes mit entsprechenden Schreibkosten — die Registry übernimmt die Deklaration unverändert, das Verhalten ist identisch; die Kostenabwägung dokumentiert das Betriebs-Kapitel.
+Tenant- und Geo-Spalten werden automatisch in Unique-Constraints einbezogen (Eindeutigkeit gilt pro Tenant, mit Topologie je Region: Abschnitt 3). Hinweis für YugabyteDB: Sekundärindizes sind dort verteilte Indizes mit entsprechenden Schreibkosten — die Registry übernimmt die Deklaration unverändert, das Verhalten ist identisch; die Kostenabwägung dokumentiert das Betriebs-Kapitel.
 
 **Geo-Modi** (Model-Option, Default `GeoScoped`):
 
@@ -335,7 +337,7 @@ type ProviderAccount struct {
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
 | `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
 | `prefix` | Index für die Suche nach Wortanfang (`orm.Prefix`); nur `string`-Felder ohne `json` und `encrypted`. `OrderBy` auf dem Feld sortiert dann ohne Unterscheidung von A–Z und a–z, alle übrigen Zeichen nach ihren Bytes (`Ä` hinter `z`). `Gt`/`Lt` vergleichen weiter den Wert selbst: seitenweise mit `Limit`/`Offset` blättern, nicht ab dem letzten Namen |
-| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn; mit Topologie je Region (Abschnitt 3) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte (v1; Untertabellen in Stufe 2) |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
@@ -1031,7 +1033,7 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrPlacementNotFound` | `Placement(...)` benennt einen Tablespace, den es im Backend nicht gibt |
 | `orm.ErrPlacementMismatch` | Partition liegt nicht im deklarierten Tablespace (Umbindung ist Betriebsaktion) |
 | `orm.ErrRegionHasData` | `RemoveRegion` auf eine Region, die noch Zeilen hält; `MoveTenant`, wenn nach seinen Durchgängen noch Zeilen außerhalb des Ziels liegen |
-| `orm.ErrUniqueConflict` | Unique verletzt (auf Geo-Modellen prüft die Engine über alle Regionen) oder ID gehört einem anderen Tenant |
+| `orm.ErrUniqueConflict` | Unique verletzt (mit Topologie je Region, Abschnitt 3) oder ID gehört einem anderen Tenant |
 | `orm.ErrVersionConflict` | Optimistisches Locking: CRUD-`version` oder Aggregat-Version veraltet |
 | `orm.ErrWaitTimeout` | `WaitFor`-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne `SchemaVersion`-Erhöhung |

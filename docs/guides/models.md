@@ -36,7 +36,7 @@ type ProviderAccount struct {
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
 | `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
 | `prefix` | Index für die Suche nach Wortanfang (`orm.Prefix`); nur `string`-Felder |
-| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn (über Regionen hinweg prüft die Engine) |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn; mit Topologie [je Region](/guides/geo/) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
@@ -87,7 +87,7 @@ orm.Register[Record](db, orm.CRUD(),
 ```
 
 Tenant- und Geo-Spalten werden automatisch in Unique-Constraints einbezogen —
-Eindeutigkeit gilt pro Tenant.
+Eindeutigkeit gilt pro Tenant, mit Topologie [je Region](/guides/geo/).
 
 ## Referenzen
 

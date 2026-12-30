@@ -163,7 +163,7 @@ func GeoFlexible(opts ...GeoFlexibleOption) ModelOption {
 }
 
 // Unique deklariert einen Unique-Constraint über mehrere Felder
-// (Go-Feldnamen). Tenant/Geo werden automatisch einbezogen.
+// (Go-Feldnamen). Er gilt pro Tenant, mit Topologie je Region.
 func Unique(fields ...string) ModelOption {
 	return func(m *modelOptions) { m.uniques = append(m.uniques, fields) }
 }

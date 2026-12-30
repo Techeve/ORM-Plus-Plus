@@ -60,9 +60,10 @@ hold them up either.
 
 Consequence: **a tenant's rows belong in the home region of the context.** A
 record that lives elsewhere (via `SetGeo`, or written under another `WithGeo`)
-is no longer visible to a context with a different home. `MoveTenant` remains
-the way to relocate a tenant with all its rows; afterwards the context must
-carry the new home.
+is no longer visible to a context with a different home. An `Upsert` from that
+context creates it there a second time (SQLite: `ErrUniqueConflict`).
+`MoveTenant` remains the way to relocate a tenant with all its rows; afterwards
+the context must carry the new home.
 
 Not pruned:
 
@@ -79,14 +80,23 @@ The rule hangs on the topology, not the backend: SQLite prunes identically
 (behavioural parity).
 
 Two things move into the engine because they have no native counterpart on
-partitioned tables — identically on all backends, SQLite included:
+partitioned tables:
 
 - **References to partitioned targets**: existence and tenant checks on
   write, `restrict` before delete, `setnull`/`cascade` emulated inside the
   delete transaction.
-- **Unique constraints**: physically, uniqueness holds per geo; the engine
-  checks tenant-global uniqueness before every write and reports
-  `orm.ErrUniqueConflict`.
+- **Unique constraints**: uniqueness holds per region. In the home region ORM++
+  reports a duplicate with `orm.ErrUniqueConflict`; the same value in another
+  region goes unnoticed. A check across all regions would block every write
+  while one region is down.
+  - Without a home region (list above), `Insert`, `InsertMany`, `Update` and
+    `Upsert` check all regions. Two simultaneous writes in different regions
+    can still miss each other.
+  - `UpdateSet` and `Append` always check only the region of the row.
+  - A value that must be unique across all regions, such as a login name,
+    belongs in a `GeoGlobal` model.
+  - SQLite keeps all regions in one table and therefore always rejects the
+    duplicate. Do not rely on that in tests on SQLite.
 
 ## Placement: turning the label into physical residency
 

@@ -23,6 +23,10 @@ fails.
 
 **Drivers:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
+**SQLite in memory:** `orm.SQLite(":memory:")` is meant for tests only.
+Reads outside a transaction also see data of a transaction that is still open and
+may be rolled back. A database file does not have this limitation.
+
 **Connection pool (Postgres/YugabyteDB):** whoever waits first gets a connection
 first. The defaults can be changed in the DSN:
 

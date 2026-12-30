@@ -16,7 +16,7 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrInvalidReference` | ref-Ziel existiert nicht oder gehört zu einem anderen Tenant |
 | `orm.ErrReferenceInUse` | Löschen verweigert: Datensatz wird noch referenziert |
 | `orm.ErrInvalidValue` | Wert außerhalb der enum-Wertemenge, nicht speicherbar (Jahr außerhalb 0–9999, `NaN`, `±Inf`, `uint64` über `MaxInt64`), unpassend zum Feldtyp bei `UpdateSet`; negatives `Limit`/`Offset` |
-| `orm.ErrUniqueConflict` | Unique verletzt oder ID gehört einem anderen Tenant |
+| `orm.ErrUniqueConflict` | Unique verletzt (mit Topologie [je Region](/guides/geo/)) oder ID gehört einem anderen Tenant |
 | `orm.ErrRequiresTx` | Operation (z. B. GetForUpdate) außerhalb einer Transaktion |
 | `orm.ErrTenantNotArchived` | Purge auf einen nicht archivierten Tenant |
 | `orm.ErrTenantNotEmpty` | `Import` in einen aktiven Tenant, der noch Daten hält |

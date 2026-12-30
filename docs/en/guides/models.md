@@ -36,7 +36,7 @@ type ProviderAccount struct {
 | `pk` | Primary key (exactly one; `orm.ID` is UUIDv7) |
 | `index` | Secondary index; in tenant-bound models `tenant_id` comes first |
 | `prefix` | Index for searching by the start of a value (`orm.Prefix`); `string` fields only |
-| `unique` | Unique per tenant: index with `tenant_id` first (across regions the engine checks) |
+| `unique` | Unique per tenant: index with `tenant_id` first; with a topology [per region](/en/guides/geo/) |
 | `json` | Nested values as a JSON(B) column |
 | `version` | Column for optimistic locking on `Update` |
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |
@@ -87,7 +87,7 @@ orm.Register[Record](db, orm.CRUD(),
 ```
 
 Tenant and geo columns are automatically included in unique constraints —
-uniqueness applies per tenant.
+uniqueness applies per tenant, with a topology [per region](/en/guides/geo/).
 
 ## References
 

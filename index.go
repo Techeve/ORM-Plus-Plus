@@ -121,8 +121,8 @@ func (r *registry) markIndexClashes() {
 }
 
 // uniqueIndexes: Eindeutigkeit gilt pro Tenant. Auf partitionierten Tabellen
-// verlangt der Partitionsschlüssel zusätzlich geo; über alle Regionen prüft
-// die Engine vor dem Schreiben (checkUniques).
+// verlangt der Partitionsschlüssel zusätzlich geo; was die Engine
+// darüber hinaus prüft, steht bei checkUniques.
 func uniqueIndexes(m *model, part bool) []indexSpec {
 	var sets [][]string
 	for _, f := range m.fields {

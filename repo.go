@@ -235,11 +235,12 @@ func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error
 	return constraintErr(err, ErrInvalidReference)
 }
 
-// checkUniques prüft Unique-Constraints engine-seitig über ALLE Regionen.
+// checkUniques prüft Unique-Constraints engine-seitig: im Heimat-Kontext in
+// der Heimatregion, sonst über alle Regionen.
 // Nötig auf Geo-Modellen: der physische Unique-Index partitionierter
 // Tabellen enthält den Partitionsschlüssel und gilt damit nur pro Geo.
-// Läuft topologie-, nicht backend-abhängig — SQLite verhält sich identisch
-// (dort fängt zusätzlich der globale Index das Wettlauf-Restrisiko).
+// Läuft topologie-, nicht backend-abhängig. Auf SQLite lehnt der gemeinsame
+// Index Dubletten zusätzlich über alle Regionen ab.
 func (r *repo[T]) checkUniques(ctx context.Context, e *T, tenant ID) error {
 	d := r.h.db()
 	if !d.geoEngine(r.m) {
@@ -590,9 +591,9 @@ func (r *repo[T]) upsertNative(ctx context.Context, rv reflect.Value, vals, curr
 	return retryConflicts(ctx, upsert)
 }
 
-// upsertMoved: erst UPDATE nach pk (findet den Datensatz in JEDER Region — ein
-// ON CONFLICT träfe nur das Context-Geo und legte einen umgezogenen Datensatz
-// doppelt an), bei 0 Zeilen INSERT.
+// upsertMoved: erst UPDATE nach pk, bei 0 Zeilen INSERT. Außerhalb des
+// Heimat-Kontexts findet das UPDATE den Datensatz in jeder Region, ein
+// ON CONFLICT träfe nur das Context-Geo.
 func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
 	m := r.m
 	uvals := make([]any, 0, len(m.updateFields)+2)

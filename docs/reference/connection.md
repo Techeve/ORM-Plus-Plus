@@ -22,6 +22,11 @@ anderen Grund auch nach mehreren Versuchen nicht durch, schlägt `Open` fehl.
 
 **Treiber:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
+**SQLite im Arbeitsspeicher:** `orm.SQLite(":memory:")` ist nur für Tests
+gedacht. Lesezugriffe außerhalb einer Transaktion sehen dort auch Daten einer noch
+offenen Transaktion, die sie womöglich zurückrollt. Eine Datenbankdatei hat diese
+Einschränkung nicht.
+
 **Verbindungspool (Postgres/YugabyteDB):** Wer zuerst wartet, bekommt zuerst
 eine Verbindung. Die Vorgaben lassen sich in der DSN ändern:
 
