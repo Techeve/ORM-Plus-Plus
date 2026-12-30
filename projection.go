@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -160,6 +162,59 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 	return out, rows.Err()
 }
 
+// --- Mandantengrenze ---
+
+// Aggregat-IDs stammen auch aus Importen: Gleiche IDs verschiedener Mandanten
+// sind verschiedene Aggregate. Was nach aggregate_id greift, nennt den Mandanten.
+
+// aggRef benennt ein Aggregat.
+type aggRef struct {
+	id     string
+	tenant ID // TenantFree: leer
+}
+
+// aggColumns sind die Spalten, die ein Aggregat benennen.
+func aggColumns(m *model, prefix string) string {
+	if !m.tenanted() {
+		return prefix + "aggregate_id"
+	}
+	return prefix + "aggregate_id, " + prefix + "tenant_id"
+}
+
+// scanAggRef liest die Spalten von aggColumns, gefolgt von rest.
+func scanAggRef(m *model, sc rowScanner, rest ...any) (aggRef, error) {
+	var r aggRef
+	dest := []any{&r.id}
+	if m.tenanted() {
+		dest = append(dest, &r.tenant)
+	}
+	return r, sc.Scan(append(dest, rest...)...)
+}
+
+// ownedBy hängt die Mandantenbedingung an (TenantFree: keine).
+func ownedBy(m *model, tenant ID, args []any) (string, []any) {
+	if !m.tenanted() {
+		return "", args
+	}
+	return ` AND tenant_id = ?`, append(args, tenant.String())
+}
+
+// sameOwner verknüpft zwei Tabellen auch über den Mandanten.
+func sameOwner(m *model, left, right string) string {
+	if !m.tenanted() {
+		return ""
+	}
+	return ` AND ` + left + `.tenant_id = ` + right + `.tenant_id`
+}
+
+// ownerKey ergänzt den Schlüssel einer Zeile um den Mandanten.
+func ownerKey(m *model, key []string) []string {
+	if !m.tenanted() {
+		return key
+	}
+	return append(slices.Clip(key), "tenant_id")
+}
+
 // --- Eingebaute Projektion (Read-Model) ---
 
 func (w *regionWorker) processProjection(ctx context.Context, m *model) error {
@@ -193,40 +248,26 @@ func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consume
 	if err != nil {
 		return false, err
 	}
-	type touched struct {
-		id     string
-		tenant ID
-	}
-	var order []touched
-	seen := map[string]bool{}
+	var order []aggRef
+	seen := map[aggRef]bool{}
 	var last int64
-	sel := `"aggregate_id", "seq"`
-	if m.tenanted() {
-		sel = `"aggregate_id", "tenant_id", "seq"`
-	}
 	inGeo, args := w.geoIs(geo, nil)
-	query := fmt.Sprintf(`SELECT %s FROM %q WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
-		sel, esEventsTable(m), inGeo, projectBatch)
+	query := fmt.Sprintf(`SELECT %s, seq FROM %q WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
+		aggColumns(m, ""), esEventsTable(m), inGeo, projectBatch)
 	rows, err := w.qr().QueryContext(ctx, query, append(args, cp.seq)...)
 	if err != nil {
 		return false, err
 	}
 	var events int
 	for rows.Next() {
-		var t touched
 		var seq int64
-		var err error
-		if m.tenanted() {
-			err = rows.Scan(&t.id, &t.tenant, &seq)
-		} else {
-			err = rows.Scan(&t.id, &seq)
-		}
+		t, err := scanAggRef(m, rows, &seq)
 		if err != nil {
 			rows.Close()
 			return false, err
 		}
-		if !seen[t.id] {
-			seen[t.id] = true
+		if !seen[t] {
+			seen[t] = true
 			order = append(order, t)
 		}
 		last = seq
@@ -240,14 +281,21 @@ func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consume
 		return true, nil
 	}
 	w.projected[m] = true
-	err = w.Tx(ctx, func(tx Tx) error {
-		for _, t := range order {
-			if err := w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
-				return err
-			}
+	var broken []error
+	err = w.Tx(ctx, func(tx Tx) (err error) {
+		broken, err = eachAggregate(ctx, tx, order, func(t aggRef) error {
+			return w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo)
+		})
+		if err != nil {
+			return err
 		}
 		return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, last)
 	})
+	if err == nil && len(broken) > 0 {
+		slog.Error("orm: Aggregate nicht projiziert, sie werden nachgeholt",
+			"model", m.name, "anzahl", len(broken), "fehler", errors.Join(broken...))
+		w.reconciled[m] = false
+	}
 	return events < projectBatch, err
 }
 
@@ -255,7 +303,7 @@ func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consume
 func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
@@ -279,14 +327,15 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggKey) error {
 	id, err := ParseID(key.id)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
 	if err := d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil); err != nil {
 		return err
 	}
-	res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ?`, esSnapsTable(m)), key.id)
+	owned, args := ownedBy(m, key.tenant, []any{key.id})
+	res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned), args...)
 	if err != nil {
 		return err
 	}
@@ -297,27 +346,28 @@ func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggK
 	}
 	// Die Zeile hat meist schon diese Version; ohne das Zurücksetzen bliebe
 	// sie stehen. Ein gleichzeitiger Append gewinnt über seine höhere Version.
+	owned, args = ownedBy(m, key.tenant, []any{key.id, agg.version})
 	if _, err := q.ExecContext(ctx, fmt.Sprintf(
-		`UPDATE %q SET "aggregate_seq" = 0 WHERE "id" = ? AND "aggregate_seq" <= ?`, m.table), key.id, agg.version); err != nil {
+		`UPDATE %q SET "aggregate_seq" = 0 WHERE "id" = ? AND "aggregate_seq" <= ?%s`, m.table, owned), args...); err != nil {
 		return err
 	}
 	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, inst.Elem(), agg.version)
 }
 
 type aggKey struct {
-	id, geo string
-	tenant  ID
+	aggRef
+	geo string
 }
 
-// aggregateKeys liest die nächsten Aggregate nach after, sortiert nach ID.
+// aggregateKeys liest die Aggregate der nächsten rebuildBatch IDs nach after,
+// bei gleicher ID eines je Mandant. Die Grenze kommt aus dem Primärschlüssel,
+// sonst sortierte jeder Stapel den ganzen Rest.
 func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after string) ([]aggKey, error) {
-	tenantCol := "''"
-	if m.tenanted() {
-		tenantCol = "MAX(tenant_id)"
-	}
-	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT aggregate_id, MAX(geo), %s FROM %q
-		WHERE aggregate_id > ? GROUP BY aggregate_id ORDER BY aggregate_id LIMIT %d`,
-		tenantCol, esEventsTable(m), rebuildBatch), after)
+	ev := esEventsTable(m)
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo) FROM %[2]q
+		WHERE aggregate_id > ? AND aggregate_id <= (SELECT MAX(n.aggregate_id) FROM
+			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ? ORDER BY aggregate_id LIMIT %[3]d) n)
+		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch), after, after)
 	if err != nil {
 		return nil, err
 	}
@@ -325,14 +375,8 @@ func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after strin
 	var out []aggKey
 	for rows.Next() {
 		var k aggKey
-		var tenant string
-		if err := rows.Scan(&k.id, &k.geo, &tenant); err != nil {
+		if k.aggRef, err = scanAggRef(m, rows, &k.geo); err != nil {
 			return nil, err
-		}
-		if m.tenanted() {
-			if k.tenant, err = ParseID(tenant); err != nil {
-				return nil, err
-			}
 		}
 		out = append(out, k)
 	}
@@ -373,7 +417,7 @@ func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv refl
 	for _, f := range m.fields {
 		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
 		if err != nil {
-			return nil, err
+			return nil, aggregateFault(err)
 		}
 		row = append(row, v)
 	}
@@ -398,8 +442,9 @@ func (d *DB) readModelConflict(m *model, cols []string) string {
 	if d.partModel(m) {
 		target = `"id", "geo"`
 	}
-	return fmt.Sprintf(` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
+	query := fmt.Sprintf(` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
 		target, strings.Join(updates, ", "), m.table)
+	return query + sameOwner(m, fmt.Sprintf("%q", m.table), "excluded")
 }
 
 // reconcileProjection projiziert Aggregate nach, deren Read-Model-Zeile
@@ -411,38 +456,21 @@ func (d *DB) readModelConflict(m *model, cols []string) string {
 // Durchlauf es nach, statt es dauerhaft zu verlieren. Er läuft einmal je
 // Instanz, Model und Region, sobald sie die Projektions-Lease hält.
 func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) error {
-	ev := esEventsTable(m)
-	sel := `e."aggregate_id", '' AS tenant_id, MAX(e."aggregate_seq")`
-	group := `e."aggregate_id", r."aggregate_seq"`
-	if m.tenanted() {
-		sel = `e."aggregate_id", e."tenant_id", MAX(e."aggregate_seq")`
-		group = `e."aggregate_id", e."tenant_id", r."aggregate_seq"`
-	}
-	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"%s
+	group := aggColumns(m, "e.") + `, r."aggregate_seq"`
+	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"%s%s
 		WHERE 1 = 1%s GROUP BY %s HAVING r."aggregate_seq" IS NULL OR r."aggregate_seq" < MAX(e."aggregate_seq")`,
-		sel, ev, m.table, andRegion("r.geo", region), andRegion("e.geo", region), group)
-	type behind struct {
-		id     string
-		tenant ID
-	}
-	var todo []behind
+		aggColumns(m, "e."), esEventsTable(m), m.table, sameOwner(m, "r", "e"), andRegion("r.geo", region),
+		andRegion("e.geo", region), group)
+	var todo []aggRef
 	rows, err := d.qr().QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var b behind
-		var tenant string
-		var top int64
-		if err := rows.Scan(&b.id, &tenant, &top); err != nil {
+		b, err := scanAggRef(m, rows)
+		if err != nil {
 			rows.Close()
 			return err
-		}
-		if m.tenanted() {
-			if b.tenant, err = ParseID(tenant); err != nil {
-				rows.Close()
-				return err
-			}
 		}
 		todo = append(todo, b)
 	}
@@ -450,19 +478,15 @@ func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) e
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, b := range todo {
+	return keepGoing(todo, func(b aggRef) error {
 		geo, err := d.aggregateGeo(ctx, m, b.id, region)
 		if err != nil {
 			return err
 		}
-		err = d.Tx(ctx, func(tx Tx) error {
+		return d.Tx(ctx, func(tx Tx) error {
 			return d.projectAggregate(ctx, tx.q(), m, b.id, b.tenant, geo)
 		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // --- Reaktoren (OnEvent) ---
@@ -484,7 +508,8 @@ func Named(name string) ConsumerOption {
 }
 
 // checkReactors lehnt doppelte Konsumentennamen ab: beide teilten sich einen
-// Checkpoint, und der zweite bekäme nie ein Event.
+// Checkpoint, und der zweite bekäme nie ein Event. Ein ungültiges Muster passte
+// auf keines, der Checkpoint liefe trotzdem weiter.
 func (d *DB) checkReactors() error {
 	d.reactorMu.Lock()
 	defer d.reactorMu.Unlock()
@@ -494,8 +519,19 @@ func (d *DB) checkReactors() error {
 			return fmt.Errorf("orm: OnEvent-Konsument %q ist doppelt — mit orm.Named unterscheiden", r.name)
 		}
 		seen[r.name] = true
+		if _, err := r.matches(""); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func (r *reactor) matches(name string) (bool, error) {
+	ok, err := path.Match(r.pattern, name)
+	if err != nil {
+		return false, fmt.Errorf("orm: OnEvent-Konsument %q: ungültiges Muster %q: %w", r.name, r.pattern, err)
+	}
+	return ok, nil
 }
 
 // OnEvent registriert einen persistenten, checkpointed Reaktor: at-least-once,
@@ -542,15 +578,19 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			return err
 		}
 		for _, row := range batch {
-			ce := d.cloudEvent(m, row)
-			name, _, ok := m.es.parseType(ce.Type)
-			matched := false
-			if ok {
-				matched, _ = path.Match(r.pattern, name)
+			ce, err := d.readEvent(ctx, d.qr(), m, row)
+			if err != nil {
+				return err // Checkpoint bleibt stehen
 			}
-			err := d.Tx(ctx, func(tx Tx) error {
+			name, _, ok := m.es.parseType(ce.Type)
+			matched, err := r.matches(name)
+			if err != nil {
+				return err
+			}
+			matched = matched && ok
+			err = d.Tx(ctx, func(tx Tx) error {
 				if matched {
-					if err := r.fn(finishing(ctx), ce, tx); err != nil {
+					if err := withoutPanic(func() error { return r.fn(finishing(ctx), ce, tx) }); err != nil {
 						return err
 					}
 				}
@@ -587,21 +627,15 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 	ev, sn := esEventsTable(m), esSnapsTable(m)
 
 	type candidate struct {
-		id     string
-		tenant ID
+		aggRef
 		cur    int64
 		oldest time.Time // ältestes Event (Basis für MaxAge ohne Snapshot)
 	}
 	var cands []candidate
 	{
-		sel := `"aggregate_id", MAX("aggregate_seq"), MIN("occurred_at")`
-		group := `"aggregate_id"`
-		if m.tenanted() {
-			sel = `"aggregate_id", "tenant_id", MAX("aggregate_seq"), MIN("occurred_at")`
-			group = `"aggregate_id", "tenant_id"`
-		}
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT %s FROM %q WHERE 1 = 1%s GROUP BY %s`,
-			sel, ev, andRegion("geo", region), group))
+		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
+			`SELECT %[1]s, MAX("aggregate_seq"), MIN("occurred_at") FROM %[2]q WHERE 1 = 1%[3]s GROUP BY %[1]s`,
+			aggColumns(m, ""), ev, andRegion("geo", region)))
 		if err != nil {
 			return err
 		}
@@ -609,12 +643,7 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 			var c candidate
 			var oldest string
 			var err error
-			if m.tenanted() {
-				err = rows.Scan(&c.id, &c.tenant, &c.cur, &oldest)
-			} else {
-				err = rows.Scan(&c.id, &c.cur, &oldest)
-			}
-			if err != nil {
+			if c.aggRef, err = scanAggRef(m, rows, &c.cur, &oldest); err != nil {
 				rows.Close()
 				return err
 			}
@@ -633,18 +662,19 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 		seq   int64
 		taken time.Time
 	}
-	snaps := map[string]snapState{}
+	snaps := map[aggRef]snapState{}
 	{
 		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
-			`SELECT "aggregate_id", MAX("aggregate_seq"), MAX("taken_at") FROM %q WHERE 1 = 1%s GROUP BY "aggregate_id"`,
-			sn, andRegion("geo", region)))
+			`SELECT %[1]s, MAX("aggregate_seq"), MAX("taken_at") FROM %[2]q WHERE 1 = 1%[3]s GROUP BY %[1]s`,
+			aggColumns(m, ""), sn, andRegion("geo", region)))
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var id, taken string
+			var taken string
 			var seq int64
-			if err := rows.Scan(&id, &seq, &taken); err != nil {
+			ref, err := scanAggRef(m, rows, &seq, &taken)
+			if err != nil {
 				rows.Close()
 				return err
 			}
@@ -652,7 +682,7 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 			if t, err := time.Parse(time.RFC3339Nano, taken); err == nil {
 				st.taken = t
 			}
-			snaps[id] = st
+			snaps[ref] = st
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -660,11 +690,11 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 		}
 	}
 
-	now := nowUTC()
-	for _, c := range cands {
-		st := snaps[c.id]
-		if c.cur <= st.seq {
-			continue
+	now, taken := nowUTC(), 0
+	return keepGoing(cands, func(c candidate) error {
+		st := snaps[c.aggRef]
+		if taken == maintainBatch || c.cur <= st.seq {
+			return nil
 		}
 		need := every > 0 && c.cur-st.seq >= int64(every)
 		if !need && maxAge > 0 {
@@ -675,19 +705,20 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 			need = !ref.IsZero() && now.Sub(ref) >= maxAge
 		}
 		if !need {
-			continue
+			return nil
 		}
 		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant, region); err != nil {
 			return err
 		}
-	}
-	return nil
+		taken++
+		return nil
+	})
 }
 
 func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID, region string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
@@ -704,18 +735,39 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 		return err
 	}
 	return d.Tx(ctx, func(tx Tx) error {
-		if held, err := d.holdHome(ctx, tx.q(), m, aggID, agg.version, geo); err != nil || !held {
-			return err
-		}
 		return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo)
 	})
 }
 
-// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab.
+// holdEvent sperrt das Event (aggID, seq) bis zum Ende der Tx: Weder ein Umzug
+// noch ein Purge entfernt es dann unter dem Schreiber. false heißt, es ist weg.
+// holdHome genügt dafür nicht, es prüft nur partitionierte Tabellen.
+func (d *DB) holdEvent(ctx context.Context, q queryer, m *model, aggID string, tenant ID, seq int64, geo string) (bool, error) {
+	owned, args := ownedBy(m, tenant, []any{aggID, seq})
+	query := fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? AND aggregate_seq = ?%s`, esEventsTable(m), owned)
+	inGeo, args := d.geoIs(geo, args)
+	query += ` AND ` + inGeo
+	if d.dial.forUpdate() != "" { // SQLite hat ohnehin nur einen Schreiber
+		query += ` FOR SHARE`
+	}
+	var held int
+	err := q.QueryRowContext(ctx, query, args...).Scan(&held)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab, aber nur,
+// solange es das Event dazu noch gibt.
 func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string) error {
-	state, err := marshalSnapshot(agg.self)
+	held, err := d.holdEvent(ctx, q, m, agg.id.String(), tenant, agg.version, geo)
+	if err != nil || !held {
+		return err
+	}
+	state, err := marshalSnapshot(m, agg.self)
 	if err != nil {
-		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err))
 	}
 	sn, aggID := esSnapsTable(m), agg.id.String()
 	cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
@@ -730,14 +782,23 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 	}
 	query := insertSQL(sn, cols) + fmt.Sprintf(` ON CONFLICT (%s)
 		DO UPDATE SET taken_at = excluded.taken_at, state = excluded.state`, target)
+	if m.tenanted() {
+		query += fmt.Sprintf(` WHERE %q.tenant_id = excluded.tenant_id`, sn)
+	}
 	if _, err := q.ExecContext(ctx, query, vals...); err != nil {
 		return err
 	}
+	return d.pruneSnapshots(ctx, q, m, aggID, tenant, geo)
+}
+
+// pruneSnapshots räumt die Stände eines Aggregats bis auf die jüngsten ab.
+func (d *DB) pruneSnapshots(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	inGeo, args := d.geoIs(geo, []any{aggID})
+	owned, args := ownedBy(m, tenant, args)
 	prune := fmt.Sprintf(`DELETE FROM %[1]q WHERE aggregate_id = ? AND %[2]s AND aggregate_seq NOT IN
 		(SELECT aggregate_seq FROM %[1]q WHERE aggregate_id = ? AND %[2]s ORDER BY aggregate_seq DESC LIMIT %[3]d)`,
-		sn, inGeo, max(m.opts.snapshotKeepLast, 1))
-	_, err = q.ExecContext(ctx, prune, append(args, args...)...)
+		esSnapsTable(m), inGeo+owned, max(m.opts.snapshotKeepLast, 1))
+	_, err := q.ExecContext(ctx, prune, append(args, args...)...)
 	return err
 }
 
@@ -752,99 +813,82 @@ func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
 	if m.opts.snapshotDisabled {
 		return nil // ohne Snapshots keine sichere Archiv-Grenze
 	}
-	ev, arch, sn := esEventsTable(m), esArchiveTable(m), esSnapsTable(m)
-
-	// Archiv-Grenze je Aggregat: der zweitjüngste Snapshot.
-	type bound struct {
-		id  string
-		seq int64
-	}
-	var bounds []bound
-	{
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`
-			SELECT s.aggregate_id, MAX(s.aggregate_seq) FROM %q s
-			WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %q s2 WHERE s2.aggregate_id = s.aggregate_id%s)%s
-			GROUP BY s.aggregate_id`, sn, sn, andRegion("s2.geo", region), andRegion("s.geo", region)))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var b bound
-			if err := rows.Scan(&b.id, &b.seq); err != nil {
-				rows.Close()
-				return err
-			}
-			bounds = append(bounds, b)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-	}
-	if len(bounds) == 0 {
-		return nil
-	}
-
-	// Projektions-Checkpoints je Geo (Obergrenze der Log-Sequenz).
-	cps := map[string]int64{}
-	geos, err := d.workGeos(ctx, m, region)
+	jobs, err := d.archiveCandidates(ctx, m, region)
 	if err != nil {
 		return err
 	}
-	for _, geo := range geos {
-		cp, err := getCheckpoint(ctx, d.qr(), "projection:"+m.table, geo)
+	return keepGoing(jobs, func(j archiveJob) error {
+		err := d.Tx(ctx, func(tx Tx) error { return d.archiveAggregate(ctx, tx.q(), m, j) })
 		if err != nil {
-			return err
+			return fmt.Errorf("orm: Archivierung %s: %w", m.name, err)
 		}
-		cps[geo] = cp
-	}
+		return nil
+	})
+}
 
-	cols := `"aggregate_id", "aggregate_seq", "geo", "seq", "event_id", "occurred_at", "type_id", "data"`
-	if m.tenanted() {
-		cols += `, "tenant_id"`
+// archiveJob: die Events eines Aggregats bis bound, soweit die Projektion der
+// Region geo sie gelesen hat.
+type archiveJob struct {
+	aggRef
+	geo               string
+	bound, checkpoint int64
+}
+
+// archiveCandidates liefert die Aggregate, deren ältestes Event im Hot-Log
+// unter der Archiv-Grenze liegt: der zweitjüngste Snapshot.
+func (d *DB) archiveCandidates(ctx context.Context, m *model, region string) ([]archiveJob, error) {
+	ev, sn := esEventsTable(m), esSnapsTable(m)
+	bounds := fmt.Sprintf(`SELECT %[1]s, MAX(s.aggregate_seq) AS bound FROM %[2]q s
+		WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %[2]q s2
+			WHERE s2.aggregate_id = s.aggregate_id%[3]s%[4]s)%[5]s
+		GROUP BY %[1]s`,
+		aggColumns(m, "s."), sn, sameOwner(m, "s2", "s"), andRegion("s2.geo", region), andRegion("s.geo", region))
+	query := fmt.Sprintf(`SELECT %[1]s, b.bound, e.geo, c.seq FROM (%[2]s) b
+		JOIN %[3]q e ON e.aggregate_id = b.aggregate_id%[4]s AND e.aggregate_seq =
+			(SELECT MIN(f.aggregate_seq) FROM %[3]q f WHERE f.aggregate_id = b.aggregate_id%[5]s%[6]s)
+		JOIN ormpp_checkpoints c ON c.consumer = ? AND c.geo = e.geo
+		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s LIMIT %[8]d`,
+		aggColumns(m, "b."), bounds, ev, sameOwner(m, "e", "b"), sameOwner(m, "f", "b"),
+		andRegion("f.geo", region), andRegion("e.geo", region), maintainBatch)
+	rows, err := d.qr().QueryContext(ctx, query, "projection:"+m.table)
+	if err != nil {
+		return nil, err
 	}
-	inRegion := andRegion("geo", region)
-	for _, b := range bounds {
-		// Heimat-Geo des Aggregats (Geo-Pinning) für die Checkpoint-Grenze.
-		var geo string
-		switch err := d.qr().QueryRowContext(ctx,
-			fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ?%s ORDER BY aggregate_seq DESC LIMIT 1`, ev, inRegion),
-			b.id).Scan(&geo); err {
-		case nil:
-		case sql.ErrNoRows:
-			continue // bereits vollständig archiviert
-		default:
-			return err
+	defer rows.Close()
+	var jobs []archiveJob
+	for rows.Next() {
+		var j archiveJob
+		if j.aggRef, err = scanAggRef(m, rows, &j.bound, &j.geo, &j.checkpoint); err != nil {
+			return nil, err
 		}
-		cp := cps[geo]
-		if cp == 0 {
-			continue
-		}
-		err := d.Tx(ctx, func(tx Tx) error {
-			// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt
-			// zurück: Er wartet auf die gesperrten Zeilen.
-			if d.partModel(m) {
-				lock := fmt.Sprintf(`SELECT seq FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s%s`,
-					ev, inRegion, d.dial.forUpdate())
-				if _, err := tx.q().ExecContext(ctx, lock, b.id, b.seq, cp); err != nil {
-					return err
-				}
-			}
-			move := fmt.Sprintf(`INSERT INTO %q (%s) SELECT %s FROM %q
-				WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s ON CONFLICT DO NOTHING`,
-				arch, cols, cols, ev, inRegion)
-			if _, err := tx.q().ExecContext(ctx, move, b.id, b.seq, cp); err != nil {
-				return err
-			}
-			del := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?%s`, ev, inRegion)
-			_, err := tx.q().ExecContext(ctx, del, b.id, b.seq, cp)
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("orm: Archivierung %s (%s): %w", m.name, b.id, err)
-		}
+		jobs = append(jobs, j)
 	}
-	return nil
+	return jobs, rows.Err()
+}
+
+// archiveAggregate kopiert die Events ins Archiv und löscht sie im Hot-Log.
+func (d *DB) archiveAggregate(ctx context.Context, q queryer, m *model, j archiveJob) error {
+	ev, arch := esEventsTable(m), esArchiveTable(m)
+	inGeo, args := d.geoIs(j.geo, []any{j.id, j.bound, j.checkpoint})
+	owned, args := ownedBy(m, j.tenant, args)
+	which := `aggregate_id = ? AND aggregate_seq <= ? AND seq <= ? AND ` + inGeo + owned
+	// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt zurück, ein
+	// Purge die Kopie: Beide warten auf die gesperrten Zeilen.
+	lock := fmt.Sprintf(`SELECT seq FROM %q WHERE %s%s`, ev, which, d.dial.forUpdate())
+	if _, err := q.ExecContext(ctx, lock, args...); err != nil {
+		return err
+	}
+	move := fmt.Sprintf(`INSERT INTO %[1]q (%[2]s) SELECT %[2]s FROM %[3]q WHERE %[4]s ON CONFLICT DO NOTHING`,
+		arch, esEventSelect(m), ev, which)
+	if _, err := q.ExecContext(ctx, move, args...); err != nil {
+		return err
+	}
+	// Gelöscht wird nur, was im Archiv steht.
+	del := fmt.Sprintf(`DELETE FROM %[1]q WHERE %[2]s AND EXISTS (SELECT 1 FROM %[3]q a
+		WHERE a.aggregate_id = %[1]q.aggregate_id AND a.aggregate_seq = %[1]q.aggregate_seq%[4]s)`,
+		ev, which, arch, sameOwner(m, "a", fmt.Sprintf("%q", ev)))
+	_, err := q.ExecContext(ctx, del, args...)
+	return err
 }
 
 // --- Read-your-writes & Rebuild ---
@@ -895,6 +939,7 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 	if m == nil || m.kind != kindEventSourced {
 		return fmt.Errorf("orm: RebuildProjection[%T]: kein registriertes EventSourced-Model", *new(T))
 	}
+	var broken []error
 	for after := ""; ; {
 		keys, err := d.aggregateKeys(ctx, readQ(h), m, after)
 		if err != nil {
@@ -903,21 +948,27 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 		if len(keys) == 0 {
 			break
 		}
-		err = inTransaction(ctx, h, func(h Handle) error {
-			for _, k := range keys {
-				if err := d.rebuildAggregate(ctx, h.q(), m, k); err != nil {
-					return err
-				}
-			}
-			return nil
+		var failed []error
+		err = inTransaction(ctx, h, func(h Handle) (err error) {
+			failed, err = eachAggregate(ctx, h, keys, func(k aggKey) error {
+				return d.rebuildAggregate(ctx, h.q(), m, k)
+			})
+			return err
 		})
 		if err != nil {
 			return err
 		}
+		broken = append(broken, failed...)
 		after = keys[len(keys)-1].id
 	}
-	_, err := h.q().ExecContext(ctx, fmt.Sprintf(
-		`DELETE FROM %q WHERE "id" NOT IN (SELECT aggregate_id FROM %q)`, m.table, esEventsTable(m)))
+	return errors.Join(append(broken, d.deleteOrphanedRows(ctx, h.q(), m))...)
+}
+
+// deleteOrphanedRows entfernt Read-Model-Zeilen ohne Ereignisse ihres Mandanten.
+func (d *DB) deleteOrphanedRows(ctx context.Context, q queryer, m *model) error {
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`DELETE FROM %[1]q WHERE NOT EXISTS (SELECT 1 FROM %[2]q e WHERE e.aggregate_id = %[1]q."id"%[3]s)`,
+		m.table, esEventsTable(m), sameOwner(m, "e", fmt.Sprintf("%q", m.table))))
 	return err
 }
 

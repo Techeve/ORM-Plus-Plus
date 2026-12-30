@@ -488,7 +488,8 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 			seq, _ := rawInt(raws[len(m.fields)+1])
 			rec["id"] = aggID.String()
 			rec["aggregate_seq"] = seq
-		} else if hidden := hiddenFields(m, inst.Elem()); len(hidden) > 0 {
+		}
+		if hidden := hiddenFields(m, inst.Elem()); len(hidden) > 0 {
 			rec["hidden"] = hidden
 		}
 		if err := enc.Encode(rec); err != nil {

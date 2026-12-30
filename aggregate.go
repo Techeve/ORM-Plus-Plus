@@ -1,12 +1,14 @@
 package orm
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"reflect"
 	"strings"
 	"time"
@@ -134,32 +136,10 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 	}
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
 	if upToTime == nil && !m.opts.snapshotDisabled {
-		query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?`, esSnapsTable(m))
-		args := []any{agg.id.String()}
-		if m.tenanted() {
-			query += ` AND tenant_id = ?`
-			args = append(args, tenant.String())
-		}
-		if geo != "" {
-			var cond string
-			cond, args = d.geoIs(geo, args)
-			query += ` AND ` + cond
-		}
-		if upToSeq > 0 {
-			query += ` AND aggregate_seq <= ?`
-			args = append(args, upToSeq)
-		}
-		query += ` ORDER BY aggregate_seq DESC LIMIT 1`
-		var seq int64
-		var state []byte
-		switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); err {
-		case nil:
-			if err := restoreSnapshot(agg.self, state); err != nil {
-				return fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err)
-			}
-			agg.version = seq
-		case sql.ErrNoRows:
-		default:
+		switch err := d.loadSnapshot(ctx, q, m, agg, tenant, geo, upToSeq); {
+		case errors.Is(err, errSnapshotIncomplete):
+			upToSeq = cmp.Or(upToSeq, math.MaxInt64) // ohne Stand auch aus dem Archiv falten
+		case err != nil:
 			return err
 		}
 	}
@@ -169,6 +149,35 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 		return d.foldInto(ctx, q, m, agg, tenant, "", upToSeq, upToTime)
 	}
 	return err
+}
+
+// loadSnapshot stellt den jüngsten Stand bis upToSeq her, falls es einen gibt.
+func (d *DB) loadSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64) error {
+	owned, args := ownedBy(m, tenant, []any{agg.id.String()})
+	query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned)
+	if geo != "" {
+		var cond string
+		cond, args = d.geoIs(geo, args)
+		query += ` AND ` + cond
+	}
+	if upToSeq > 0 {
+		query += ` AND aggregate_seq <= ?`
+		args = append(args, upToSeq)
+	}
+	query += ` ORDER BY aggregate_seq DESC LIMIT 1`
+	var seq int64
+	var state []byte
+	switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := restoreSnapshot(m, agg.self, state); err != nil {
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err))
+	}
+	agg.version = seq
+	return nil
 }
 
 // errGeoGap: In der gelesenen Region fehlt der Anfang des Aggregats.
@@ -224,41 +233,112 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if upToTime != nil && t.After(*upToTime) {
 			break
 		}
 		full, ok := d.esTypes.typeOf(typeID)
 		if !ok {
-			return fmt.Errorf("orm: unbekannte type_id %d in %s", typeID, esEventsTable(m))
+			// Erst den Cursor freigeben, dann nachladen und ab hier weiterfalten.
+			rows.Close()
+			if _, err := d.typeName(ctx, q, typeID); errors.Is(err, errUnknownTypeID) {
+				return aggregateFault(fmt.Errorf("%w in %s", err, esEventsTable(m)))
+			} else if err != nil {
+				return err
+			}
+			return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		payload, decl, err := d.decodePayload(m, full, data)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if err := ap.Apply(Event{Type: decl.name, Version: decl.version, Time: t, Seq: seq, Payload: payload}); err != nil {
-			return fmt.Errorf("orm: %s.Apply: %w", m.name, err)
+			return aggregateFault(fmt.Errorf("orm: %s.Apply: %w", m.name, err))
 		}
 		agg.version, agg.updatedAt = seq, t
 	}
 	return rows.Err()
 }
 
-// restoreSnapshot stellt den Zustand her — SnapshotUnmarshal, wenn das
-// Model es implementiert, sonst JSON.
-func restoreSnapshot(self any, state []byte) error {
-	if su, ok := self.(interface{ SnapshotUnmarshal([]byte) error }); ok {
-		return su.SnapshotUnmarshal(state)
+// --- Snapshot-Format ---
+
+type snapshotMarshaler interface{ SnapshotMarshal() ([]byte, error) }
+type snapshotUnmarshaler interface{ SnapshotUnmarshal([]byte) error }
+
+// snapshotHidden ist der Zusatz im Standard-Snapshot für Felder mit json:"-";
+// ältere Instanzen übergehen ihn beim Lesen.
+const snapshotHidden = "$ormpp_hidden"
+
+var errSnapshotIncomplete = errors.New(`orm: Snapshot ohne die Felder mit json:"-"`)
+
+// unseenByJSON sind die Felder, die der Standard-Snapshot gesondert trägt.
+func unseenByJSON(m *model, self any) []*field {
+	if _, own := self.(snapshotMarshaler); own {
+		return nil
 	}
-	return json.Unmarshal(state, self)
+	var out []*field
+	for _, f := range m.fields {
+		if f.jsonSkip {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
-func marshalSnapshot(self any) ([]byte, error) {
-	if sm, ok := self.(interface{ SnapshotMarshal() ([]byte, error) }); ok {
+// restoreSnapshot stellt den Zustand her — SnapshotUnmarshal, wenn das
+// Model es implementiert, sonst JSON.
+func restoreSnapshot(m *model, self any, state []byte) error {
+	if su, ok := self.(snapshotUnmarshaler); ok {
+		return su.SnapshotUnmarshal(state)
+	}
+	fields := unseenByJSON(m, self)
+	var extra struct {
+		Hidden map[string]json.RawMessage `json:"$ormpp_hidden"`
+	}
+	if len(fields) > 0 {
+		if err := json.Unmarshal(state, &extra); err != nil {
+			return errSnapshotIncomplete
+		}
+	}
+	for _, f := range fields {
+		if _, ok := extra.Hidden[f.name]; !ok {
+			return errSnapshotIncomplete
+		}
+	}
+	if err := json.Unmarshal(state, self); err != nil {
+		return err
+	}
+	rv := reflect.ValueOf(self).Elem()
+	for _, f := range fields {
+		if err := json.Unmarshal(extra.Hidden[f.name], rv.FieldByIndex(f.index).Addr().Interface()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func marshalSnapshot(m *model, self any) ([]byte, error) {
+	if sm, ok := self.(snapshotMarshaler); ok {
 		return sm.SnapshotMarshal()
 	}
-	return json.Marshal(self)
+	state, err := json.Marshal(self)
+	fields := unseenByJSON(m, self)
+	if err != nil || len(fields) == 0 {
+		return state, err
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(state, &object) != nil || object == nil {
+		return state, nil // eigenes MarshalJSON ohne Objekt: Laden faltet dann aus den Events
+	}
+	rv, hidden := reflect.ValueOf(self).Elem(), map[string]any{}
+	for _, f := range fields {
+		hidden[f.name] = rv.FieldByIndex(f.index).Addr().Interface()
+	}
+	if object[snapshotHidden], err = json.Marshal(hidden); err != nil {
+		return nil, err
+	}
+	return json.Marshal(object)
 }
 
 // --- Schreiben ---
@@ -306,7 +386,9 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	}
 	switch {
 	case a.rt.h.inTx():
-		err = a.writeAppend(ctx, a.rt.h.q(), p)
+		// Der Aufrufer kann trotz Fehler festschreiben: Der Sicherungspunkt nimmt
+		// genau diese Events zurück, auch wenn ctx schon beendet ist.
+		err = atomically(context.WithoutCancel(ctx), a.rt.h, func() error { return a.writeAppend(ctx, a.rt.h, p) })
 	case d.writesInBulk():
 		err = a.queueAppend(ctx, p)
 	default:
@@ -418,7 +500,12 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
-		sts[i] = stagedEvent{decl: decl, payload: p, data: data, eventID: NewID().String()}
+		// Apply bekommt, was auch das Falten später liest.
+		stored, err := decodeCurrent(decl, data)
+		if err != nil {
+			return nil, err
+		}
+		sts[i] = stagedEvent{decl: decl, payload: stored, data: data, eventID: NewID().String()}
 	}
 	return sts, nil
 }
@@ -432,19 +519,37 @@ var errHomeMoved = fmt.Errorf("orm: Aggregat ist umgezogen: %w", ErrVersionConfl
 // ab dem ersten Event am Aggregat, unabhängig vom Context.
 func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) error {
 	p.top = 0
-	top, found, err := a.logTop(ctx, q)
-	if err != nil || !found {
+	top, found, err := a.logTop(ctx, q, p.tenant)
+	if err != nil {
 		return err
 	}
-	// Der Context kann inzwischen einem anderen Tenant gehören.
-	if a.rt.m.tenanted() && top.tenant != p.tenant.String() {
-		return ErrNotFound
+	if !found {
+		return a.checkOwner(ctx, q)
 	}
 	if top.version > a.version {
 		return ErrVersionConflict
 	}
 	p.geo, p.top = top.geo, top.version
 	return nil
+}
+
+// checkOwner: Hat ein geladenes Aggregat kein eigenes Event im Log, darf unter
+// seiner ID auch keines eines anderen Mandanten liegen. Sonst gehört der
+// Context inzwischen einem anderen Mandanten.
+func (a *Aggregate) checkOwner(ctx context.Context, q queryer) error {
+	if a.version == 0 || !a.rt.m.tenanted() {
+		return nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? LIMIT 1`,
+		esEventsTable(a.rt.m)), a.id.String()).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	return ErrNotFound
 }
 
 // logRow ist die Log-Zeile des i-ten Events in der Reihenfolge von logColumns.
@@ -473,6 +578,48 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 	return nil
 }
 
+// applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
+// geändert haben, bevor etwas geschrieben ist.
+func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
+	m := a.rt.m
+	before := a.refTargets()
+	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	check := &repo[Aggregate]{h: h, m: m}
+	for f, target := range a.refTargets() {
+		if target == before[f] || target.IsZero() {
+			continue
+		}
+		if err := check.checkRef(ctx, f, reflect.ValueOf(target), p.tenant); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refTargets sind die Ziele der ref-Felder; der Nullwert heißt "kein Verweis".
+func (a *Aggregate) refTargets() map[*field]ID {
+	var out map[*field]ID
+	for _, f := range a.rt.m.fields {
+		if f.ref == nil {
+			continue
+		}
+		if out == nil {
+			out = map[*field]ID{}
+		}
+		var target ID
+		v := reflect.ValueOf(a.self).Elem().FieldByIndex(f.index)
+		if v.Kind() != reflect.Pointer {
+			target = v.Interface().(ID)
+		} else if !v.IsNil() {
+			target = v.Elem().Interface().(ID)
+		}
+		out[f] = target
+	}
+	return out
+}
+
 // stateRow ist die Read-Model-Zeile nach Apply. Sie geht in derselben
 // Transaktion wie die Events hinaus: Damit stimmt das Read-Model ab dem Commit
 // auf jedem Knoten, ohne auf einen Worker zu warten. Der bleibt das Netz
@@ -488,7 +635,7 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 	if err := a.checkTop(ctx, d.qr(), p); err != nil {
 		return err
 	}
-	if err := a.applyStaged(p); err != nil {
+	if err := a.applyChecked(ctx, a.rt.h, p); err != nil {
 		return err
 	}
 	for attempt := 1; ; attempt++ {
@@ -533,7 +680,7 @@ const appendRetries = 8
 func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 	d, log := a.rt.h.db(), esEventsTable(a.rt.m)
 	for attempt := 1; ; attempt++ {
-		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx.q(), p) })
+		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx, p) })
 		if err == nil || p.applied || attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
 			return err
 		}
@@ -541,10 +688,13 @@ func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 	}
 }
 
-// writeAppend schreibt in der laufenden Transaktion.
-func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend) error {
-	d, m := a.rt.h.db(), a.rt.m
+// writeAppend schreibt in der laufenden Transaktion von h.
+func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend) error {
+	d, m, q := a.rt.h.db(), a.rt.m, h.q()
 	if err := a.lockHome(ctx, q, p); err != nil {
+		return err
+	}
+	if err := a.applyChecked(ctx, h, p); err != nil {
 		return err
 	}
 	last, err := d.lastGeoSeq(ctx, q, m, p.geo)
@@ -561,10 +711,6 @@ func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend
 		if _, err := q.ExecContext(ctx, m.es.sqlInsert, append(row, p.lastSeq)...); err != nil {
 			return err
 		}
-	}
-	// Ein Apply-Fehler nimmt die Events mit der Transaktion zurück.
-	if err := a.applyStaged(p); err != nil {
-		return err
 	}
 	state, err := a.stateRow(p)
 	if err != nil {
@@ -601,8 +747,8 @@ func (d *DB) lastGeoSeq(ctx context.Context, q queryer, m *model, geo string) (l
 }
 
 type logPos struct {
-	version     int64
-	geo, tenant string
+	version int64
+	geo     string
 }
 
 // logTop liest Log-Spitze und Heimat-Geo des Aggregats. Im
@@ -610,11 +756,13 @@ type logPos struct {
 // den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
 // es in allen Regionen gesucht: sonst legte der Append es in der falschen
 // Region neu an und das Geo-Pinning risse.
-func (a *Aggregate) logTop(ctx context.Context, q queryer) (top logPos, found bool, err error) {
+func (a *Aggregate) logTop(ctx context.Context, q queryer, tenant ID) (top logPos, found bool, err error) {
 	d, m := a.rt.h.db(), a.rt.m
+	owned, args := ownedBy(m, tenant, []any{a.id.String()})
 	read := func(scope string) error {
-		return q.QueryRowContext(ctx, m.es.sqlTop+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, a.id.String()).
-			Scan(&top.version, &top.geo, &top.tenant)
+		var owner string // sqlTop liest die Spalte mit
+		return q.QueryRowContext(ctx, m.es.sqlTop+owned+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, args...).
+			Scan(&top.version, &top.geo, &owner)
 	}
 	scope := ""
 	if home, ok := d.homeGeo(ctx, m); ok {
@@ -684,6 +832,9 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	if err != nil {
 		return nil, err
 	}
+	if upToTime == nil && upToSeq < 1 {
+		return nil, ErrNotFound // unterhalb der ersten Version gibt es keinen Stand
+	}
 	fresh := reflect.New(m.goType).Interface()
 	freshAgg := wireAggregate(m, fresh, a.rt.h, a.id)
 	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), upToSeq, upToTime); err != nil {
@@ -733,7 +884,12 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 				return
 			}
 			for _, r := range batch {
-				if !yield(d.cloudEvent(m, r), nil) {
+				ce, err := d.readEvent(ctx, readQ(a.rt.h), m, r)
+				if err != nil {
+					yield(CloudEvent{}, err)
+					return
+				}
+				if !yield(ce, nil) {
 					return
 				}
 				after = r.aggSeq

@@ -875,7 +875,7 @@ func (d *DB) replaceAtTarget(ctx context.Context, h Handle, m *model, table stri
 		err := inTransaction(ctx, h, func(h Handle) error {
 			return atomically(ctx, h, func() error {
 				if d.partModel(m) {
-					if err := dropOutdated(ctx, h.q(), table, key, f, to); err != nil {
+					if err := dropOutdated(ctx, h.q(), table, ownerKey(m, key), f, to); err != nil {
 						return err
 					}
 				}
@@ -961,7 +961,7 @@ func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter
 	if err != nil || len(batch) == 0 {
 		return 0, err
 	}
-	archived, err := archivedRefs(ctx, h.q(), m, batch, from, to)
+	archived, err := archivedRefs(ctx, h.q(), m, batch, f, from, to)
 	if err != nil {
 		return 0, err
 	}
@@ -974,7 +974,7 @@ func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter
 // archivedRefs liefert die archivierten Events der Aggregate eines Stapels.
 // Reaktoren lesen Hot-Log und Archiv in einer Sequenz: Behielte das Archiv
 // seine Nummern, spränge ihr Lesezeiger am Ziel über die neu nummerierten.
-func archivedRefs(ctx context.Context, q queryer, m *model, batch []eventRef, from []string, to string) ([]eventRef, error) {
+func archivedRefs(ctx context.Context, q queryer, m *model, batch []eventRef, f geoFilter, from []string, to string) ([]eventRef, error) {
 	var ids []string
 	seen := map[string]bool{}
 	for _, r := range batch {
@@ -988,9 +988,9 @@ func archivedRefs(ctx context.Context, q queryer, m *model, batch []eventRef, fr
 	for in, args := range inIDs(ids) {
 		refs, err := queryEventRefs(ctx, q, arch, fmt.Sprintf(
 			`SELECT "aggregate_id", "aggregate_seq", "geo", "seq" FROM %[1]q AS a
-			 WHERE a.geo IN (%[2]s) AND a.aggregate_id%[3]s AND NOT EXISTS (SELECT 1 FROM %[1]q b
-				WHERE b.aggregate_id = a.aggregate_id AND b.aggregate_seq = a.aggregate_seq AND b.geo = %[4]s)`,
-			arch, sqlLits(from), in, sqlLit(to)), args)
+			 WHERE a.geo IN (%[2]s) AND a.aggregate_id%[3]s AND %[5]s AND NOT EXISTS (SELECT 1 FROM %[1]q b
+				WHERE b.aggregate_id = a.aggregate_id AND b.aggregate_seq = a.aggregate_seq AND b.geo = %[4]s%[6]s)`,
+			arch, sqlLits(from), in, sqlLit(to), f.cond, sameOwner(m, "b", "a")), append(args, f.args...))
 		if err != nil {
 			return nil, err
 		}
