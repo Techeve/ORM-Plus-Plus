@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // EncryptFields ist der In-Place-Migrationsschritt für die
@@ -334,11 +335,17 @@ func (d *DB) openStored(f *field, cell cellRef, raw any) ([]byte, bool, error) {
 	if !ok {
 		return nil, false, fmt.Errorf("unerwarteter Typ %T", raw)
 	}
-	if !looksEncrypted(blob) {
+	// Ciphertext ist immer binär gespeichert, Text also Klartext.
+	if _, text := raw.(string); text || !looksEncrypted(blob) {
 		return blob, false, nil
 	}
-	// Ein Fehler heißt hier: Schlüssel gerade nicht verfügbar.
-	// Als Klartext behandelt würde der Wert doppelt verschlüsselt.
 	plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
-	return plain, err == nil, err
+	if err == nil {
+		return plain, true, nil
+	}
+	// Ein fehlender Schlüssel darf nie doppelt verschlüsseln: Ciphertext trägt Zufallsbytes und ist praktisch nie UTF-8.
+	if d.opts.requireBound || macKind(f) != dString || !utf8.Valid(blob) {
+		return nil, false, fmt.Errorf("weder zu öffnen noch sicher als Klartext erkennbar: %w", err)
+	}
+	return blob, false, nil
 }
