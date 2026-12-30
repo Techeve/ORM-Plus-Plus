@@ -16,6 +16,7 @@ type indexSpec struct {
 	cols        []string
 	prefix      string // Spalte, deren Präfix-Schlüssel hinter cols folgt
 	unique      bool
+	contested   bool // eine andere Regel des Models hieß genauso
 }
 
 // columns sind alle Spalten, auf denen der Index liegt.
@@ -205,30 +206,47 @@ func anyStartsWith(specs []indexSpec, col string) bool {
 	})
 }
 
-// asCatalogNames wirft doppelte Namen weg (der erste gewinnt) und kürzt wie
-// PostgreSQL. Fielen dabei zwei zusammen, bekommt der zweite einen Hash.
+// asCatalogNames wirft doppelte Regeln weg und kürzt Namen wie PostgreSQL.
+// Heißen verschiedene Regeln gleich, behält die erste den Namen, die anderen
+// bekommen einen Hash; fallen Namen erst beim Kürzen zusammen, ebenso.
 func asCatalogNames(specs []indexSpec) []indexSpec {
-	declared, taken := map[string]bool{}, map[string]bool{}
+	holder := map[string]int{} // deklarierter Name → Stelle in out
+	seen, taken := map[string]bool{}, map[string]bool{}
 	var out []indexSpec
 	for _, s := range specs {
-		if declared[s.name] {
+		declared, rule := s.name, s.name+"@"+s.rule()
+		if seen[rule] {
 			continue
 		}
-		declared[s.name] = true
-		name := clipName(s.name, pgMaxName)
-		if taken[name] {
-			name = hashedName(s.name, pgMaxName)
+		seen[rule] = true
+		if first, dup := holder[declared]; dup {
+			out[first].contested, s.contested = true, true
+			s.name = withHash(declared, rule, pgMaxName)
+		} else {
+			holder[declared] = len(out)
+			if s.name = clipName(declared, pgMaxName); taken[s.name] {
+				s.name = hashedName(declared, pgMaxName)
+			}
 		}
-		taken[name] = true
-		s.name = name
+		taken[s.name] = true
 		out = append(out, s)
 	}
 	return out
 }
 
+// rule sind die Schlüssel des Index ohne die Partitionsspalte: der Name bleibt
+// damit beim Umbau auf Partitionen derselbe.
+func (s indexSpec) rule() string {
+	keys := slices.DeleteFunc(slices.Clone(s.cols), func(c string) bool { return c == "geo" })
+	return strings.Join(keys, ",") + "|" + s.prefix
+}
+
 // hashedName kürzt auf n Bytes und bleibt über einen Hash des ganzen Namens eindeutig.
-func hashedName(name string, n int) string {
-	sum := sha256.Sum256([]byte(name))
+func hashedName(name string, n int) string { return withHash(name, name, n) }
+
+// withHash hängt an name den Hash von key an und bleibt bei höchstens n Bytes.
+func withHash(name, key string, n int) string {
+	sum := sha256.Sum256([]byte(key))
 	suffix := "_" + hex.EncodeToString(sum[:4])
 	return clipName(name, n-len(suffix)) + suffix
 }

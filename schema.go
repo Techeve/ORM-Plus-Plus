@@ -283,22 +283,34 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var todo []indexSpec
 	for _, m := range d.reg.ordered {
 		part, err := d.physicallyPartitioned(m)
 		if err != nil {
 			return err
 		}
 		for _, s := range modelIndexes(m, part) {
-			s = s.besides(have)
-			if !s.unique || have[s.name].valid {
-				continue
-			}
-			if err := d.dial.swapIndex(ctx, d, s); err != nil {
-				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), s.createSQL(d.dial))
+			if s = s.besides(have); s.unique && !have[s.name].enforces(s) {
+				todo = append(todo, s)
 			}
 		}
 	}
+	for _, s := range newNamesFirst(todo, have) {
+		if err := d.addIndex(ctx, s); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func (d *DB) addIndex(ctx context.Context, s indexSpec) error {
+	err := constraintErr(d.dial.swapIndex(ctx, d, s), ErrInvalidReference)
+	// Regeln, die sich einen Namen teilen, galten bisher nicht alle: Dubletten in
+	// vorhandenen Daten meldet der Abgleich, statt den Start aufzuhalten.
+	if err == nil || s.contested && errors.Is(err, ErrUniqueConflict) {
+		return nil
+	}
+	return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", s.table, err, s.createSQL(d.dial))
 }
 
 // esReadModelSQL erzeugt das Read-Model eines ES-Models: implizite "id" als
