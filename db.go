@@ -542,6 +542,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkIntegrityKey(); err != nil {
 		return err
 	}
+	if err := d.checkMigrationSteps(); err != nil {
+		return err
+	}
 	d.stopIndexSync()
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
