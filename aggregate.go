@@ -827,6 +827,9 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	if err != nil {
 		return nil, err
 	}
+	if upToTime == nil && upToSeq < 1 {
+		return nil, ErrNotFound // unterhalb der ersten Version gibt es keinen Stand
+	}
 	fresh := reflect.New(m.goType).Interface()
 	freshAgg := wireAggregate(m, fresh, a.rt.h, a.id)
 	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), upToSeq, upToTime); err != nil {

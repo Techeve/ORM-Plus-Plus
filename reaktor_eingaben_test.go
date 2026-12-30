@@ -2,6 +2,8 @@ package orm
 
 import (
 	"context"
+	"errors"
+	"math"
 	"strings"
 	"testing"
 )
@@ -40,5 +42,18 @@ func TestDoppelterUpcasterIstEinFehler(t *testing.T) {
 	err = db.Migrate(context.Background())
 	if err == nil || !strings.Contains(err.Error(), `"ticket.note_added" v1`) || !strings.Contains(err.Error(), "eindeutig") {
 		t.Fatalf("Migrate: %v", err)
+	}
+}
+
+func TestAtVersionUnterEinsIstNichtGefunden(t *testing.T) {
+	t.Parallel()
+	db, ctx := esTestDB(t)
+	tk := New[Ticket](db)
+	_, err := tk.Append(ctx, TicketOpened{Title: "A"}, NoteAdded{Note: "1"})
+	mussOk(t, err)
+	for _, v := range []int64{0, -1, math.MinInt64} {
+		if got, err := tk.AtVersion(ctx, v); !errors.Is(err, ErrNotFound) {
+			t.Errorf("AtVersion(%d): %v, %v", v, got, err)
+		}
 	}
 }
