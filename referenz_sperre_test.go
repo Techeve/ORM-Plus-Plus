@@ -71,14 +71,18 @@ func nebenOffenerTx(t *testing.T, db *DB, ctx context.Context, halten func(Tx) e
 	return errDaneben
 }
 
-func wartetAufSperre(db *DB, done <-chan struct{}) {
+func wartetAufSperre(db *DB, done <-chan struct{}) { wartetAufSperren(db, 1, done) }
+
+// wartetAufSperren wartet, bis n Verbindungen dieser Anlage an einer Sperre stehen
+// oder done schließt.
+func wartetAufSperren(db *DB, n int, done <-chan struct{}) {
 	frist := time.After(10 * time.Second)
 	for {
-		var n int
+		var wartend int
 		err := db.q().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM pg_locks w WHERE NOT w.granted AND EXISTS (
 			SELECT 1 FROM pg_locks r JOIN pg_class c ON c.oid = r.relation JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE r.pid = w.pid AND n.nspname = current_schema())`).Scan(&n)
-		if err == nil && n > 0 {
+			WHERE r.pid = w.pid AND n.nspname = current_schema())`).Scan(&wartend)
+		if err == nil && wartend >= n {
 			return
 		}
 		select {

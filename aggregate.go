@@ -502,8 +502,9 @@ type pendingAppend struct {
 	top     int64  // Log-Spitze nach checkTop, 0 bei einem neuen Aggregat
 	now     time.Time
 	events  []stagedEvent
-	applied bool  // Apply lief: der Zustand im Speicher ist dem Log voraus
-	lastSeq int64 // Geo-Sequenz des letzten Events
+	applied bool      // Apply lief: der Zustand im Speicher ist dem Log voraus
+	refs    []refLock // neue Verweise ohne Fremdschlüssel
+	lastSeq int64     // Geo-Sequenz des letzten Events
 }
 
 type stagedEvent struct {
@@ -611,7 +612,7 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 // applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
 // geändert haben, bevor etwas festgeschrieben ist.
 func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
-	m := a.rt.m
+	d, m := h.db(), a.rt.m
 	before := a.refTargets()
 	if err := a.applyStaged(p); err != nil {
 		return err
@@ -623,6 +624,9 @@ func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend
 		}
 		if err := check.checkRef(ctx, f, reflect.ValueOf(target), p.tenant); err != nil {
 			return err
+		}
+		if d.locksRef(f) {
+			p.refs = append(p.refs, d.refLockOf(ctx, f, target, p.tenant))
 		}
 	}
 	return nil
@@ -681,7 +685,7 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 
 // enqueue reiht den angewandten Append in seiner Region ein und wartet.
 func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
-	job := &appendJob{aggregate: a.id.String(), top: p.top, done: make(chan struct{})}
+	job := &appendJob{aggregate: a.id.String(), top: p.top, refs: p.refs, done: make(chan struct{})}
 	for i := range p.events {
 		row, err := a.logRow(p, i)
 		if err != nil {

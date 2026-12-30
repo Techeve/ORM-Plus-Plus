@@ -87,7 +87,7 @@ DB-Details.
 | `event.go` | `Event`, `CloudEvent`, `Position`, `Events`/`E`/`V`, Typ-Wörterbuch, Hot/Archiv-Union-Quelle |
 | `aggregate.go` | `orm.Aggregate`: `New`/`Load`/`Append`/`Refresh`/`AtVersion`/`AtTime`/`History`, Fold-Kern |
 | `aggregate_errors.go` | Fehler einzelner Aggregate, Panik in `Apply`/Upcaster/Reaktor als Fehler |
-| `append_queue.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region) |
+| `append_queue.go`, `append_refs.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region), neue Verweisziele dabei sperren |
 | `upcast.go` | `orm.Upcast`, Dekodierung mit Upcaster-Kette, Migrate-Validierung |
 | `worker.go` | Hintergrundarbeit: ein Worker je Region, Leases, Fristen und Pausen, Herzschlag, Dual-Write-Nachlauf |
 | `projection.go` | Checkpoints, eingebaute Projektion, `OnEvent`/`Named`, Snapshots, Archivierung, `RebuildProjection`/`RebuildView`, WaitFor |
