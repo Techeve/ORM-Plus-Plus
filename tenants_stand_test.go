@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -121,5 +122,21 @@ func TestTenantPruefungInTransaktionenBlockiertDenPoolNicht(t *testing.T) {
 	wg.Wait()
 	if n := zaehle(t, db, "note", tenant); n != 8 {
 		t.Errorf("%d Notizen", n)
+	}
+}
+
+// Ein halb importierter Tenant lässt sich nicht als Sicherung ausgeben.
+func TestExportEinesHalbImportiertenTenants(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	tenant, _ := pruefTenant(t, db)
+	r, ende := importiereAngehalten(t, db, tenant, sicherung(t, db, eroeffnet(db, NewID())))
+	var strom bytes.Buffer
+	err := db.Tenants().Export(bg, tenant, &strom)
+	close(r.weiter)
+	mussOk(t, <-ende)
+	if !errors.Is(err, ErrImportIncomplete) || strom.Len() != 0 {
+		t.Fatalf("Export: %v, %d Byte", err, strom.Len())
 	}
 }

@@ -391,9 +391,20 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor Export laufen")
 	}
-	info, err := t.Get(ctx, id)
+	// Ein gemeinsamer Lesestand für alle Tabellen: sonst enthielte der Auszug
+	// eine Zeile, deren Referenzziel erst nach dessen Tabelle entstand.
+	q, done, err := d.readSnapshot(ctx)
 	if err != nil {
 		return err
+	}
+	defer done()
+	info, err := scanTenant(q.QueryRowContext(ctx, tenantSelect+` WHERE t.tenant_id = ?`, id.String()))
+	if err != nil {
+		return err
+	}
+	// Ein halber Bestand sähe im Strom aus wie eine vollständige Sicherung.
+	if info.Status == "importing" {
+		return fmt.Errorf("%w: %s", ErrImportIncomplete, id)
 	}
 	enc := json.NewEncoder(w)
 	// Schemastand in die Kopfzeile: ohne ihn kann ein Import nicht wissen,
@@ -412,13 +423,6 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Ein gemeinsamer Lesestand für alle Tabellen: sonst enthielte der Auszug
-	// eine Zeile, deren Referenzziel erst nach dessen Tabelle entstand.
-	q, done, err := d.readSnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
 	for _, m := range ordered {
 		if !m.tenanted() {
 			continue
