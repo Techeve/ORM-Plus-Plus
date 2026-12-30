@@ -96,10 +96,17 @@ func (d *DB) startHeartbeat() {
 
 // heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz.
 func (d *DB) heartbeat(ctx context.Context) error {
-	_, err := d.q().ExecContext(ctx,
+	res, err := d.q().ExecContext(ctx,
 		`UPDATE ormpp_instances SET last_heartbeat = ? WHERE instance_id = ?`,
 		nowUTC().Format(timeFormat), d.instanceID.String())
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	// Nach langer Pause ist die Zeile aufgeräumt: ohne sie gälte die Instanz als beendet.
+	return d.registerInstance(ctx)
 }
 
 // deregisterInstance entfernt die Instanz aus dem Register und gibt ihre
