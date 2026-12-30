@@ -117,12 +117,7 @@ func (d *DB) fillRow(m *model, fields []*field, key rowKey, values []any) (u row
 			}
 		}
 		u.set(f.column, filled)
-		u.expectEmpty(f.column)
+		u.expect(f.column, values[i])
 	}
 	return u, broken, nil
-}
-
-// expectEmpty: ein leerer Blob als Parameter käme bei manchen Treibern als NULL an.
-func (u *rowUpdate) expectEmpty(column string) {
-	u.conds = append(u.conds, fmt.Sprintf(" AND length(%q) = 0", column))
 }

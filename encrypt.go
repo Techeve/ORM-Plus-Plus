@@ -61,6 +61,11 @@ func (u *rowUpdate) set(column string, v any) {
 }
 
 func (u *rowUpdate) expect(column string, old any) {
+	if b, ok := old.([]byte); ok && len(b) == 0 {
+		// Ein leerer Blob als Parameter käme bei manchen Treibern als NULL an.
+		u.conds = append(u.conds, fmt.Sprintf(" AND length(%q) = 0", column))
+		return
+	}
 	u.conds, u.olds = append(u.conds, fmt.Sprintf(" AND %q = ?", column)), append(u.olds, old)
 }
 

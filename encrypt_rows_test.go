@@ -295,3 +295,10 @@ func TestEncryptFieldsSetztEinschliesslichDesGesichertenSchluesselsFort(t *testi
 		t.Fatalf("nach dem Fortsetzen: %+v", got)
 	}
 }
+
+// Ein leerer Binärwert ist eine Zeile wie jede andere.
+func TestEncryptFieldsUebernimmtLeereBinaerwerte(t *testing.T) {
+	t.Parallel()
+	_, _, err := anhangUmstellen(t, []byte{})
+	mussOk(t, err)
+}
