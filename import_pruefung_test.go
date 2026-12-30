@@ -122,3 +122,80 @@ func TestImportBinaererSnapshot(t *testing.T) {
 		}
 	}
 }
+
+// Die Aggregat-ID eines anderen Tenants nimmt ein Import nicht an.
+func TestImportAggregatEinesAnderenTenants(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	_, besitzer := pruefTenant(t, db)
+	tk := New[Ticket](db)
+	_, err := tk.Append(besitzer, TicketOpened{Title: "bleibt"})
+	mussOk(t, err)
+
+	pruefen := func(name string, saetze ...satz) {
+		t.Helper()
+		ziel, _ := pruefTenant(t, db)
+		if err := importiere(db, ziel, sicherung(t, db, saetze...)); !errors.Is(err, ErrUniqueConflict) {
+			t.Errorf("%s: %v, erwartet ErrUniqueConflict", name, err)
+		}
+		unveraendert(t, db, ziel)
+	}
+	spaeter := ereignisSatz(db, tk.ID(), 1, "ticket.opened", satz{"Title": "fremd"})
+	pruefen("Hot-Log", spaeter)
+	pruefen("Snapshot", spaeter, standSatz(tk.ID(), 1, satz{"Title": "fremd"}))
+
+	// Nur noch im Archiv bzw. nur noch im Read-Model.
+	_, err = db.q().ExecContext(bg, `INSERT INTO ticket_events_archive SELECT * FROM ticket_events`)
+	mussOk(t, err)
+	_, err = db.q().ExecContext(bg, `DELETE FROM ticket_events`)
+	mussOk(t, err)
+	pruefen("Archiv", spaeter)
+	_, err = db.q().ExecContext(bg, `DELETE FROM ticket_events_archive`)
+	mussOk(t, err)
+	pruefen("Read-Model", spaeter)
+
+	var titel string
+	mussOk(t, db.q().QueryRowContext(bg, `SELECT title FROM ticket WHERE id = ?`, tk.ID().String()).Scan(&titel))
+	if titel != "bleibt" {
+		t.Errorf("Read-Model des Besitzers: %q", titel)
+	}
+}
+
+// Auch die Region schützt nicht: das Aggregat gehört über alle Regionen nur einem Tenant.
+func TestImportAggregatAusAndererRegion(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t), Region("eu"), Region("na"))
+	_, besitzer := pruefTenant(t, db)
+	tk := New[Ticket](db)
+	_, err := tk.Append(WithGeo(besitzer, "eu"), TicketOpened{Title: "in eu"})
+	mussOk(t, err)
+
+	ziel, _ := pruefTenant(t, db)
+	strom := sicherung(t, db, eroeffnet(db, tk.ID()))
+	err = db.Tenants().Import(WithGeo(bg, "na"), ziel, bytes.NewReader(strom))
+	if !errors.Is(err, ErrUniqueConflict) {
+		t.Fatalf("Import: %v, erwartet ErrUniqueConflict", err)
+	}
+}
+
+// Zwei gleichzeitige Importe mit derselben Aggregat-ID: nur einer gelingt.
+func TestImportGleicheAggregatIDGleichzeitig(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t), Region("eu"), Region("na"))
+	for range 5 {
+		agg := NewID()
+		errs := make(chan error, 2)
+		for _, geo := range []string{"eu", "na"} {
+			ziel, _ := pruefTenant(t, db)
+			strom := sicherung(t, db, eroeffnet(db, agg))
+			go func() { errs <- db.Tenants().Import(WithGeo(bg, geo), ziel, bytes.NewReader(strom)) }()
+		}
+		a, b := <-errs, <-errs
+		if (a == nil) == (b == nil) {
+			t.Fatalf("genau ein Import sollte gelingen: %v / %v", a, b)
+		}
+	}
+}

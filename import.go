@@ -48,6 +48,8 @@ import (
 //   - Jeder Satz wird vor dem Schreiben geprüft (ErrInvalidExport): gültige
 //     IDs, Jahre 0 bis 9999, lesbare Payloads und Snapshots, Ereignisse je
 //     Aggregat lückenlos ab 1.
+//   - Ein Aggregat gehört über alle Regionen nur einem Tenant; sonst
+//     ErrUniqueConflict.
 //   - Der Vorgang wird in ormpp_schema_history auditiert (wie Purge).
 func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ...ImportOption) error {
 	d := t.d
@@ -313,6 +315,9 @@ func (j *importJob) flush(ctx context.Context, p *pending) error {
 	err := d.Tx(ctx, func(tx Tx) error {
 		q := tx.q()
 		if err := j.fence(ctx, q); err != nil {
+			return err
+		}
+		if err := j.claimAggregates(ctx, q, p); err != nil {
 			return err
 		}
 		if err := insertPending(ctx, tx, p.rows); err != nil {
