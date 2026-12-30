@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -154,4 +155,135 @@ func oeffne(t *testing.T, store func() Driver, version int, declare func(*DB)) *
 		t.Fatalf("Migrate v%d: %v", version, err)
 	}
 	return db
+}
+
+// regionenVon nennt die Regionen, in denen Log, Archiv und Snapshots ein Aggregat führen.
+func regionenVon(t *testing.T, db *DB, id ID) []string {
+	t.Helper()
+	geos, err := queryStrings(context.Background(), db.q(), `SELECT geo FROM ticket_events WHERE aggregate_id = ?
+		UNION SELECT geo FROM ticket_events_archive WHERE aggregate_id = ?
+		UNION SELECT geo FROM ticket_snapshots WHERE aggregate_id = ?`, []any{id.String(), id.String(), id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return geos
+}
+
+// ticketMitEreignissen legt ein Ticket an und hängt in Stücken Notizen an.
+func ticketMitEreignissen(t *testing.T, db *DB, ctx context.Context, tk *Ticket, anzahl int) {
+	t.Helper()
+	notizen := make([]any, anzahl)
+	for i := range notizen {
+		notizen[i] = NoteAdded{Note: "n"}
+	}
+	if _, err := tk.Append(ctx, notizen...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Ein Stapel nimmt ganze Aggregate mit Archiv und Snapshots: Sonst stünde im
+// Ziel ein Anfang ohne Ende, und Load lieferte dort still einen alten Stand.
+func TestUmzugVerlegtGanzeAggregate(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	m := db.reg.byName["Ticket"]
+	tenant := neuerTenant(t, db, "Zieht")
+	alt := inRegion(tenant, "eu-central")
+
+	klein := ticketMitNotiz(t, db, alt)
+	for range 2 { // zwei Snapshots, danach wandert der Anfang ins Archiv
+		if err := db.maybeSnapshot(bg, m, "eu-central"); err != nil {
+			t.Fatal(err)
+		}
+		ticketMitEreignissen(t, db, alt, klein, 2)
+	}
+	projiziere(t, db, "Ticket")
+	if err := errors.Join(db.maybeSnapshot(bg, m, "eu-central"), db.maybeArchive(bg, m, "eu-central")); err != nil {
+		t.Fatal(err)
+	}
+	if len(zeilen(t, db, "ticket_events_archive", "aggregate_id", klein.ID())) == 0 {
+		t.Fatal("Vorlauf: nichts archiviert")
+	}
+	// Verschränkt, damit ein Stapel nach Sequenz jedes Aggregat zerschnitte.
+	tickets := []*Ticket{klein, New[Ticket](db), New[Ticket](db), New[Ticket](db)}
+	for _, menge := range []int{150, 150} {
+		for _, tk := range tickets[1:] {
+			ticketMitEreignissen(t, db, alt, tk, menge)
+		}
+	}
+	ticketMitEreignissen(t, db, alt, tickets[3], 400) // größer als ein Stapel
+
+	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}
+	for stapel := 1; ; stapel++ {
+		var n int
+		err := db.Tx(bg, func(tx Tx) (err error) {
+			n, err = db.moveEventBatch(bg, tx, m, f, "na")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		for i, tk := range tickets {
+			erwarteGanz(t, db, tenant, tk, stapel, i)
+		}
+	}
+	for i, tk := range tickets {
+		if geos := regionenVon(t, db, tk.ID()); !slices.Equal(geos, []string{"na"}) {
+			t.Errorf("Ticket %d in %v, erwartet na", i, geos)
+		}
+	}
+}
+
+// erwarteGanz: Das Aggregat liegt in einer Region, und jede Heimat liest
+// entweder den ganzen Stand oder nichts.
+func erwarteGanz(t *testing.T, db *DB, tenant ID, tk *Ticket, stapel, nr int) {
+	t.Helper()
+	if geos := regionenVon(t, db, tk.ID()); len(geos) != 1 {
+		t.Errorf("Stapel %d: Ticket %d verteilt auf %v", stapel, nr, geos)
+	}
+	for _, geo := range []string{"eu-central", "na"} {
+		got, err := Load[Ticket](inRegion(tenant, geo), db, tk.ID())
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Version() != tk.Version() {
+			t.Errorf("Stapel %d: Ticket %d aus %s in Version %d statt %d", stapel, nr, geo, got.Version(), tk.Version())
+		}
+	}
+}
+
+// Ein Snapshot allein gilt nicht: Liegen die Ereignisse in einer anderen Region,
+// liest Load den ganzen Stand von dort.
+func TestLoadErkenntZurueckgebliebenenSnapshot(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	m := db.reg.byName["Ticket"]
+	tenant := neuerTenant(t, db, "Zieht")
+	alt := inRegion(tenant, "eu-central")
+	tk := ticketMitNotiz(t, db, alt)
+	if err := db.maybeSnapshot(bg, m, "eu-central"); err != nil {
+		t.Fatal(err)
+	}
+	ticketMitEreignissen(t, db, alt, tk, 1)
+	// So liest ein Load, zwischen dessen Abfragen ein Umzug festschreibt.
+	if _, err := db.q().ExecContext(bg, `UPDATE ticket_events SET geo = 'na' WHERE aggregate_id = ?`,
+		tk.ID().String()); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Load[Ticket](alt, db, tk.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version() != tk.Version() {
+		t.Errorf("Version %d, erwartet %d", got.Version(), tk.Version())
+	}
 }

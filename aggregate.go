@@ -202,7 +202,13 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 	// die Archiv-Grenze lesen transparent Hot + Archiv.
 	query := fmt.Sprintf(`SELECT aggregate_seq, occurred_at, type_id, data FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
 		esEventsFrom(m, upToSeq > 0 || upToTime != nil))
-	args := []any{agg.id.String(), agg.version}
+	// Ein Snapshot zählt in einer Region nur, wenn dort auch sein Event noch
+	// liegt: Zwischen beiden Abfragen kann ein Umzug festschreiben.
+	after, anchored := agg.version, geo == "" || agg.version == 0
+	if !anchored {
+		after--
+	}
+	args := []any{agg.id.String(), after}
 	if m.tenanted() {
 		query += ` AND tenant_id = ?`
 		args = append(args, tenant.String())
@@ -231,7 +237,11 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		if err := rows.Scan(&seq, &occurred, &typeID, &data); err != nil {
 			return err
 		}
-		if geo != "" && seq != agg.version+1 {
+		if seq == agg.version {
+			anchored = true // steckt schon im Snapshot
+			continue
+		}
+		if geo != "" && (!anchored || seq != agg.version+1) {
 			return errGeoGap
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
@@ -261,7 +271,10 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		}
 		agg.version, agg.updatedAt = seq, t
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil || anchored {
+		return err
+	}
+	return errGeoGap
 }
 
 // --- Snapshot-Format ---

@@ -1057,8 +1057,9 @@ type eventRef struct {
 	aseq, seq       int64
 }
 
-// moveEventBatch verlegt einen Stapel und senkt in derselben Transaktion die
-// Lesezeiger der Quellregionen: Deren Sequenzen vergibt der nächste Append neu.
+// moveEventBatch verlegt ganze Aggregate samt Archiv und Snapshots: So steht in
+// keiner Region ein Anfang ohne Ende. In derselben Transaktion sinken die
+// Lesezeiger der Quellregionen, deren Sequenzen der nächste Append neu vergibt.
 func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter, to string) (int, error) {
 	ev := esEventsTable(m)
 	outside := append(append([]any{}, f.args...), to)
@@ -1070,37 +1071,131 @@ func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter
 	if err := d.lockRegions(ctx, h.q(), ev, append(slices.Clone(from), to)); err != nil {
 		return 0, err
 	}
-	// Nur gesperrte Regionen: Eine inzwischen dazugekommene folgt im nächsten
-	// Stapel. Die Zeilensperre hält die Archivierung von diesen Events fern.
-	batch, err := queryEventRefs(ctx, h.q(), ev, fmt.Sprintf(
-		`SELECT "aggregate_id", "aggregate_seq", "geo", "seq" FROM %q
-		 WHERE %s AND "geo" IN (%s) ORDER BY "geo", "seq" LIMIT %d%s`,
-		ev, f.cond, sqlLits(from), geoMoveBatch, d.dial.forUpdate()), f.args)
+	// Nur gesperrte Regionen: Eine inzwischen dazugekommene folgt im nächsten Stapel.
+	ids, err := nextAggregates(ctx, h.q(), ev, f, from)
+	if err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	batch, err := d.lockAggregates(ctx, h.q(), ev, f, from, ids)
 	if err != nil || len(batch) == 0 {
 		return 0, err
 	}
-	archived, err := archivedRefs(ctx, h.q(), m, batch, f, from, to)
+	archived, err := archivedRefs(ctx, h.q(), m, ids, f, from, to)
 	if err != nil {
 		return 0, err
 	}
 	if err := renumber(ctx, h.q(), ev, append(batch, archived...), to); err != nil {
 		return 0, err
 	}
+	if err := d.moveSnapshots(ctx, h.q(), m, f, ids, to); err != nil {
+		return 0, err
+	}
 	return len(batch), d.capCheckpoints(ctx, h.q(), m, from...)
+}
+
+// nextAggregates wählt die Aggregate des nächsten Stapels: zusammen höchstens
+// geoMoveBatch Events, ein größeres Aggregat geht allein.
+func nextAggregates(ctx context.Context, q queryer, ev string, f geoFilter, from []string) ([]string, error) {
+	where := fmt.Sprintf(`%s AND "geo" IN (%s)`, f.cond, sqlLits(from))
+	oldest, err := queryStrings(ctx, q, fmt.Sprintf(
+		`SELECT "aggregate_id" FROM %q WHERE %s ORDER BY "geo", "seq" LIMIT %d`, ev, where, geoMoveBatch), f.args)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	seen := map[string]bool{}
+	for _, id := range oldest {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	sizes, err := aggregateSizes(ctx, q, ev, where, f.args, ids)
+	if err != nil {
+		return nil, err
+	}
+	events := 0
+	for i, id := range ids {
+		if events += sizes[id]; events > geoMoveBatch && i > 0 {
+			return ids[:i], nil
+		}
+	}
+	return ids, nil
+}
+
+func aggregateSizes(ctx context.Context, q queryer, ev, where string, args []any, ids []string) (map[string]int, error) {
+	sizes := map[string]int{}
+	for in, more := range inIDs(ids) {
+		query := fmt.Sprintf(`SELECT "aggregate_id", COUNT(*) FROM %q WHERE %s AND "aggregate_id"%s GROUP BY "aggregate_id"`,
+			ev, where, in)
+		if err := addSizes(ctx, q, sizes, query, append(slices.Clone(args), more...)); err != nil {
+			return nil, err
+		}
+	}
+	return sizes, nil
+}
+
+func addSizes(ctx context.Context, q queryer, sizes map[string]int, query string, args []any) error {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return err
+		}
+		sizes[id] = n
+	}
+	return rows.Err()
+}
+
+// lockAggregates sperrt die Events der Aggregate und liest sie danach erneut: Was
+// ein Append während des Wartens festschrieb, zieht mit. Die Sperre hält auch
+// die Archivierung von diesen Events fern.
+func (d *DB) lockAggregates(ctx context.Context, q queryer, ev string, f geoFilter, from, ids []string) ([]eventRef, error) {
+	var out []eventRef
+	for in, args := range inIDs(ids) {
+		query := fmt.Sprintf(`SELECT "aggregate_id", "aggregate_seq", "geo", "seq" FROM %q
+			WHERE %s AND "geo" IN (%s) AND "aggregate_id"%s`, ev, f.cond, sqlLits(from), in)
+		args = append(slices.Clone(f.args), args...)
+		if lock := d.dial.forUpdate(); lock != "" {
+			if _, err := queryEventRefs(ctx, q, ev, query+lock, args); err != nil {
+				return nil, err
+			}
+		}
+		refs, err := queryEventRefs(ctx, q, ev, query, args)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, refs...)
+	}
+	return out, nil
+}
+
+// moveSnapshots zieht die Stände der Aggregate eines Stapels mit.
+func (d *DB) moveSnapshots(ctx context.Context, q queryer, m *model, f geoFilter, ids []string, to string) error {
+	table := esSnapsTable(m)
+	for in, args := range inIDs(ids) {
+		part := geoFilter{cond: f.cond + ` AND "aggregate_id"` + in, args: append(slices.Clone(f.args), args...)}
+		if d.partModel(m) {
+			if err := dropOutdated(ctx, q, table, ownerKey(m, esEventKey), part, to); err != nil {
+				return err
+			}
+		}
+		if err := moveGeoColumn(ctx, q, table, part, to); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // archivedRefs liefert die archivierten Events der Aggregate eines Stapels.
 // Reaktoren lesen Hot-Log und Archiv in einer Sequenz: Behielte das Archiv
 // seine Nummern, spränge ihr Lesezeiger am Ziel über die neu nummerierten.
-func archivedRefs(ctx context.Context, q queryer, m *model, batch []eventRef, f geoFilter, from []string, to string) ([]eventRef, error) {
-	var ids []string
-	seen := map[string]bool{}
-	for _, r := range batch {
-		if !seen[r.agg] {
-			seen[r.agg] = true
-			ids = append(ids, r.agg)
-		}
-	}
+func archivedRefs(ctx context.Context, q queryer, m *model, ids []string, f geoFilter, from []string, to string) ([]eventRef, error) {
 	arch := esArchiveTable(m)
 	var out []eventRef
 	for in, args := range inIDs(ids) {
