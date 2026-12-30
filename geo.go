@@ -796,6 +796,14 @@ func (d *DB) RemoveRegion(ctx context.Context, name string) error {
 	if d.regions[name] {
 		return fmt.Errorf("orm: Region %s ist noch in Topology deklariert — erst aus der Deklaration nehmen und ausrollen", name)
 	}
+	var registered int
+	if err := d.q().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_geo_regions WHERE name = ?`, name).Scan(&registered); err != nil {
+		return err
+	}
+	if registered == 0 {
+		return fmt.Errorf("orm: Region %q ist nicht registriert: %w", name, ErrRegionNotActive)
+	}
 	var withData []string
 	var drop []string
 	for _, m := range d.reg.ordered {
@@ -834,7 +842,7 @@ func (d *DB) RemoveRegion(ctx context.Context, name string) error {
 			name, strings.Join(withData, ", "), ErrRegionHasData)
 	}
 	for _, t := range drop {
-		if _, err := d.q().ExecContext(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %q`, t)); err != nil {
+		if _, err := d.q().ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteIdent(t)); err != nil {
 			return fmt.Errorf("orm: Partition %s entfernen: %w", t, err)
 		}
 	}

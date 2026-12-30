@@ -327,8 +327,8 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 	stmts := []string{fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q DEFAULT`,
 		geoPartName(table, geoDefaultRegion), table)}
 	for _, r := range regions {
-		stmts = append(stmts, tablespaceDefault(r.placement)+fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q FOR VALUES IN (%s)%s`,
-			geoPartName(table, r.name), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
+		stmts = append(stmts, tablespaceDefault(r.placement)+fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s PARTITION OF %q FOR VALUES IN (%s)%s`,
+			quoteIdent(geoPartName(table, r.name)), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
 	}
 	return stmts
 }
@@ -343,32 +343,32 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 // ist deshalb für sich wiederholbar — ein Abbruch wird beim nächsten
 // Migrate zu Ende geführt.
 func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) regionAdoption {
-	part := geoPartName(table, r.name)
+	part := quoteIdent(geoPartName(table, r.name))
 	def := geoPartName(table, geoDefaultRegion)
 	lit := sqlLit(r.name)
-	ck := "ck_" + part + "_geo"
+	ck := quoteIdent("ck_" + geoPartName(table, r.name) + "_geo")
 	match := make([]string, len(key))
 	for i, k := range key {
 		match[i] = fmt.Sprintf("p.%q = d.%q", k, k)
 	}
 	return regionAdoption{
-		part: part,
+		part: geoPartName(table, r.name),
 		prepare: []string{
-			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
 				part, table, d.tablespaceClause(r.placement)),
-			fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
-			fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q CHECK ("geo" = %s)`, part, ck, lit),
+			fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s`, part, ck),
+			fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT %s CHECK ("geo" = %s)`, part, ck, lit),
 		},
 		// Nur in der DEFAULT-Partition wird noch geschrieben: Ihr Stand ersetzt die
 		// Kopie eines abgebrochenen Laufs. Umgehängt wird in einer Anweisung, sonst
 		// verschwände, was zwischen Kopieren und Löschen entsteht.
-		dropStale: fmt.Sprintf(`DELETE FROM %q p WHERE EXISTS (SELECT 1 FROM %q d WHERE d."geo" = %s AND %s)`,
+		dropStale: fmt.Sprintf(`DELETE FROM %s p WHERE EXISTS (SELECT 1 FROM %q d WHERE d."geo" = %s AND %s)`,
 			part, def, lit, strings.Join(match, " AND ")),
-		move: fmt.Sprintf(`WITH moved AS (DELETE FROM %q WHERE "geo" = %s RETURNING *) INSERT INTO %q SELECT * FROM moved`,
+		move: fmt.Sprintf(`WITH moved AS (DELETE FROM %q WHERE "geo" = %s RETURNING *) INSERT INTO %s SELECT * FROM moved`,
 			def, lit, part),
 		attach: []string{
-			tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
-			fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
+			tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %s FOR VALUES IN (%s)`, table, part, lit),
+			fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s`, part, ck),
 		},
 	}
 }
@@ -528,9 +528,9 @@ func (d pgDialect) tablespaceClause(placement string) string {
 	case placement == "":
 		return ""
 	case d.n == "yugabyte":
-		return fmt.Sprintf(" WITH (COLOCATION = false) TABLESPACE %q", placement)
+		return " WITH (COLOCATION = false) TABLESPACE " + quoteIdent(placement)
 	}
-	return fmt.Sprintf(" TABLESPACE %q", placement)
+	return " TABLESPACE " + quoteIdent(placement)
 }
 
 // tablespaceDefault steht vor jeder Anweisung, die einer Partition Indizes
@@ -551,6 +551,10 @@ func geoPartName(table, region string) string {
 }
 
 func sqlLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// quoteIdent schützt Bezeichner aus Namen der Anwendung: %q maskiert Go-Art,
+// die SQL nicht kennt.
+func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 // Der Trigger bleibt stehen, geänderter Inhalt kommt über die Funktion: So geht
 // keine Änderung verloren, und YugabyteDB braucht kein DDL in Transaktionen.
