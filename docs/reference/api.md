@@ -732,7 +732,7 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 
 - `Append` hängt ein oder mehrere Events **atomar** an (ein Aufruf = eine Transaktion) und erwartet implizit die geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen: `orm.ErrVersionConflict`. Dann: `Refresh` + Entscheidung + erneut anhängen.
 - `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie später beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
-- Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant existieren, sonst `ErrInvalidReference` und nichts wird geschrieben. `RebuildProjection` prüft das nicht.
+- Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant existieren, sonst `ErrInvalidReference` und nichts wird geschrieben. `RebuildProjection` prüft das nicht. `ondelete` wirkt auf solche Felder nur im Read-Model, nicht im Event-Log (Abschnitt 5.4).
 - Scheitert ein `Append` in einer `Tx` (etwa an `Apply`), bleibt von ihm nichts zurück und die `Tx` bleibt nutzbar.
 - Rollt die umgebende `Tx` zurück, gelten auch ihre Events nicht: `Watch` meldet sie nie, `Version()` steht wieder auf dem alten Wert, und der nächste `Append` stellt den Zustand her. Bis dahin tragen die Felder des Objekts die verworfenen Events.
 - Ein Aggregat gehört dem Tenant, unter dem es geladen wurde; `Append` unter einem anderen Tenant ⇒ `orm.ErrNotFound`.
