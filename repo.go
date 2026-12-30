@@ -419,8 +419,9 @@ func setVersion(h Handle, fv reflect.Value, v int64) {
 }
 
 // upsertRow führt einen Upsert-Schritt aus und meldet, ob er eine Zeile traf.
+// Version und Vorgabefelder übernimmt das Objekt aus der gespeicherten Zeile.
 func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, query string, vals []any) (bool, error) {
-	if r.m.version == nil {
+	if r.m.sqlc.returning == "" {
 		res, err := h.q().ExecContext(ctx, query, vals...)
 		if err != nil {
 			return false, constraintErr(err, ErrInvalidReference)
@@ -428,81 +429,147 @@ func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, que
 		n, err := res.RowsAffected()
 		return n > 0, err
 	}
-	var v int64
-	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(&v)
+	raws := make([]any, len(r.m.sqlc.returned))
+	ptrs := make([]any, len(raws))
+	for i := range raws {
+		ptrs[i] = &raws[i]
+	}
+	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(ptrs...)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	if err != nil {
 		return false, constraintErr(err, ErrInvalidReference)
 	}
-	setVersion(h, rv.FieldByIndex(r.m.version.index), v)
-	return true, nil
+	return true, r.adopt(h, rv, raws)
 }
 
-func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
+// adopt trägt die von upsertRow gelesenen Werte ins Objekt ein.
+func (r *repo[T]) adopt(h Handle, rv reflect.Value, raws []any) error {
+	for i, f := range r.m.sqlc.returned {
+		target := rv.FieldByIndex(f.index)
+		if f.version {
+			v, _ := rawInt(raws[i])
+			setVersion(h, target, v)
+			continue
+		}
+		if err := decodeField(h.db(), f, cellRef{}, target, raws[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// blankOnInsert liefert die leeren Felder, die erst prepareWrite füllt.
+func (r *repo[T]) blankOnInsert(rv reflect.Value) []*field {
+	var blank []*field
+	for _, f := range r.m.sqlc.onInsert {
+		fv := rv.FieldByIndex(f.index)
+		if f.autoCreate && fv.Interface().(timeValue).IsZero() || !f.autoCreate && fv.IsZero() {
+			blank = append(blank, f)
+		}
+	}
+	return blank
+}
+
+// existingValues sind die Werte für eine schon vorhandene Zeile: ohne Vorgaben.
+func (r *repo[T]) existingValues(vals []any, blank []*field) ([]any, error) {
+	if len(blank) == 0 {
+		return vals, nil
+	}
+	out := slices.Clone(vals)
+	for _, f := range blank {
+		v, err := encodeField(r.h.db(), f, cellRef{}, reflect.Zero(f.goType))
+		if err != nil {
+			return nil, err
+		}
+		out[slices.Index(r.m.fields, f)] = v
+	}
+	return out, nil
+}
+
+func (r *repo[T]) Upsert(ctx context.Context, e *T) (err error) {
 	tenant, geo, err := r.scope(ctx)
 	if err != nil {
 		return err
 	}
+	rv := reflect.ValueOf(e).Elem()
+	blank := r.blankOnInsert(rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
+	// Vorgaben behält nur eine angelegte Zeile: ein neuer Versuch muss die Felder wieder leer sehen.
+	undo := func() {
+		for _, f := range blank {
+			rv.FieldByIndex(f.index).SetZero()
+		}
+	}
+	afterRollback(r.h, undo)
+	defer func() {
+		if err != nil {
+			undo()
+		}
+	}()
 	if err != nil {
 		return err
 	}
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
+	current, err := r.existingValues(vals, blank)
+	if err != nil {
+		return err
+	}
 	d := r.h.db()
-	rv := reflect.ValueOf(e).Elem()
-	if r.m.opts.verified {
-		return r.upsertSealed(ctx, rv, tenant, vals)
+	switch {
+	case r.m.opts.verified:
+		return r.upsertSealed(ctx, rv, tenant, vals, current)
+	case d.geoEngine(r.m) && r.m.sqlc.upsertUpdate != "":
+		return r.upsertMoved(ctx, rv, tenant, vals, current)
 	}
-	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
-		upsert := func() error {
-			hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, vals)
-			if err == nil && !hit {
-				return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
-			}
-			return err
-		}
-		if r.h.inTx() {
-			return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
-		}
-		return retryConflicts(ctx, upsert)
+	return r.upsertNative(ctx, rv, vals, current)
+}
+
+func (r *repo[T]) upsertNative(ctx context.Context, rv reflect.Value, vals, current []any) error {
+	args := slices.Clip(vals)
+	for _, i := range r.m.sqlc.upsertArgs {
+		args = append(args, current[i])
 	}
-	// Geo-Modelle: erst UPDATE nach pk (findet den Datensatz in JEDER
-	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
-	// umgezogenen Datensatz doppelt an), bei 0 Zeilen INSERT.
+	upsert := func() error {
+		hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, args)
+		if err == nil && !hit {
+			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
+		}
+		return err
+	}
+	if r.h.inTx() {
+		return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
+	}
+	return retryConflicts(ctx, upsert)
+}
+
+// upsertMoved: erst UPDATE nach pk (findet den Datensatz in JEDER Region — ein
+// ON CONFLICT träfe nur das Context-Geo und legte einen umgezogenen Datensatz
+// doppelt an), bei 0 Zeilen INSERT.
+func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
+	m := r.m
+	uvals := make([]any, 0, len(m.updateFields)+2)
+	for _, f := range m.updateFields {
+		if !f.version { // zählt die Datenbank
+			uvals = append(uvals, current[slices.Index(m.fields, f)])
+		}
+	}
+	for _, f := range m.updateLookups {
+		uvals = append(uvals, current[len(m.fields)+slices.Index(m.lookups, f)])
+	}
+	uvals = append(uvals, rv.FieldByIndex(m.pk.index).Interface().(ID).String())
+	if m.tenanted() {
+		uvals = append(uvals, tenant.String())
+	}
+	upd, uvals := r.h.db().scopeToHome(ctx, m, m.sqlc.upsertUpdate, uvals)
 	return inTransaction(ctx, r.h, func(h Handle) error {
-		pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
-		cell := r.m.cell(tenant, pk)
-		uvals := make([]any, 0, len(r.m.updateFields)+2)
-		for _, f := range r.m.updateFields {
-			if f.version {
-				continue // zählt die Datenbank
-			}
-			v, err := encodeField(d, f, cell, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
-		}
-		for _, f := range r.m.updateLookups {
-			v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
-		}
-		uvals = append(uvals, pk)
-		if r.m.tenanted() {
-			uvals = append(uvals, tenant.String())
-		}
-		upd, uvals := d.scopeToHome(ctx, r.m, r.m.sqlc.upsertUpdate, uvals)
 		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
 			return err
 		}
-		_, err = h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
+		_, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...)
 		return constraintErr(err, ErrInvalidReference)
 	})
 }

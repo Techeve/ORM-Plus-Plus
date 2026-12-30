@@ -286,8 +286,9 @@ func (d *DB) scopeSwap(ctx context.Context, m *model, query string, args []any, 
 }
 
 // upsertSealed liest, prüft und ändert oder legt an; ein ON CONFLICT DO UPDATE
-// überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts.
-func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals []any) error {
+// überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts, current die
+// für eine vorhandene Zeile.
+func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
 	if !r.h.inTx() {
@@ -298,7 +299,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			case errors.Is(err, ErrNotFound):
 				done, err = r.insertNew(ctx, r.h, vals)
 			case err == nil && seen != nil:
-				done, err = r.rewrite(ctx, r.h, rv, row, tenant, vals, seen)
+				done, err = r.rewrite(ctx, r.h, rv, row, tenant, current, seen)
 			}
 			return err
 		})
@@ -312,7 +313,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 		for range 2 {
 			row, err := d.lockByPK(ctx, h, m, pk, tenant)
 			if err == nil {
-				hit, err := r.rewrite(ctx, h, rv, row, tenant, vals, nil)
+				hit, err := r.rewrite(ctx, h, rv, row, tenant, current, nil)
 				if err == nil && !hit {
 					err = ErrNotFound
 				}
@@ -352,7 +353,9 @@ func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *
 			row.raws[i] = nextVersion(row.raws[i]) // zählt die Datenbank
 			continue
 		}
-		row.raws[i] = vals[i]
+		if vals[i] != "" || !f.emptyIsUnset() {
+			row.raws[i] = vals[i] // sonst behält die Anweisung den gespeicherten Wert
+		}
 		args = append(args, vals[i])
 	}
 	for _, f := range m.updateLookups {
