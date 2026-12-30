@@ -28,6 +28,16 @@ func plainTitle(title string) string {
 	return title
 }
 
+// maxTitleRunes ist GitLabs Grenze; längere Titel werden abgelehnt.
+const maxTitleRunes = 255
+
+func shortTitle(title string) string {
+	if runes := []rune(title); len(runes) > maxTitleRunes {
+		return string(runes[:maxTitleRunes])
+	}
+	return title
+}
+
 // codeBlock setzt den Text in einen Zaun, den er selbst nicht schließen kann.
 func codeBlock(text string) string {
 	text = plainLines.Replace(text)
