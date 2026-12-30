@@ -74,7 +74,7 @@ orm.TenantFree()   // Model ohne Tenant-Spalte/-Filter (technische Tabellen)
 
 orm.GeoScoped()    // jeder Datensatz in genau einer Region (Default)
 orm.GeoGlobal()    // Model in allen Regionen (Stammdaten: Tenants, Nutzer, Pläne)
-orm.GeoFlexible()  // pro Datensatz wählbar: Heimatregion + lesende Replikate
+orm.GeoFlexible()  // Heimatregion pro Datensatz wählbar
 ```
 
 ## Composite-Constraints

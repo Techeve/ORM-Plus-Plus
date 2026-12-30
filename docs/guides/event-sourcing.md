@@ -69,7 +69,8 @@ die Trigger-Kette aus: eingebaute Projektion (zieht nach, nur vorwärts) →
 - `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie
   beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
 - Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant
-  existieren (`ErrInvalidReference`).
+  existieren (`ErrInvalidReference`). `ondelete` wirkt auf solche Felder nur im
+  Read-Model, das Event-Log bleibt unverändert.
 - Scheitert ein `Append` in einer `Tx`, bleibt von ihm nichts zurück und die
   `Tx` bleibt nutzbar.
 

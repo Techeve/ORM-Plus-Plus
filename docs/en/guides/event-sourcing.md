@@ -69,7 +69,8 @@ built-in projection (catches up, forward only) → `OnEvent` reactors →
 - On writing, `Apply` receives the stored payload, the same as on reading: fields
   with `json:"-"` and unexported fields are empty.
 - If an `Append` sets or changes a `ref` field, the target must exist in the same
-  tenant (`ErrInvalidReference`).
+  tenant (`ErrInvalidReference`). `ondelete` affects such fields in the read
+  model only, the event log stays unchanged.
 - If an `Append` fails inside a `Tx`, nothing of it remains and the `Tx` stays
   usable.
 

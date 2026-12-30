@@ -39,18 +39,28 @@ func (v *Vorgang) Apply(e Event) error {
 
 func vorgangDB(t *testing.T) (db *DB, ctx context.Context, eigen, fremd ID) {
 	t.Helper()
-	db, err := Open(newTestStore(t)())
-	mussOk(t, err)
-	t.Cleanup(func() { db.Close() })
-	Register[Halter](db, CRUD())
-	Register[Vorgang](db, EventSourced(), Events(E[VorgangZugeordnet]("vorgang.zugeordnet"),
-		E[VorgangVertreten]("vorgang.vertreten"), E[VorgangNotiert]("vorgang.notiert")))
-	mussOk(t, db.Migrate(context.Background()))
-	ctx = WithTenant(context.Background(), neuerTenant(t, db, "A"))
-	anderer := WithTenant(context.Background(), neuerTenant(t, db, "B"))
+	return vorgangDBIn(t, nil)
+}
+
+// vorgangDBIn legt mit Regionen alles in der ersten an.
+func vorgangDBIn(t *testing.T, regionen []RegionDecl) (db *DB, ctx context.Context, eigen, fremd ID) {
+	t.Helper()
+	db = syncDB(t, newTestStore(t), regionen, func(db *DB) {
+		Register[Halter](db, CRUD())
+		Register[Vorgang](db, EventSourced(), Events(E[VorgangZugeordnet]("vorgang.zugeordnet"),
+			E[VorgangVertreten]("vorgang.vertreten"), E[VorgangNotiert]("vorgang.notiert")))
+	})
+	inHeimat := func(name string) context.Context {
+		ctx := WithTenant(context.Background(), neuerTenant(t, db, name))
+		if regionen != nil {
+			ctx = WithGeo(ctx, regionen[0].name)
+		}
+		return ctx
+	}
+	ctx = inHeimat("A")
 	a, b := &Halter{Name: "a"}, &Halter{Name: "b"}
 	mussOk(t, Repo[Halter](db).Insert(ctx, a))
-	mussOk(t, Repo[Halter](db).Insert(anderer, b))
+	mussOk(t, Repo[Halter](db).Insert(inHeimat("B"), b))
 	return db, ctx, a.ID, b.ID
 }
 

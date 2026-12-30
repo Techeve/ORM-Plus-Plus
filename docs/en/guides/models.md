@@ -74,7 +74,7 @@ orm.TenantFree()   // model without tenant column/filter (technical tables)
 
 orm.GeoScoped()    // each record in exactly one region (default)
 orm.GeoGlobal()    // model present in all regions (master data: tenants, users, plans)
-orm.GeoFlexible()  // per record: home region + read replicas
+orm.GeoFlexible()  // home region per record
 ```
 
 ## Composite constraints

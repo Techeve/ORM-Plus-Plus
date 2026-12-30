@@ -164,8 +164,8 @@ Tenant and geo are the **mandatory scope of every data operation** and hang off 
 func WithTenant(ctx context.Context, tenant uuid.UUID) context.Context
 func WithGeo(ctx context.Context, home string, opts ...GeoOption) context.Context
 
-orm.ReplicateTo(regions ...string)   // copies in further regions (GeoFlexible only)
-orm.ReplicateAll()                   // copies in all active regions, follows the topology
+orm.ReplicateTo(regions ...string)   // note further regions on the record (GeoFlexible only)
+orm.ReplicateAll()                   // note all regions, future ones too
 ```
 
 **Rules:**
@@ -295,8 +295,8 @@ Tenant and geo columns are automatically included in unique constraints (uniquen
 | Option | Meaning |
 |---|---|
 | `orm.GeoScoped()` | Each record lives in exactly one region (the normal case). |
-| `orm.GeoGlobal()` | Model present in **all** regions (master data: tenants, users, plans). YB: native replica placement + follower reads. Writes pay cross-region consensus — unsuitable for write-heavy models (the registry warns). |
-| `orm.GeoFlexible(opts...)` | **Per record**: home region + read replicas. Sub-options: `orm.WriteForwarding()` (an update on a replica is forwarded to home) or `orm.WriteHomeOnly()` (error). |
+| `orm.GeoGlobal()` | Model present in **all** regions (master data: tenants, users, plans). YB: one unpartitioned table whose replication is determined by the cluster configuration. Writes pay cross-region consensus — unsuitable for write-heavy models (the registry warns). |
+| `orm.GeoFlexible()` | **Per record**: the home region. `ReplicateTo`/`ReplicateAll` note further regions; so far these are only entries on the record, there are no read copies, and every instance writes directly to the home region. `orm.WriteForwarding()` and `orm.WriteHomeOnly()` are deprecated and have no effect. |
 
 **Snapshot options** (ES models only, override the global default):
 
@@ -358,7 +358,7 @@ orm.Register[Tenant](db, orm.CRUD(), orm.GeoGlobal())
 
 // CRUD, region selectable per record:
 orm.Register[SyncGroup](db, orm.CRUD(),
-    orm.GeoFlexible(orm.WriteForwarding()),
+    orm.GeoFlexible(),
 )
 
 // Event-sourced (details in Section 7):
@@ -392,7 +392,7 @@ type Document struct {
 1. **Insert/update verification:** the referenced record must exist — otherwise `orm.ErrInvalidReference`. Checked in the same step as tenant verification.
 2. **Tenant coupling:** references may only point to records of the **same tenant** (exception: the target model is `TenantFree` or `GeoGlobal` master data). A `TenantFree` model may **not** reference a tenant-scoped model — registration already rejects that, because without a tenant scope the reference couldn't be checked unambiguously.
 3. **Delete behaviour** (`ondelete`, default `restrict`): `restrict` — deleting the target fails while references exist (`orm.ErrReferenceInUse`); `cascade` — dependent records are deleted too; `setnull` — the reference field becomes `NULL` (allowed only on pointer fields, otherwise a registration error).
-4. **Target types:** references always point at the primary key. The target may also be an ES model — checked against its read model; A delete event (such as `ZoneDeleted`) triggers no `ondelete` rule: the read-model row stays, and the application takes care of references to the aggregate.
+4. **Target types:** references always point at the primary key. The target may also be an ES model — checked against its read model. A delete event (such as `ZoneDeleted`) triggers no `ondelete` rule: the read-model row stays, and the application takes care of references to the aggregate.
 5. **Geo:** references across region boundaries are allowed (e.g. `GeoGlobal` master data is always checkable locally); for `GeoScoped` targets in foreign regions the engine checks remotely — with latency, but correctly (the behavioural-equality core principle).
 6. **Without a foreign key:** there is none for references to ES models and to geo-partitioned targets, for reference fields in ES read models, and for fields added later to an existing table. During `Migrate` ORM++ reads what the database enforces itself and takes over the target check and `restrict`/`cascade`/`setnull` there — also when the delete rule changes later. Two limits: if the database still has the stricter `RESTRICT`, the result stays `ErrReferenceInUse`. Existing orphaned references are left as they are.
 7. **Foreign keys and rebuilds:** `Migrate` does not retrofit foreign keys for new fields. When it rebuilds a table (new topology, `GeoGlobal`), the table only gets back those it had before. When a target switches to `GeoGlobal`, it creates the keys of the child tables where the existing data satisfies them, otherwise it logs a warning.
@@ -520,20 +520,20 @@ err = accounts.Delete(ctx, acc.ID)
 
 **References and deletion:** `Delete` and the `ondelete` rules are one unit: all or nothing, also inside your own `Tx`, which stays usable.
 
-**Example — GeoFlexible record with replicas:**
+**Example — GeoFlexible record:**
 
 ```go
 groups := orm.Repo[SyncGroup](db)
 
 ctx := orm.WithTenant(ctx, tenant)
 ctx = orm.WithGeo(ctx, "eu-central", orm.ReplicateTo("us-east", "ap-south"))
-err := groups.Insert(ctx, g)              // home EU, read copies US + AP
+err := groups.Insert(ctx, g)              // home EU; US and AP are only noted
 
-// Move later / change replicas (engine-managed):
+// Move later / change the entries (engine-managed):
 err = groups.SetGeo(ctx, g.ID, "us-east", orm.ReplicateTo("eu-central"))
 ```
 
-Reads are **locality-preferred**: if a copy exists in the reading instance's region, it comes from there; otherwise the home region answers.
+**Replicas are so far only entries on the record:** ORM++ creates no read copies. Every instance reads and writes directly in the home region.
 
 ### 6.1.1 Moving to another region
 
@@ -721,7 +721,7 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 
 - `Append` appends one or more events **atomically** (one call = one transaction) and implicitly expects the loaded aggregate version — if someone came in between: `orm.ErrVersionConflict`. Then: `Refresh` + decide + append again.
 - On writing, `Apply` receives the stored payload, the same as later on reading: fields with `json:"-"` and unexported fields are empty.
-- If an `Append` sets or changes a `ref` field, the target must exist in the same tenant, else `ErrInvalidReference` and nothing is written. `RebuildProjection` does not check this.
+- If an `Append` sets or changes a `ref` field, the target must exist in the same tenant, else `ErrInvalidReference` and nothing is written. `RebuildProjection` does not check this. `ondelete` affects such fields in the read model only, not the event log (Section 5.4).
 - If an `Append` fails inside a `Tx` (for example in `Apply`), nothing of it remains and the `Tx` stays usable.
 - If the surrounding `Tx` rolls back, its events do not count either: `Watch` never reports them, `Version()` returns to the old value, and the next `Append` restores the state. Until then the object's fields still carry the discarded events.
 - An aggregate belongs to the tenant it was loaded under; `Append` under another tenant ⇒ `orm.ErrNotFound`.
@@ -1017,7 +1017,7 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes, a move during a `ReplaceModel`) |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although `orm.RequireBound()` is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
-| `orm.ErrReadOnlyReplica` | Write access to a replica under `WriteHomeOnly` |
+| `orm.ErrReadOnlyReplica` | Deprecated: never returned, there are no read copies |
 
 ---
 

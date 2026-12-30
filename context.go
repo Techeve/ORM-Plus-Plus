@@ -26,16 +26,17 @@ func WithTenant(ctx context.Context, tenant ID) context.Context {
 	return context.WithValue(ctx, ctxTenant, tenant)
 }
 
-// GeoOption konfiguriert die Replikation eines Datensatzes (nur GeoFlexible).
+// GeoOption vermerkt am Datensatz weitere Regionen (nur GeoFlexible).
 type GeoOption func(*geoScope)
 
-// ReplicateTo legt lesende Kopien in weiteren Regionen an.
+// ReplicateTo vermerkt weitere Regionen am Datensatz. Das ist bisher nur eine
+// Angabe: ORM++ legt keine lesenden Kopien an.
 func ReplicateTo(regions ...string) GeoOption {
 	return func(g *geoScope) { g.replicateTo = append(g.replicateTo, regions...) }
 }
 
-// ReplicateAll legt lesende Kopien in allen aktiven Regionen an und folgt
-// der Topologie automatisch.
+// ReplicateAll vermerkt alle Regionen, auch künftige, am Datensatz. Wie bei
+// ReplicateTo entstehen keine lesenden Kopien.
 func ReplicateAll() GeoOption {
 	return func(g *geoScope) { g.replicateAll = true }
 }

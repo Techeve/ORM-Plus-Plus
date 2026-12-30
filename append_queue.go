@@ -26,10 +26,11 @@ const (
 // appendJob ist ein geprüfter und angewendeter Append vor dem Schreiben.
 type appendJob struct {
 	aggregate string
-	events    [][]any // Zeilen des Event-Logs in der Reihenfolge von logColumns
-	state     []any   // Zeile des Read-Models
-	top       int64   // Log-Spitze, die noch in der Region liegen muss; 0 = neu
-	lastSeq   int64   // Ergebnis: Geo-Sequenz des letzten Events
+	events    [][]any   // Zeilen des Event-Logs in der Reihenfolge von logColumns
+	state     []any     // Zeile des Read-Models
+	refs      []refLock // Ziele, die beim Schreiben noch bestehen müssen
+	top       int64     // Log-Spitze, die noch in der Region liegen muss; 0 = neu
+	lastSeq   int64     // Ergebnis: Geo-Sequenz des letzten Events
 	err       error
 	done      chan struct{} // geschlossen, wenn lastSeq oder err feststeht
 }
@@ -138,7 +139,9 @@ func (d *DB) writeAppends(m *model, geo string, jobs []*appendJob) {
 		return
 	}
 	for _, j := range jobs {
-		j.err = err
+		if j.err == nil { // ein fehlendes Ziel steht schon drin
+			j.err = err
+		}
 	}
 }
 
@@ -150,10 +153,38 @@ func rejectsData(err error) bool {
 }
 
 func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
-	// Ohne Frist: Hält eine fremde Transaktion die Region, entscheidet jeder
-	// Aufrufer mit seinem Kontext, wie lange er wartet.
+	// Ohne Frist: Hält eine fremde Transaktion die Region oder ein Ziel, entscheidet
+	// jeder Aufrufer mit seinem Kontext, wie lange er wartet.
 	ctx := context.Background()
 	log := esEventsTable(m)
+	var written []*appendJob
+	var top int64
+	for attempt := 1; ; attempt++ {
+		err := d.txOnce(ctx, func(tx Tx) (err error) {
+			// Erst die Ziele, dann die Region: Wer auf ein Ziel wartet, sperrt so keinen Schreiber aus.
+			if written, err = d.holdRefs(ctx, tx.q(), m, jobs); err != nil || len(written) == 0 {
+				return err
+			}
+			top, err = d.insertAppends(ctx, tx.q(), m, geo, written)
+			return err
+		})
+		if err == nil {
+			break
+		}
+		if attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+	for _, j := range written {
+		top += int64(len(j.events))
+		j.lastSeq = top
+	}
+	return nil
+}
+
+// insertAppends sperrt die Region, schreibt und liefert die Geo-Sequenz davor.
+func (d *DB) insertAppends(ctx context.Context, q queryer, m *model, geo string, jobs []*appendJob) (top int64, err error) {
 	var events, states [][]any
 	var pinned []string // Aggregate, die es schon gibt, und ihre Log-Spitzen
 	var tops []int64
@@ -170,31 +201,14 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 	}
 	args = append(append(args, columnArrays(events)...), columnArrays(states)...)
 
-	var top int64
-	for attempt := 1; ; attempt++ {
-		err := d.txOnce(ctx, func(tx Tx) error {
-			if err := d.dial.lockGeoSeq(ctx, tx.q(), log, geo); err != nil {
-				return err
-			}
-			err := tx.q().QueryRowContext(ctx, query, args...).Scan(&top)
-			if errors.Is(err, sql.ErrNoRows) {
-				return errHomeMoved
-			}
-			return err
-		})
-		if err == nil {
-			break
-		}
-		if attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
-			return err
-		}
-		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), geo); err != nil {
+		return 0, err
 	}
-	for _, j := range jobs {
-		top += int64(len(j.events))
-		j.lastSeq = top
+	err = q.QueryRowContext(ctx, query, args...).Scan(&top)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errHomeMoved
 	}
-	return nil
+	return top, err
 }
 
 // appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger

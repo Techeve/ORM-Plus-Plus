@@ -374,7 +374,8 @@ func marshalSnapshot(m *model, self any) ([]byte, error) {
 
 // Append hängt ein oder mehrere Events atomar an und erwartet implizit die
 // geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen:
-// ErrVersionConflict. Scheitert Append oder die umgebende Transaktion, stellt
+// ErrVersionConflict. Ein vergebener unique-Wert ist ErrUniqueConflict, ein
+// ungültiger Verweis ErrInvalidReference. Scheitert Append oder die umgebende Transaktion, stellt
 // der nächste Append den Zustand der geladenen Version wieder her; bis dahin
 // tragen die Felder die verworfenen Events.
 func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, error) {
@@ -501,8 +502,9 @@ type pendingAppend struct {
 	top     int64  // Log-Spitze nach checkTop, 0 bei einem neuen Aggregat
 	now     time.Time
 	events  []stagedEvent
-	applied bool  // Apply lief: der Zustand im Speicher ist dem Log voraus
-	lastSeq int64 // Geo-Sequenz des letzten Events
+	applied bool      // Apply lief: der Zustand im Speicher ist dem Log voraus
+	refs    []refLock // neue Verweise ohne Fremdschlüssel
+	lastSeq int64     // Geo-Sequenz des letzten Events
 }
 
 type stagedEvent struct {
@@ -610,7 +612,7 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 // applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
 // geändert haben, bevor etwas festgeschrieben ist.
 func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
-	m := a.rt.m
+	d, m := h.db(), a.rt.m
 	before := a.refTargets()
 	if err := a.applyStaged(p); err != nil {
 		return err
@@ -622,6 +624,9 @@ func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend
 		}
 		if err := check.checkRef(ctx, f, reflect.ValueOf(target), p.tenant); err != nil {
 			return err
+		}
+		if d.locksRef(f) {
+			p.refs = append(p.refs, d.refLockOf(ctx, f, target, p.tenant))
 		}
 	}
 	return nil
@@ -680,7 +685,7 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 
 // enqueue reiht den angewandten Append in seiner Region ein und wartet.
 func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
-	job := &appendJob{aggregate: a.id.String(), top: p.top, done: make(chan struct{})}
+	job := &appendJob{aggregate: a.id.String(), top: p.top, refs: p.refs, done: make(chan struct{})}
 	for i := range p.events {
 		row, err := a.logRow(p, i)
 		if err != nil {
@@ -939,7 +944,8 @@ func violatesIndex(msg, eventsTable, marker string) bool {
 }
 
 // classifyAppendErr mappt eine PK-Verletzung des Event-Logs (paralleler
-// Append auf dasselbe Aggregat) auf ErrVersionConflict.
+// Append auf dasselbe Aggregat) auf ErrVersionConflict und übersetzt sonstige
+// Verletzungen wie bei CRUD.
 func classifyAppendErr(err error, eventsTable string) error {
 	if err == nil {
 		return nil
@@ -948,7 +954,21 @@ func classifyAppendErr(err error, eventsTable string) error {
 	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") {
 		return ErrVersionConflict
 	}
-	return err
+	// Die Sequenzkollision ist kein vergebener Wert, sondern ein Fall zum Wiederholen.
+	if onEventLog(err, eventsTable) {
+		return err
+	}
+	return constraintErr(err, ErrInvalidReference)
+}
+
+// onEventLog: Der Fehler stammt aus dem Event-Log selbst. Lange Indexnamen
+// nennen die Tabelle nicht vollständig, PostgreSQL meldet sie deshalb gesondert.
+func onEventLog(err error, eventsTable string) bool {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.TableName != "" {
+		return strings.HasPrefix(pg.TableName, clipName(eventsTable, pgMaxName))
+	}
+	return strings.Contains(err.Error(), eventsTable)
 }
 
 // isSeqCollision erkennt eine Kollision auf dem Unique-Index (geo, seq) —

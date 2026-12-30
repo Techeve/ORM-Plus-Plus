@@ -18,6 +18,7 @@ var (
 	ErrMigrationPending  = errors.New("orm: Migration nicht abgeschlossen")
 	ErrUnboundCiphertext = errors.New("orm: verschlüsselter Wert ist nicht an seine Zeile gebunden")
 	ErrIntegrity         = errors.New("orm: Zeile wurde außerhalb von ORM++ verändert")
+	// Deprecated: ORM++ liefert diesen Fehler nie, es gibt keine lesenden Kopien.
 	ErrReadOnlyReplica   = errors.New("orm: Schreibzugriff auf Replikat (WriteHomeOnly)")
 	ErrUnknownTenant     = errors.New("orm: Tenant existiert nicht oder ist archiviert")
 	ErrRequiredField     = errors.New("orm: required-Feld nicht gesetzt")

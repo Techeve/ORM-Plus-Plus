@@ -42,3 +42,24 @@ func TestWechselAufGeoFlexibleErgaenztReplikatSpalte(t *testing.T) {
 		})
 	}
 }
+
+// Die veralteten Optionen bleiben annehmbar und ändern nichts: Aus jeder Region
+// lässt sich direkt in die Heimatregion schreiben.
+func TestAlteReplikatOptionenBleibenOhneWirkung(t *testing.T) {
+	t.Parallel()
+	for name, option := range map[string]GeoFlexibleOption{"WriteForwarding": WriteForwarding(), "WriteHomeOnly": WriteHomeOnly()} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := syncDB(t, newTestStore(t), syncRegionen, func(db *DB) { Register[Beleg](db, CRUD(), GeoFlexible(option)) })
+			ctx := einMandant(context.Background())
+			beleg := &Beleg{Titel: "alt"}
+			mussOk(t, Repo[Beleg](db).Insert(WithGeo(ctx, "eu-central", ReplicateTo("na")), beleg))
+			beleg.Titel = "neu"
+			mussOk(t, Repo[Beleg](db).Update(WithGeo(ctx, "na"), beleg))
+			gelesen, err := Repo[Beleg](db).Get(WithGeo(ctx, "na"), beleg.ID)
+			if err != nil || gelesen.Titel != "neu" {
+				t.Fatalf("Get: %+v %v", gelesen, err)
+			}
+		})
+	}
+}
