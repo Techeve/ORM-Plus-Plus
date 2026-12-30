@@ -50,6 +50,10 @@ import (
 //     Aggregat lückenlos ab 1.
 //   - Ein Aggregat gehört über alle Regionen nur einem Tenant; sonst
 //     ErrUniqueConflict.
+//   - Verweise gelten nur innerhalb des Tenants (ErrInvalidReference). Ein
+//     Ziel, das es nirgends gibt und auf das kein Fremdschlüssel zeigt
+//     (ES-Aggregat, partitioniertes Ziel), ist ein verwaister Verweis aus dem
+//     Bestand: er wird übernommen und am Ende mit slog.Warn gemeldet.
 //   - Der Vorgang wird in ormpp_schema_history auditiert (wie Purge).
 func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ...ImportOption) error {
 	d := t.d
@@ -68,6 +72,7 @@ func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ..
 	if err := job.replace(held, r); err != nil {
 		return err
 	}
+	job.reportOrphans()
 	_, err = d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
 		VALUES (?, 'tenant-import', ?, ?, ?)`,
@@ -82,14 +87,15 @@ type importJob struct {
 	geo, replicas string
 	cfg           importCfg
 
-	token    string // kennzeichnet die eigene Marke
-	previous string // Status vor dem Import
-	changed  bool   // es wurde schon gelöscht oder geschrieben
+	orphans  map[string]int // übernommene Verweise ohne Ziel je Model.Feld
+	token    string         // kennzeichnet die eigene Marke
+	previous string         // Status vor dem Import
+	changed  bool           // es wurde schon gelöscht oder geschrieben
 }
 
 func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportOption) (*importJob, error) {
 	d := t.d
-	j := &importJob{t: t, id: id, token: NewID().String()}
+	j := &importJob{t: t, id: id, token: NewID().String(), orphans: map[string]int{}}
 	for _, o := range opts {
 		o(&j.cfg)
 	}
@@ -191,72 +197,43 @@ func AllowSchemaDrift() ImportOption { return func(c *importCfg) { c.allowDrift 
 
 const importBatch = 500
 
-// selfLink ist eine Referenz auf das eigene Model. Ihr Ziel kann später im
-// Strom stehen, darum wird sie erst nach allen Zeilen gesetzt.
-type selfLink struct {
-	m      *model
-	column string
-	pk     any
-	target any
-}
-
 // load schreibt den Strom in den geleerten Tenant.
 func (j *importJob) load(ctx context.Context, r io.Reader) error {
 	d := j.t.d
 	var links []selfLink
 	esSeen := map[*model]bool{}
 	err := j.stream(r).batches(func(p *pending) error {
-		for i := range p.rows {
-			links = append(links, p.rows[i].detachSelfLinks()...)
+		var taken []selfLink
+		for _, row := range p.rows {
+			taken = append(taken, row.takeSelfLinks()...)
 		}
+		links = append(links, taken...)
 		for _, e := range p.events {
 			esSeen[e.m] = true
 		}
-		return j.flush(ctx, p)
+		return j.flush(ctx, p, taken)
 	})
 	if err != nil {
 		return err
 	}
 	for part := range slices.Chunk(links, importBatch) {
-		err := d.Tx(ctx, func(tx Tx) error {
+		var orphans map[string]int
+		err := d.Tx(ctx, func(tx Tx) (err error) {
 			if err := j.fence(ctx, tx.q()); err != nil {
 				return err
 			}
-			return restoreSelfLinks(ctx, tx.q(), part)
+			orphans, err = j.restoreSelfLinks(ctx, tx, part)
+			return err
 		})
 		if err != nil {
 			return err
 		}
+		j.countOrphans(orphans)
 	}
 	// Read-Models aus den importierten Events aufbauen.
 	for m := range esSeen {
 		if err := d.reprojectTenant(ctx, m, j.id, j.geo); err != nil {
 			return fmt.Errorf("orm: Import: Read-Model %s aufbauen: %w", m.name, err)
-		}
-	}
-	return nil
-}
-
-// detachSelfLinks nimmt gesetzte Selbstreferenzen aus der Zeile heraus.
-func (p *pendingRow) detachSelfLinks() []selfLink {
-	var links []selfLink
-	for i, f := range p.m.fields { // damit beginnen auch die Spalten
-		if f.ref == p.m && f.nullable && p.vals[i] != nil {
-			links = append(links, selfLink{m: p.m, column: f.column, target: p.vals[i]})
-			p.vals[i] = nil
-		}
-	}
-	for i := range links {
-		links[i].pk = p.vals[p.m.pkPos]
-	}
-	return links
-}
-
-func restoreSelfLinks(ctx context.Context, q queryer, links []selfLink) error {
-	for _, l := range links {
-		if _, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET %q = ? WHERE %q = ?`,
-			l.m.table, l.column, l.m.pk.column), l.target, l.pk); err != nil {
-			return fmt.Errorf("orm: Import: %s.%s setzen: %w", l.m.name, l.column, err)
 		}
 	}
 	return nil
@@ -310,9 +287,10 @@ func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, ten
 // flush schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
 // der Events wird erst hier vergeben — am Ende der Zielregion, wie beim
 // Umzug (siehe moveEvents).
-func (j *importJob) flush(ctx context.Context, p *pending) error {
+func (j *importJob) flush(ctx context.Context, p *pending, links []selfLink) error {
 	d, tenant, geo := j.t.d, j.id, j.geo
-	err := d.Tx(ctx, func(tx Tx) error {
+	var orphans map[string]int
+	err := d.Tx(ctx, func(tx Tx) (err error) {
 		q := tx.q()
 		if err := j.fence(ctx, q); err != nil {
 			return err
@@ -320,16 +298,24 @@ func (j *importJob) flush(ctx context.Context, p *pending) error {
 		if err := j.claimAggregates(ctx, q, p); err != nil {
 			return err
 		}
-		if err := insertPending(ctx, tx, p.rows); err != nil {
+		// Events zuerst: Verweise auf Aggregate werden im Log nachgeschlagen.
+		if err := d.insertEvents(ctx, tx, p.events, tenant, geo); err != nil {
 			return err
 		}
-		if err := d.insertEvents(ctx, tx, p.events, tenant, geo); err != nil {
+		if orphans, err = j.checkRefs(ctx, tx, p.rows); err != nil {
+			return err
+		}
+		if err := j.checkKeptSelfLinks(ctx, q, links); err != nil {
+			return err
+		}
+		if err := insertPending(ctx, tx, p.rows); err != nil {
 			return err
 		}
 		return insertSnapshots(ctx, q, p.snaps, tenant, geo)
 	})
 	if err == nil {
 		j.changed = true
+		j.countOrphans(orphans)
 	}
 	return err
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -196,6 +198,173 @@ func TestImportGleicheAggregatIDGleichzeitig(t *testing.T) {
 		a, b := <-errs, <-errs
 		if (a == nil) == (b == nil) {
 			t.Fatalf("genau ein Import sollte gelingen: %v / %v", a, b)
+		}
+	}
+}
+
+// Verweise importierter Zeilen gelten nur innerhalb des Tenants.
+func TestImportPrueftVerweise(t *testing.T) {
+	t.Parallel()
+	db := pruefDB(t, newTestStore(t))
+	_, anderer := pruefTenant(t, db)
+	tresor := &Vault{Name: "fremd", APIKey: "k"}
+	mussOk(t, Repo[Vault](db).Insert(anderer, tresor))
+	akte := &Akte{}
+	mussOk(t, Repo[Akte](db).Insert(anderer, akte))
+	tk := New[Ticket](db)
+	_, err := tk.Append(anderer, TicketOpened{Title: "fremd"})
+	mussOk(t, err)
+	vorgang := tk.ID()
+
+	faelle := map[string]Akte{
+		"CRUD-Ziel":     {ID: NewID(), Tresor: &tresor.ID},
+		"ES-Ziel":       {ID: NewID(), Vorgang: &vorgang},
+		"Selbstverweis": {ID: NewID(), Eltern: &akte.ID},
+	}
+	for name, zeile := range faelle {
+		ziel, _ := pruefTenant(t, db)
+		err := importiere(db, ziel, sicherung(t, db, akteSatz(zeile)))
+		if !errors.Is(err, ErrInvalidReference) {
+			t.Errorf("%s: %v, erwartet ErrInvalidReference", name, err)
+		}
+		if n := zaehle(t, db, "akte", ziel); n != 0 && name != "Selbstverweis" {
+			t.Errorf("%s: %d Zeilen mit fremdem Verweis geschrieben", name, n)
+		}
+		var gesetzt int
+		mussOk(t, db.q().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM akte
+			WHERE tenant_id = ? AND (tresor IS NOT NULL OR vorgang IS NOT NULL OR eltern IS NOT NULL)`,
+			ziel.String()).Scan(&gesetzt))
+		if gesetzt != 0 {
+			t.Errorf("%s: fremder Verweis steht in der Datenbank", name)
+		}
+	}
+}
+
+// Verweise im eigenen Bestand kommen an, auch über Stapelgrenzen und vorwärts.
+func TestImportEigeneVerweise(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	tenant, ctx := pruefTenant(t, db)
+	tresor := &Vault{Name: "da", APIKey: "k"}
+	mussOk(t, Repo[Vault](db).Insert(ctx, tresor))
+	tk := New[Ticket](db)
+	_, err := tk.Append(ctx, TicketOpened{Title: "da"})
+	mussOk(t, err)
+	vorgang := tk.ID()
+	akten := make([]*Akte, importBatch+10)
+	for i := range akten {
+		akten[i] = &Akte{Tresor: &tresor.ID, Vorgang: &vorgang}
+	}
+	mussOk(t, Repo[Akte](db).InsertMany(ctx, akten))
+	akten[0].Eltern = &akten[len(akten)-1].ID
+	mussOk(t, Repo[Akte](db).Update(ctx, akten[0]))
+
+	var strom bytes.Buffer
+	mussOk(t, db.Tenants().Export(bg, tenant, &strom))
+	mussOk(t, db.Tenants().Archive(bg, tenant))
+	mussOk(t, importiere(db, tenant, strom.Bytes()))
+	erste, err := Repo[Akte](db).Get(ctx, akten[0].ID)
+	mussOk(t, err)
+	if erste.Eltern == nil || *erste.Eltern != akten[len(akten)-1].ID || zaehle(t, db, "akte", tenant) != len(akten) {
+		t.Fatalf("Akten nach Import: %+v", erste)
+	}
+}
+
+// Selbstverweise setzt der Import nur in Zeilen des eigenen Tenants und seiner Region.
+func TestImportSelbstverweisNurImEigenenTenant(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t), Region("eu"), Region("na"))
+	_, besitzer := pruefTenant(t, db)
+	eu := WithGeo(besitzer, "eu")
+	akte := &Akte{}
+	mussOk(t, Repo[Akte](db).Insert(eu, akte))
+
+	ziel, _ := pruefTenant(t, db)
+	neu := NewID()
+	strom := sicherung(t, db, akteSatz(Akte{ID: akte.ID, Eltern: &neu}), akteSatz(Akte{ID: neu}))
+	// Ohne Partitionen ist der Schlüssel global, dann scheitert schon das Einfügen.
+	_ = db.Tenants().Import(WithGeo(bg, "na"), ziel, bytes.NewReader(strom))
+
+	var gesetzt int
+	mussOk(t, db.q().QueryRowContext(bg, `SELECT COUNT(*) FROM akte WHERE id = ? AND geo = 'eu' AND eltern IS NOT NULL`,
+		akte.ID.String()).Scan(&gesetzt))
+	if gesetzt != 0 {
+		t.Fatal("der Import hat die Zeile eines anderen Tenants geändert")
+	}
+}
+
+// protokoll fängt die Meldungen ab. Der Logger ist global: nur ohne t.Parallel.
+func protokoll(t *testing.T) *bytes.Buffer {
+	var buf bytes.Buffer
+	vorher, ziel, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(vorher); log.SetOutput(ziel); log.SetFlags(flags) })
+	return &buf
+}
+
+// Ein Ziel, das es nirgends gibt und auf das kein Fremdschlüssel zeigt, ist ein
+// verwaister Verweis aus dem Bestand: die Sicherung bleibt einspielbar.
+func TestImportVerwaisteVerweise(t *testing.T) {
+	meldungen := protokoll(t)
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t), Region("eu"), Region("na"))
+	importiereEU := func(tenant ID, saetze ...satz) error {
+		return db.Tenants().Import(WithGeo(bg, "eu"), tenant, bytes.NewReader(sicherung(t, db, saetze...)))
+	}
+	fehlt := NewID()
+
+	ziel, _ := pruefTenant(t, db)
+	mussOk(t, importiereEU(ziel, akteSatz(Akte{ID: NewID(), Vorgang: &fehlt}), akteSatz(Akte{ID: NewID(), Vorgang: &fehlt})))
+	if n := zaehle(t, db, "akte", ziel); n != 2 || !strings.Contains(meldungen.String(), "Akte.Vorgang:2") {
+		t.Fatalf("ES-Ziel: %d Akten, Meldung %q", n, meldungen)
+	}
+
+	// Auf CRUD-Ziele liegt ein Fremdschlüssel, außer sie sind partitioniert.
+	partitioniert := db.partModel(db.reg.byName["Vault"])
+	for feld, zeile := range map[string]Akte{
+		"Akte.Tresor": {ID: NewID(), Tresor: &fehlt},
+		"Akte.Eltern": {ID: NewID(), Eltern: &fehlt},
+	} {
+		meldungen.Reset()
+		ziel, _ := pruefTenant(t, db)
+		err := importiereEU(ziel, akteSatz(zeile))
+		gemeldet := strings.Contains(meldungen.String(), feld+":1")
+		if partitioniert && (err != nil || !gemeldet) {
+			t.Errorf("%s: %v, Meldung %q", feld, err, meldungen)
+		}
+		if !partitioniert && (!errors.Is(err, ErrInvalidReference) || gemeldet) {
+			t.Errorf("%s: %v, erwartet ErrInvalidReference", feld, err)
+		}
+	}
+}
+
+// Was einem anderen Tenant gehört, ist nicht verwaist, auch ohne Fremdschlüssel.
+func TestImportVerweisInAndereRegion(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t), Region("eu"), Region("na"))
+	_, anderer := pruefTenant(t, db)
+	na := WithGeo(anderer, "na")
+	tresor := &Vault{Name: "fremd", APIKey: "k"}
+	mussOk(t, Repo[Vault](db).Insert(na, tresor))
+	akte := &Akte{}
+	mussOk(t, Repo[Akte](db).Insert(na, akte))
+	tk := New[Ticket](db)
+	_, err := tk.Append(na, TicketOpened{Title: "fremd"})
+	mussOk(t, err)
+	vorgang := tk.ID()
+
+	for name, zeile := range map[string]Akte{
+		"CRUD-Ziel":     {ID: NewID(), Tresor: &tresor.ID},
+		"ES-Ziel":       {ID: NewID(), Vorgang: &vorgang},
+		"Selbstverweis": {ID: NewID(), Eltern: &akte.ID},
+	} {
+		ziel, _ := pruefTenant(t, db)
+		err := db.Tenants().Import(WithGeo(bg, "eu"), ziel, bytes.NewReader(sicherung(t, db, akteSatz(zeile))))
+		if !errors.Is(err, ErrInvalidReference) {
+			t.Errorf("%s: %v, erwartet ErrInvalidReference", name, err)
 		}
 	}
 }
