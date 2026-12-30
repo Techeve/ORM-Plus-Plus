@@ -321,3 +321,32 @@ func TestNachlaufAlteWarteschlange(t *testing.T) {
 	}
 	nlFehlt[Account](t, neu, ctx, weg.ID)
 }
+
+// Flexible Zeilen liegen nicht zwingend in der Region ihrer Verweise.
+func TestNachlaufLoeschenPrueftAlleRegionen(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	bg := context.Background()
+	alt := mussStarten(t, store, nlRegionen(kundenGen1(), "eu", "us"))
+	neu := mussStarten(t, store, nlRegionen(func(db *DB) {
+		Register[Account](db, CRUD(), GeoFlexible())
+		Register[NlBeleg](db, CRUD())
+		SchemaVersion(db, 2)
+		MigrationTo(db, 2, ReplaceModel[CustomerV1, Account](func(_ context.Context, old CustomerV1) (Account, error) {
+			return Account{Name: old.Name}, nil
+		}))
+	}, "eu", "us"))
+	ctx := nlMandant(t, neu, "a")
+	c := &Customer{Name: "c"}
+	mussEinfuegen(t, alt, WithGeo(ctx, "us"), c)
+	nlNachlauf(t, neu)
+	mussEinfuegen(t, neu, WithGeo(ctx, "eu"), &NlBeleg{AccountID: c.ID})
+
+	mussOk(t, Repo[Customer](alt).Delete(ctx, c.ID))
+	nlNachlauf(t, neu)
+
+	mussLesen[Account](t, neu, ctx, c.ID)
+	if st, err := neu.MigrationStatus(bg); err != nil || st.Deferred != 1 {
+		t.Fatalf("restrict nicht zurückgestellt: %+v, %v", st, err)
+	}
+}

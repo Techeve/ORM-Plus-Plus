@@ -369,7 +369,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		started := time.Now()
 		err = d.Tx(ctx, func(tx Tx) error {
-			if err := d.backfillRows(ctx, tx.q(), cr, batch); err != nil {
+			if err := d.backfillRows(ctx, tx, cr, batch); err != nil {
 				return err
 			}
 			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
@@ -384,22 +384,31 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
 }
 
-func (d *DB) backfillRows(ctx context.Context, q queryer, cr *compiledReplace, batch []oldRow) error {
+// backfillRows rechnet den Stapel um, prüft die Verweise und schreibt dann.
+func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch []oldRow) error {
 	ids := make([]string, len(batch))
 	for i, r := range batch {
 		ids[i] = r.pk
 	}
-	known, err := mappedIDs(ctx, q, cr.oldM.table, ids)
+	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, ids)
 	if err != nil {
 		return err
 	}
-	for _, r := range batch {
-		n, err := convertRow(ctx, cr, r, known)
-		if err == nil {
-			err = d.writeRow(ctx, q, cr, n, nil)
-		}
-		if err != nil {
+	rows := make([]*newRow, len(batch))
+	for i, r := range batch {
+		if rows[i], err = convertRow(ctx, cr, r, known); err != nil {
 			return rowError(cr.oldM, r.pk, err)
+		}
+	}
+	if bad, err := d.checkRefs(ctx, tx, cr.newM, rows); err != nil {
+		if bad != nil {
+			return rowError(cr.oldM, bad.source.pk, err)
+		}
+		return err
+	}
+	for _, n := range rows {
+		if err := d.writeRow(ctx, tx.q(), cr, n, nil); err != nil {
+			return rowError(cr.oldM, n.source.pk, err)
 		}
 	}
 	return nil

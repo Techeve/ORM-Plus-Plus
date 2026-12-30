@@ -147,7 +147,7 @@ func (d *DB) nullSealed(ctx context.Context, h Handle, by *model, f *field, ids 
 // deleteReplaced entfernt beim Migrations-Nachlauf eine Zeile der neuen Tabelle,
 // mit denselben Folgen wie Repository.Delete im Tenant und in der Region.
 func (d *DB) deleteReplaced(ctx context.Context, tx Tx, m *model, pk string, tenant ID, geo string) error {
-	ctx = WithGeo(WithTenant(ctx, tenant), geo)
+	ctx = rowScope(ctx, m, tenant, geo)
 	owner := ""
 	if m.tenanted() {
 		owner = tenant.String()

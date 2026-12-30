@@ -137,10 +137,13 @@ func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueE
 	if err != nil {
 		return err
 	}
+	if len(targets) != 1 && !create {
+		return nil
+	}
+	if _, err := d.checkRefs(ctx, tx, m, []*newRow{n}); err != nil {
+		return err
+	}
 	if len(targets) != 1 {
-		if !create {
-			return nil
-		}
 		return d.writeRow(ctx, tx.q(), cr, n, nil)
 	}
 	at := targets[0]
