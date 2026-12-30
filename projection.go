@@ -901,10 +901,10 @@ func (d *DB) archiveAggregate(ctx context.Context, q queryer, m *model, j archiv
 	if _, err := q.ExecContext(ctx, move, args...); err != nil {
 		return err
 	}
-	// Gelöscht wird nur, was im Archiv steht.
+	// Gelöscht wird nur, was im Archiv der Region steht.
 	del := fmt.Sprintf(`DELETE FROM %[1]q WHERE %[2]s AND EXISTS (SELECT 1 FROM %[3]q a
-		WHERE a.aggregate_id = %[1]q.aggregate_id AND a.aggregate_seq = %[1]q.aggregate_seq%[4]s)`,
-		ev, which, arch, sameOwner(m, "a", fmt.Sprintf("%q", ev)))
+		WHERE a.aggregate_id = %[1]q.aggregate_id AND a.aggregate_seq = %[1]q.aggregate_seq%[4]s%[5]s)`,
+		ev, which, arch, sameOwner(m, "a", fmt.Sprintf("%q", ev)), andRegion("a.geo", j.geo))
 	_, err := q.ExecContext(ctx, del, args...)
 	return err
 }
