@@ -827,15 +827,16 @@ func checkEnum(m *model, f *field, fv reflect.Value) error {
 		v = v.Elem()
 	}
 	s := v.String()
-	if s == "" && !f.required {
-		return nil
-	}
 	for _, allowed := range f.enum {
 		if s == allowed {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: %s.%s = %q (erlaubt: %s)", ErrInvalidValue, m.name, f.name, s, strings.Join(f.enum, "|"))
+	hint := ""
+	if s == "" {
+		hint = " — ohne Wert braucht es ein Zeiger-Feld mit nil oder default=…"
+	}
+	return fmt.Errorf("%w: %s.%s = %q (erlaubt: %s)%s", ErrInvalidValue, m.name, f.name, s, strings.Join(f.enum, "|"), hint)
 }
 
 func insertSQL(table string, cols []string) string {

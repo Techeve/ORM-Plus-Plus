@@ -2,8 +2,11 @@ package orm
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -87,6 +90,40 @@ func (d *DB) applySchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// checkNewEnumColumns: eine neue Pflichtspalte ohne default trüge in den vorhandenen
+// Zeilen "", was ihr CHECK ablehnt. Gemeldet vor der ersten Änderung.
+func (d *DB) checkNewEnumColumns(ctx context.Context) error {
+	for _, m := range d.reg.ordered {
+		for _, f := range m.fields {
+			if !f.notNull || f.hasDefault || len(f.enum) == 0 || slices.Contains(f.enum, "") {
+				continue
+			}
+			missing, err := d.columnMissingWithRows(ctx, m.table, f.column)
+			if err != nil {
+				return fmt.Errorf("orm: Schema von %s lesen: %w", m.table, err)
+			}
+			if missing {
+				return fmt.Errorf("orm: %s.%s: die Tabelle %s hat Zeilen, die neue enum-Spalte aber keinen Wert dafür — "+
+					`default=… setzen, "" in enum aufnehmen oder ein Zeiger-Feld nehmen`, m.name, f.name, m.table)
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DB) columnMissingWithRows(ctx context.Context, table, column string) (bool, error) {
+	cols, err := d.dial.tableColumns(d.q(), table)
+	if err != nil || len(cols) == 0 || slices.Contains(cols, column) {
+		return false, err
+	}
+	var one int
+	err = d.q().QueryRowContext(ctx, fmt.Sprintf("SELECT 1 FROM %q LIMIT 1", table)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // physicallyPartitioned: wie partModel, nur nach der Bestands-Tabelle statt der Deklaration.
