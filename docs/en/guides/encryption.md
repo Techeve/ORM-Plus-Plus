@@ -29,10 +29,12 @@ db, err := orm.Open(orm.Postgres(dsn),
   key ID) is **rotation-ready** from day one — every ciphertext carries the ID
   of the key used, rotation happens lazily on the next write.
 - `encrypted` applies to `string` and `[]byte` fields (also pointers) and is
-  not combinable with `pk`/`index`/`unique`/`json`/`version`/`default`/`enum`/`ref`.
+  not combinable with `pk`/`index`/`json`/`version`/`default`/`enum`/`ref`.
+  `unique` works only together with `lookup` (blind index for equality searches).
 - Encrypted fields are **not indexable, filterable or sortable** — the DB
   cannot meaningfully compare ciphertext.
-- **v1 scope:** `encrypted` works on CRUD models. On event-sourced models it is
+- **v1 scope:** `encrypted` works on CRUD models. On event-sourced models
+  (snapshots and event payloads, also in nested types; `lookup` likewise) it is
   currently rejected at `Migrate` and follows in a later version.
 
 ## Values bound to their row
@@ -43,7 +45,8 @@ reading fails. Replaying an older value of the same cell is not detected.
 
 The search index of a `lookup` field is not bound. Instead, `First`, `All` and
 `Iter` compare every hit with the value searched for and return an error if it
-does not match. `Count`, `Exists`, `UpdateSet` and `Delete` do not: never base
+does not match. `UpdateSet` and `Delete` do the same: they read the hits locked
+first, in the same transaction. `Count` and `Exists` do not: never base
 permissions on them alone.
 
 Values written by older ORM++ versions do not have this binding yet. To convert
@@ -67,6 +70,15 @@ old values. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
 
 With a single instance, step 1 can be skipped: stop the old version, start the
 new one.
+
+## Encrypting existing plain text
+
+`orm.EncryptFields` encrypts existing columns as a step of a
+[migration](/en/guides/migration/). Values stored as text (SQLite) always count
+as plain text there. If a value looks like ciphertext and cannot be opened, it
+counts as plain text in `string` fields if it is valid UTF-8. In `[]byte` fields,
+without valid UTF-8 or with `RequireBound`, the step aborts and names table, key
+and field.
 
 ## Example: key rotation
 

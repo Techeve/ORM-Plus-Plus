@@ -29,6 +29,9 @@ first. The defaults can be changed in the DSN:
 | `connect_timeout` | seconds per server when connecting | `5` |
 | `statement_timeout` | milliseconds per statement, enforced by the server | off |
 
+On top of `pool_max_conns`, every instance holds up to two connections for the
+tenant registry. Count them in the server's `max_connections`.
+
 **Several servers:** with `orm.Yugabyte`, list all nearby nodes in the DSN. New
 connections take turns across them:
 

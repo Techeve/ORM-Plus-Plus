@@ -41,8 +41,8 @@ type ProviderAccount struct {
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
 | `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model |
-| `enum=a\|b\|c` | Wertemenge für String-Felder (CHECK nativ, Engine-Prüfung überall) |
-| `default=…` | Default, wenn das Feld beim Insert den Zero-Value hat |
+| `enum=a\|b\|c` | Wertemenge für String-Felder (CHECK nativ, Engine-Prüfung überall); leer nur mit `""` in der Menge oder mit `default` |
+| `default=…` | Default, wenn das Feld beim Anlegen den Zero-Value hat |
 | `encrypted` | Feld wird verschlüsselt gespeichert |
 | `immutable` | Write-once: nach dem Insert unveränderlich |
 | `required` | Muss beim Insert gesetzt sein (Zero-Value ⇒ `ErrRequiredField`) |
@@ -53,6 +53,19 @@ type ProviderAccount struct {
 `NOT NULL`, Pointer-Felder (`*string`, `*time.Time`) erlauben `NULL`.
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit
 in jeder Tabelle vorhanden und werden über den Context gesteuert.
+
+Nicht speichern lassen sich Zeiten mit einem Jahr außerhalb 0–9999 (UTC),
+`NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`).
+
+## Was Migrate ablehnt
+
+- ein eingebettetes Struct mit exportierten Feldern (außer `orm.Aggregate`):
+  Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen
+  oder mit `orm:"-"` ausnehmen
+- ein Feld auf einer Spalte der Engine (`geo`, `tenant_id`, bei `GeoFlexible`
+  `geo_replicas`) oder auf der Suchspalte `<spalte>_lookup` eines `lookup`-Felds
+- `orm.Unique`/`orm.Index` ohne Felder, mit unbekanntem Feld oder über ein
+  `encrypted`-Feld ohne `lookup`
 
 ## Scope- und Geo-Optionen
 

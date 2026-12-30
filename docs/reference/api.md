@@ -163,7 +163,8 @@ err = tenants.Export(ctx, id, w)
 
 // Recht auf Vergessenwerden: physisches Löschen ALLER Daten des Tenants über
 // alle Tabellen, Events, Snapshots und Archive hinweg. Nur die Engine kennt
-// alle Orte. Zweistufig: Tenant muss archiviert sein (sonst
+// alle Orte, auch die Alt-Tabellen und vorgemerkten Änderungen einer
+// laufenden Migration. Zweistufig: Tenant muss archiviert sein (sonst
 // ErrTenantNotArchived); Vorgang wird in ormpp_schema_history auditiert.
 err = tenants.Purge(ctx, id)
 
@@ -171,7 +172,8 @@ err = tenants.Purge(ctx, id)
 // mischen — der Tenant muss leer oder archiviert sein (sonst
 // ErrTenantNotEmpty); ein abgebrochener Import laesst ihn erkennbar
 // unvollständig zurück (Status "importing", ErrImportIncomplete bei jedem
-// Schreibzugriff), Wiederholen führt zum korrekten Endstand.
+// Schreibzugriff), Wiederholen führt zum korrekten Endstand. Je Tenant läuft
+// nur ein Import oder Purge (sonst ErrTenantBusy).
 err = tenants.Import(ctx, id, r)
 err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 ```
@@ -184,18 +186,23 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 
 | Thema | Zusage |
 |---|---|
-| Semantik | **Ersetzen, nicht mischen.** Ziel muss `active` und leer sein (sonst `ErrTenantNotEmpty`) oder `archived` — dann ersetzt der Import den Bestand. |
-| Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`. Bricht der Import ab, bleibt der Status stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. |
+| Semantik | **Ersetzen, nicht mischen.** Ziel muss `active` und leer sein (sonst `ErrTenantNotEmpty`) oder `archived` — dann ersetzt der Import den Bestand. Ein `Archive` während des Imports bleibt gültig. |
+| Prüfung | Jeder Satz wird geprüft, bevor er geschrieben wird: Kopfzeile, bekannte Modelle, eindeutige IDs, lückenlose Aggregat-Sequenzen, lesbare Payloads und Snapshots, Jahre 0–9999. Sonst `ErrInvalidExport`. Hält der Tenant Daten, prüft der Import den ganzen Strom samt Verweisen, **bevor er etwas löscht**. Ein leerer Tenant wird stapelweise geprüft und geschrieben. |
+| Zwischendatei | Für die Vorprüfung liest der Import den Strom zweimal. Ein `io.ReadSeeker` (Datei) wird zurückgespult, jeden anderen Strom legt der Import verschlüsselt in `os.TempDir()` ab und löscht ihn danach. |
+| Gleichzeitigkeit | Je Tenant läuft ein Import oder `Purge`, auch über Instanzen hinweg; der zweite Aufruf bekommt `ErrTenantBusy`. Leben andere Instanzen, wartet der Import vor dem Schreiben rund 16,5 s, bis keine mehr den Tenant aus ihrem Cache für schreibbar hält. |
+| Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`, ebenso `Export`. Hat der Import noch nichts verändert, bekommt der Tenant seinen alten Status zurück, sonst bleibt er stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. |
 | Abgeschnittener Strom | Der Export endet mit einer Schlusszeile (`{"type":"end"}`). Fehlt sie, lehnt der Import mit `ErrImportIncomplete` ab — ein halb geschriebener Sicherungspunkt sieht sonst aus wie ein ganzer. |
 | Verschlüsselung | Der Export enthält `encrypted`-Felder im Klartext; der Import verschlüsselt sie mit dem **aktuellen** Schlüssel der Zieldatenbank neu. Damit ist ein Import nebenbei der Weg für einen Schlüsselwechsel. |
 | Geo | Es gilt die Heimatregion des **Ziels**, nicht die des Exports — dieselbe Semantik wie `MoveTenant`. Bei mehreren Regionen ist `orm.WithGeo` Pflicht (`ErrNoGeo`). Ohne Topologie unverändert `local`. |
+| Verweise | Gelten nur innerhalb des Tenants (`ErrInvalidReference`). Fehlt ein Ziel ganz, das keinen Fremdschlüssel hat (event-sourced oder geo-partitioniert), übernimmt der Import den Verweis wie im Bestand und meldet ihn als Warnung im Log. |
 | Read-Models | Werden **nicht** aus dem Strom übernommen, sondern aus den importierten Events neu projiziert — sie sind abgeleiteter Zustand. |
+| Reaktoren | `OnEvent`-Reaktoren bekommen die Events erst nach dem Ende des Imports; solange er läuft, wartet der Reaktor der Region. Reste eines abgebrochenen Imports überspringt er. |
 | Weiterschreiben | Events landen am Ende der Geo-Sequenz der Zielregion. `Append` setzt nahtlos fort, `WaitFor` und Projektionen arbeiten wie auf gewachsenem Bestand. |
 | Schemastand | Die Kopfzeile trägt `schema_version` und die Modell-Prüfsumme. Weicht sie ab (oder fehlt sie, weil der Export vor v1.2.0 entstand), lehnt der Import mit `ErrExportSchemaMismatch` ab. `orm.AllowSchemaDrift()` lässt es bewusst zu: Event-Payloads laufen dann durch die Upcaster-Kette (unbekannte Typen ⇒ `ErrUnknownEventType`), Zeilen werden über Feldnamen zugeordnet. |
 | Speicher | Der Strom wird in Stapeln verarbeitet, nie ganz gelesen. |
 | Audit | Eine Zeile in `ormpp_schema_history` (`tenant-import`), wie bei `Purge`. |
 
-Der Import in einen **frisch angelegten** Tenant (Klonen, Staging) funktioniert genauso — die Zeilen bekommen die Tenant-ID des Ziels. Eine Einschränkung: Primärschlüssel sind pro Tabelle eindeutig, nicht pro Tenant. Ein Klon in **dieselbe** Datenbank scheitert daher an den IDs des Originals; Staging-Klone gehören in eine eigene Datenbank.
+Der Import in einen **frisch angelegten** Tenant (Klonen, Staging) funktioniert genauso — die Zeilen bekommen die Tenant-ID des Ziels. Eine Einschränkung: Primärschlüssel sind pro Tabelle eindeutig, nicht pro Tenant. Ein Klon in **dieselbe** Datenbank scheitert daher an den IDs des Originals (`ErrUniqueConflict`, auch für Aggregat-IDs); Staging-Klone gehören in eine eigene Datenbank.
 
 
 **Tenant-Regeln (nicht abschaltbar):**
@@ -217,7 +224,11 @@ orm.CRUD()            // klassische Persistenz
 orm.EventSourced()    // Event-Sourcing (Struct muss orm.Aggregate einbetten)
 ```
 
-Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Struct (Tags, PK, Einbettung) und kompiliert den Mapping-Plan einmalig (keine Reflection im Hot Path).
+Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Struct (Tags, PK, Einbettung) und kompiliert den Mapping-Plan einmalig (keine Reflection im Hot Path). Was sie nicht einlösen kann, meldet `Migrate` als Fehler:
+
+- ein eingebettetes Struct mit exportierten Feldern (außer `orm.Aggregate`): Die Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen oder mit `orm:"-"` ausnehmen.
+- ein Feld, das auf eine Spalte der Engine fällt (`geo`; `tenant_id` in tenant-gebundenen Modellen; `geo_replicas` bei `GeoFlexible`) oder auf die Suchspalte `<spalte>_lookup` eines `lookup`-Felds.
+- `orm.Unique`/`orm.Index` ohne Felder, mit unbekanntem Feld oder über ein `encrypted`-Feld ohne `lookup`.
 
 **Scope-Optionen:**
 
@@ -279,15 +290,18 @@ type ProviderAccount struct {
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
 | `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model (Abschnitt 5.4). Die Verweisspalte bekommt einen eigenen Index ohne `tenant_id` (das Löschen des Ziels sucht nur nach ihr), außer ein Schlüssel beginnt schon mit ihr |
-| `enum=a\|b\|c` | Wertemenge für String-Felder: CHECK-Constraint wo nativ, engine-seitig geprüft überall — ungültiger Wert ⇒ `orm.ErrInvalidValue` |
-| `default=…` | Default-Wert, wenn das Feld beim Insert den Zero-Value hat (String-, Zahl- und Bool-Felder; nicht kombinierbar mit `required`) |
+| `enum=a\|b\|c` | Wertemenge für String-Felder: CHECK-Constraint wo nativ, engine-seitig geprüft überall — ungültiger Wert ⇒ `orm.ErrInvalidValue`, auch ein leerer, wenn `""` nicht in der Menge steht und kein `default` greift |
+| `default=…` | Default-Wert, wenn das Feld beim Anlegen den Zero-Value hat (String-, Zahl- und Bool-Felder; nicht kombinierbar mit `required`) |
 | `encrypted` | Feld wird verschlüsselt gespeichert (Abschnitt 5.5) |
+| `lookup` | Blind-Index zu einem `encrypted`-Feld: Gleichheits-Queries und `unique` trotz Verschlüsselung (Abschnitt 5.5) |
 | `immutable` | Write-once: wird beim Insert gesetzt, danach unveränderlich — die Engine nimmt das Feld in kein `UPDATE` auf (gleiches Verhalten wie `tenant_id`) |
 | `required` | Muss beim Insert explizit gesetzt sein: Zero-Value ⇒ `orm.ErrRequiredField` |
 | `deprecated` | Feld ist zur Entfernung markiert (Expand/Contract, Abschnitt 8) |
 | `-` | Feld wird nicht persistiert |
 
 **NULL-Fähigkeit** ergibt sich aus dem Go-Typ, nicht aus einem Tag: Nicht-Pointer-Felder sind `NOT NULL` (der Go-Zero-Value ist der Default), Pointer-Felder (`*string`, `*time.Time`) erlauben `NULL`. Ergänzt eine neue Version so ein Feld, erhalten Bestandszeilen den `default`-Wert oder sonst den Zero-Value, genau wie ein Insert mit leerem Feld. `required` verschärft das für Nicht-Pointer-Felder: Auch der Zero-Value ist beim Insert unzulässig — der Wert *muss* bewusst gesetzt werden.
+
+**Speicherbare Werte:** Zeiten mit einem Jahr außerhalb 0–9999 (UTC), `NaN`, `±Inf` und `uint64` über `math.MaxInt64` lassen sich nicht speichern — beim Schreiben, in Query-Werten und in `default` ⇒ `orm.ErrInvalidValue`.
 
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit in jeder Tabelle vorhanden (außer bei `TenantFree`-Modellen) und werden ausschließlich über den Context gesteuert.
 
@@ -360,12 +374,33 @@ db, err := orm.Open(orm.Postgres(dsn),
 **Regeln:**
 
 - `orm.Encryption(provider)` ist eine `Open`-Option; ohne sie schlägt `Migrate` bei Modellen mit `encrypted`-Feldern fehl. `orm.StaticKey([]byte)` (32 Bytes) ist der einfachste Provider; das `orm.KeyProvider`-Interface (aktueller Schlüssel + Lookup per Key-ID) ist von Tag 1 rotationsfähig — jeder Ciphertext trägt die ID des benutzten Schlüssels, Rotation erfolgt lazy beim nächsten Schreiben.
-- `encrypted` gilt für `string`- und `[]byte`-Felder (auch Pointer) und ist nicht kombinierbar mit `pk`/`index`/`unique`/`json`/`version`/`default`/`enum`/`ref`.
-- Verschlüsselte Felder sind **nicht indizierbar, nicht filterbar und nicht sortierbar** (`Where`/`OrderBy` auf ein `encrypted`-Feld ⇒ Query-Fehler) — die DB kann Ciphertext nicht sinnvoll vergleichen. `UpdateSet` verschlüsselt engine-seitig.
+- `encrypted` gilt für `string`- und `[]byte`-Felder (auch Pointer) und ist nicht kombinierbar mit `pk`/`index`/`json`/`version`/`default`/`enum`/`ref`; `unique` geht nur zusammen mit `lookup` (unten).
+- Verschlüsselte Felder sind **nicht indizierbar, nicht filterbar und nicht sortierbar** (`Where`/`OrderBy` auf ein `encrypted`-Feld ⇒ Query-Fehler) — die DB kann Ciphertext nicht sinnvoll vergleichen. `UpdateSet` verschlüsselt engine-seitig. Ausnahme: `lookup`-Felder erlauben Gleichheit (unten).
+- **Leere Zellen:** `NULL` und der leere Blob dekodieren beide als Zero-Value (Pointer bleiben `nil`). Das trägt insbesondere nachträglich per `Migrate` ergänzte `encrypted`-Spalten: `ALTER ADD COLUMN` befüllt Bestandszeilen mit dem leeren Blob-Zero-Literal, und die bleiben lesbar, bis der nächste Schreibzugriff echten Ciphertext ablegt (seit v1.3.1).
 - **An die Stelle gebunden:** Die Prüfsumme jedes Werts schließt Tabelle, Spalte, Tenant und Primärschlüssel ein. Kopiert jemand mit Schreibzugriff auf die Datenbank einen Wert in eine andere Zeile, schlägt das Entschlüsseln fehl. Nicht erkannt wird, wenn ein älterer Wert derselben Zelle zurückgespielt wird. `UpdateSet` auf ein verschlüsseltes Feld schreibt deshalb zeilenweise.
 - **Bestand:** `Migrate` bindet ältere Werte nachträglich, einen Tag lang bei jedem Start erneut (rollendes Upgrade). Nicht entschlüsselbare Werte bleiben liegen und stehen im Log. Läuft noch eine Instanz, die gebundene Werte nicht lesen kann, wartet `Migrate` rund eine Minute und bricht dann ab — zuerst alle Instanzen auf eine Version bringen, die sie liest. Zurück geht es danach nur noch auf eine Version, die gebundene Werte liest.
 - **`orm.RequireBound()`:** Erst damit ist der Schutz vollständig, sonst nimmt die Engine alte Werte weiterhin an. Einschalten, sobald der Bestand umgestellt ist: `orm.Encryption(keys, orm.RequireBound())`. Fehlt noch etwas, meldet `Migrate` `ErrUnboundCiphertext`.
-- **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen (Event-Payloads, Snapshots) wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
+- **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen (Snapshots und Event-Payloads, auch in verschachtelten Typen; ebenso `lookup`) wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
+
+**Lookup-fähige Verschlüsselung (`encrypted,lookup`, seit v1.4.0):** Felder, die als Login- oder Suchschlüssel dienen (E-Mail, Benutzername), brauchen Gleichheit trotz Verschlüsselung. Mit dem Zusatz-Tag `lookup` pflegt die Engine neben der Ciphertext-Spalte eine deterministische Index-Spalte `<spalte>_lookup` — einen Blind-Index.
+
+```go
+type Identity struct {
+    ID    orm.ID `orm:"pk"`
+    Email string `orm:"encrypted,lookup,unique"`
+}
+
+ident, err := orm.Query[Identity](db, ctx).Where(orm.Eq("Email", eingabe)).First()
+```
+
+- **Mechanik:** Der Index ist HMAC-SHA-256 über den normalisierten Klartext; der Index-Schlüssel wird per HKDF-SHA-256 mit fester Ableitungs-Kennung aus dem aktuellen Hauptschlüssel abgeleitet. Die DB sieht Ciphertext plus 32-Byte-HMAC, nie den Klartext. Bewusster Trade-off eines Blind-Index: *Gleichheits-Muster* sind der DB sichtbar (gleiche Werte → gleicher Index), die Werte nicht.
+- **Normalisierung:** `strings.ToLower` + `TrimSpace` — für gespeicherte Werte wie für Query-Parameter. Gleichheit gilt also case-insensitiv und ohne Randleerraum. `lookup` gibt es nur auf `string`-Feldern.
+- **Abgleich beim Lesen:** Die Index-Spalte ist nicht an ihre Zeile gebunden. Findet eine Gleichheits-Suche eine Zeile, deren entschlüsselter Wert nicht zum gesuchten passt, liefern `First`/`All`/`Iter` einen Fehler, ebenso `UpdateSet` und `Delete`: Sie lesen die Treffer vorher gesperrt und gleichen sie in derselben Transaktion ab. `Count` und `Exists` lesen den Wert nicht und prüfen das nicht: Rechte nie allein auf sie stützen.
+- **Queries:** `Eq`/`Ne`/`In` (und `IsNull`/`NotNull`) übersetzt die Engine transparent auf die Index-Spalte. `Like`, Ordnungsvergleiche (`Gt` …) und `OrderBy` bleiben ausgeschlossen — der Index kennt nur Gleichheit.
+- **`unique`** wirkt auf der Index-Spalte (pro Tenant, wie jeder Unique): gleiche Klartexte in unterschiedlicher Schreibweise kollidieren. Auch Model-Uniques/-Indizes (`orm.Unique(...)`, `orm.Index(...)`), die ein `lookup`-Feld nennen, laufen über die Index-Spalte.
+- **Leere Werte** liegen als `NULL` im Index (kollidieren nie); `Eq(feld, "")` findet sie über `IS NULL`.
+- **Rotation:** Der Index-Schlüssel hängt am Hauptschlüssel — es gilt die Lazy-Strategie der Ciphertexte: Bestandszeilen behalten ihren alten Index bis zum nächsten Schreiben; bis dahin findet eine Gleichheits-Query (die mit dem aktuellen Schlüssel hasht) sie nicht. `tenants.Export` enthält den Klartext, nie den Index; `tenants.Import` berechnet Indizes grundsätzlich mit dem Schlüssel der Zielanlage neu — ein Export/Import-Roundtrip ist damit der Weg, nach einem Schlüsselwechsel alle Indizes nachzuziehen.
+- **Nachrüsten:** Ein `lookup`-Tag auf einer Bestandstabelle ergänzt `Migrate` additiv (Spalte + Index, `IF NOT EXISTS`); die Indizes der Bestandszeilen füllt `orm.EncryptFields` (Abschnitt 8.1) oder der nächste Schreibzugriff.
 
 ### 5.6 Prüfwert je Zeile (`orm.Verified`)
 
@@ -389,7 +424,8 @@ Jede Zeile des Models trägt in `row_mac` einen HMAC-SHA-256 über Tabelle, Tena
 - **Lesen:** `Get`, `First`, `All`, `Iter` und `Export` prüfen jede Zeile. `Count` und `Exists` prüfen nicht. Eine Kopie derselben Zeile in einer anderen Region (nur mit Topologie auf PostgreSQL/YugabyteDB möglich) melden `Get`, das Schreiben und `VerifyIntegrity`, nicht aber `First`, `All` und `Iter`.
 - **Schreiben:** `Update`, `Upsert` und `UpdateSet` lesen die vorhandene Zeile und prüfen sie, bevor sie einen neuen Prüfwert schreiben. `Update` und `Upsert` lesen außerhalb einer `Tx` ungesperrt und schreiben nur, wenn dort noch der gelesene Prüfwert steht; sonst beginnen sie gesperrt von vorn. `UpdateSet` sperrt, prüft jede Zeile und schreibt in Stapeln. `Delete` prüft die gelöschte Zeile nicht, wohl aber Zeilen, deren Verweis es auf `NULL` setzt.
 - **Neue und entfernte Felder:** Zeilen aus der Zeit davor bleiben gültig. Ein nachträglich ergänztes Feld gilt in ihnen nur mit dem Wert, den `Migrate` einträgt (`default`, sonst `NULL` oder leer). `FinalizeMigration` bringt danach die Prüfwerte aller gültigen Zeilen auf den aktuellen Feldsatz und Schlüssel; ungültige bleiben ungültig.
-- **Werte:** In `json`-Feldern sind doppelte Schlüssel ein Fehler. `UpdateSet` nimmt für Ganzzahlfelder keine Fließzahlen an.
+- **Werte:** In `json`-Feldern sind doppelte Schlüssel ein Fehler.
+- **Speicherform:** In Text-, ID- und Zeitspalten gilt nur gespeicherter Text, Zeiten nur in der Schreibweise von ORM++.
 - **Nicht erkannt:** gelöschte Zeilen, ein zurückgespielter älterer Stand derselben Zeile, Änderungen an `geo`, Eingriffe mit Kenntnis des Schlüssels. Bedingungen (`Where`, `OrderBy`) wertet die Datenbank auf ungeprüften Werten aus: Eine Zeile kann dadurch in einem Ergebnis fehlen, aber nicht verändert darin stehen.
 - **Einführung bei bestehender Tabelle:** `Verified(SealOnly())` mit höherer `SchemaVersion` → alle Instanzen aktualisieren, `FinalizeMigration` → `SealExisting` → `SealOnly` entfernen. Ohne `SealExisting` bricht `Migrate` vor der ersten Änderung ab.
 - **`SealExisting`** versieht alle Zeilen ohne gültigen Prüfwert mit einem neuen und erklärt damit ihren Inhalt für echt. Nur für Modelle mit `SealOnly`, nur nach abgeschlossener Migration (sonst `ErrMigrationPending`), nie automatisch.
@@ -414,7 +450,7 @@ type Repository[T any] interface {
     Get(ctx context.Context, id orm.ID) (*T, error)       // ErrNotFound
     GetForUpdate(ctx context.Context, id orm.ID) (*T, error)  // nur in Tx (sonst ErrRequiresTx)
     Update(ctx context.Context, entity *T) error          // ErrVersionConflict bei `version`-Tag
-    Upsert(ctx context.Context, entity *T) error          // ErrUniqueConflict, wenn die ID einem anderen Tenant gehört
+    Upsert(ctx context.Context, entity *T) error          // anlegen oder überschreiben; ErrUniqueConflict, wenn die ID einem anderen Tenant gehört
     Delete(ctx context.Context, id orm.ID) error
     SetGeo(ctx context.Context, id orm.ID, home string, opts ...GeoOption) error  // nur GeoFlexible
     Query(ctx context.Context) QueryBuilder[T]
@@ -434,6 +470,10 @@ acc.Name = "Cloudflare Production"
 err = accounts.Update(ctx, acc)           // Versionskonflikt ⇒ ErrVersionConflict
 err = accounts.Delete(ctx, acc.ID)
 ```
+
+**`Upsert`:** Legt die Zeile an oder überschreibt die vorhandene mit den übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur beim Anlegen. Was eine vorhandene Zeile behalten soll, bekommt das Tag `immutable` (etwa `CreatedAt`), sonst schreibt ein leer übergebenes Feld den leeren Wert. Ausnahme: Ein `enum`-Feld, dessen Menge `""` nicht enthält, behält bei leerem Wert den gespeicherten. Version, Vorgabe- und `autocreate`-Felder liest `Upsert` aus der gespeicherten Zeile ins Objekt zurück.
+
+**Verweise und Löschen:** `Delete` und die `ondelete`-Regeln sind eine Einheit: alles oder nichts, auch innerhalb einer eigenen `Tx`, die danach nutzbar bleibt.
 
 **Beispiel — GeoFlexible-Datensatz mit Replikaten:**
 
@@ -481,6 +521,8 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 
 Diese Bedingungen verhalten sich auf allen Backends gleich:
 
+- `And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen keine.
+- Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
 - `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
 - `Prefix` findet Werte, die mit dem Suchtext beginnen, ohne Groß- und Kleinschreibung zu unterscheiden, auch nicht bei Umlauten. `%` und `_` sind hier gewöhnliche Zeichen, ein leerer Text trifft alle belegten Felder. Nur auf `string`-Feldern ohne `json` und `encrypted`. Mit dem Tag `prefix` trägt ein Index die Suche, ohne Tag ist das Ergebnis dasselbe. Beginnt der Suchtext mit einem Nicht-ASCII-Zeichen, hilft der Index nur beim Tenant. Treffer mitten im Wert findet nur `Like`.
 - `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht.
@@ -522,9 +564,9 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-**Die Einfüge-Strategie wählt die Engine, nicht der Aufrufer** (Grundprinzip). PostgreSQL und YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement je Transaktion. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad; Verweise schlägt die Engine je Stapel gesammelt nach. Innerhalb einer `Tx` gehört `InsertMany` zu dieser Transaktion, auch mit `orm.Chunked`.
+**Die Einfüge-Strategie wählt die Engine, nicht der Aufrufer** (Grundprinzip). PostgreSQL und YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement je Transaktion. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad; Verweise schlägt die Engine je Stapel gesammelt nach. Innerhalb einer `Tx` gehört `InsertMany` zu dieser Transaktion, auch mit `orm.Chunked`; scheitert es, bleibt nichts davon zurück und die `Tx` bleibt nutzbar.
 
-Mengenbasierte `UpdateSet`/`Delete` respektieren Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus. `UpdateSet` erhöht das `version`-Feld und setzt `autoupdate`-Felder; das `version`-Feld selbst lässt sich nicht zuweisen. `Limit` und `Offset` gelten nur beim Lesen — mit `UpdateSet`/`Delete` sind sie ein Fehler, ebenso beide Aufrufe auf event-sourced Modellen.
+Mengenbasierte `UpdateSet`/`Delete` respektieren Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus, alles oder nichts. `UpdateSet` prüft jede Zuweisung wie beim Insert, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten. `nil` leert ein Zeigerfeld. `pk`- und `immutable`-Felder lassen sich nicht zuweisen. `UpdateSet` erhöht das `version`-Feld und setzt `autoupdate`-Felder; das `version`-Feld selbst lässt sich nicht zuweisen. `Limit` und `Offset` gelten nur beim Lesen — mit `UpdateSet`/`Delete` sind sie ein Fehler, ebenso beide Aufrufe auf event-sourced Modellen.
 
 ### 6.4 Pessimistisches Sperren
 
@@ -615,6 +657,9 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 ```
 
 - `Append` hängt ein oder mehrere Events **atomar** an (ein Aufruf = eine Transaktion) und erwartet implizit die geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen: `orm.ErrVersionConflict`. Dann: `Refresh` + Entscheidung + erneut anhängen.
+- `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie später beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
+- Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant existieren, sonst `ErrInvalidReference` und nichts wird geschrieben. `RebuildProjection` prüft das nicht.
+- Scheitert ein `Append` in einer `Tx` (etwa an `Apply`), bleibt von ihm nichts zurück und die `Tx` bleibt nutzbar.
 - Rollt die umgebende `Tx` zurück, gelten auch ihre Events nicht: `Watch` meldet sie nie, `Version()` steht wieder auf dem alten Wert, und der nächste `Append` stellt den Zustand her. Bis dahin tragen die Felder des Objekts die verworfenen Events.
 - Ein Aggregat gehört dem Tenant, unter dem es geladen wurde; `Append` unter einem anderen Tenant ⇒ `orm.ErrNotFound`.
 - **Geo-Pinning:** Das Daten-Geo klebt ab dem ersten Event am Aggregat. `WithGeo` bestimmt die Heimatregion bei der **Entstehung**; Folge-Appends schreiben immer in die Heimat-Partition, unabhängig vom Context-Geo. Umzug ist eine explizite Operation (`SetGeo`, GeoFlexible).
@@ -651,6 +696,7 @@ zone.ID()          zone.Version()          zone.UpdatedAt()
 // da Go keine generischen Methoden kennt — bei Bedarf auf *DNSZone casten):
 old, err := zone.AtVersion(ctx, 42)         // Zustand nach Event 42
 old, err  = zone.AtTime(ctx, timestamp)     // Zustand zu einem Zeitpunkt
+                                            // AtVersion unter 1 ⇒ orm.ErrNotFound
 
 // Event-Strom eines Aggregats (Audit, Drift-Verlauf) — als CloudEvents:
 for ev, err := range zone.History(ctx) {
@@ -682,9 +728,11 @@ orm.OnEvent[DNSZone](db, "zone.*",
 )
 ```
 
-Handler müssen **idempotent** sein (at-least-once). Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet. Zwei Konsumenten mit demselben Namen lehnt `StartWorkers` ab.
+Handler müssen **idempotent** sein (at-least-once) und gleichzeitige Aufrufe vertragen: Mit mehreren Regionen stellt jede ihre Events für sich zu, der Reihe nach nur innerhalb der Region. Muster: Event-ID in der Ziel-View mitschreiben und Duplikate ignorieren. `orm.Named` gibt dem Konsumenten einen stabilen Namen (Checkpoint-Schlüssel, `RebuildView`-Referenz); ohne Angabe wird Model-Name + Pattern verwendet. Zwei Konsumenten mit demselben Namen lehnt `StartWorkers` ab, ebenso ein ungültiges Muster.
 
-**`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes. `Watch` meldet nur Events, die **diese Instanz** geschrieben hat, und nicht unbedingt in der Reihenfolge ihrer Sequenz:
+Eine Panik im Handler wird zum Fehler: Der Checkpoint bleibt stehen, der Prozess läuft weiter. Passende Reaktoren bekommen auch Ereignistypen, die diese Instanz nicht deklariert (etwa von einer neueren Ausgabe); der Payload steht in `ce.Data`.
+
+**`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes. `Watch` meldet nur Events, die **diese Instanz** geschrieben hat, und nicht unbedingt in der Reihenfolge ihrer Sequenz. Tenant und Heimatregion filtert es vor dem Puffer; liest ein Empfänger zu langsam, verliert er Events:
 
 ```go
 for ce := range orm.Watch[DNSZone](ctx, db, orm.From(pos)) {
@@ -699,7 +747,7 @@ err := orm.RebuildProjection[DNSZone](ctx, db)
 err  = orm.RebuildView(ctx, db, "zone-dashboard")     // benannter OnEvent-Konsument
 ```
 
-`RebuildProjection` faltet jedes Aggregat ab dem ersten Event und ersetzt auch seine Snapshots — der Weg nach einer Änderung an `Apply`. Beide laufen neben Workern und Appends; die Read-Model-Zeilen bleiben dabei lesbar.
+`RebuildProjection` faltet jedes Aggregat ab dem ersten Event und ersetzt auch seine Snapshots — der Weg nach einer Änderung an `Apply`. Ein Aggregat, das sich nicht falten lässt, hält die übrigen nicht auf; der Aufruf liefert die Fehler gesammelt. Beide laufen neben Workern und Appends; die Read-Model-Zeilen bleiben dabei lesbar.
 
 ### 7.6 Event-Schema-Versionen: Upcaster
 
@@ -722,7 +770,7 @@ orm.Upcast(db, "zone.record_added", 1,
 )
 ```
 
-Fehlt ein Upcaster für eine in der DB vorhandene alte Version ⇒ Startfehler (nicht erst beim Lesen).
+Fehlt ein Upcaster für eine in der DB vorhandene alte Version ⇒ Startfehler (nicht erst beim Lesen). Ein Upcaster hängt nur am Ereignisnamen: Dieselbe Version zweimal registriert lehnt `Migrate` ab, Namen mit Upcastern müssen also über alle Models eindeutig sein.
 
 ### 7.7 Snapshots
 
@@ -735,7 +783,9 @@ func (z *DNSZone) SnapshotMarshal() ([]byte, error)
 func (z *DNSZone) SnapshotUnmarshal(b []byte) error
 ```
 
-**Archivierung:** Events unterhalb des zweitjüngsten Snapshots wandern automatisch in Archiv-Tabellen (Worker, lease-koordiniert, nie über den Projektionsstand hinaus). Für die API ist das unsichtbar: `Load` faltet Snapshot + Hot-Log; `History`, `AtVersion`/`AtTime`, `Stream` und Rebuilds lesen transparent Hot **und** Archiv.
+Der Standard-Snapshot und `tenants.Export` behalten auch Felder mit `json:"-"`. Mit eigenem `SnapshotMarshal` ist die App dafür zuständig.
+
+**Archivierung:** Events unterhalb des zweitjüngsten Snapshots wandern automatisch in Archiv-Tabellen (Worker, lease-koordiniert, nie über den Projektionsstand hinaus). Snapshot- und Archivlauf arbeiten in Stapeln, der nächste Lauf setzt fort. Für die API ist das unsichtbar: `Load` faltet Snapshot + Hot-Log; `History`, `AtVersion`/`AtTime`, `Stream` und Rebuilds lesen transparent Hot **und** Archiv.
 
 ---
 
@@ -750,6 +800,7 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
     orm.ReplaceModel[ZoneV2, DNSZone](func(ctx context.Context, old ZoneV2) (DNSZone, error) {
         return DNSZone{ /* Umbau */ }, nil
     }),
+    orm.EncryptFields[User]("PasswordHash", "Email"), // Klartext-Spalten in-place verschlüsseln
     orm.BatchScript("normalize-records", func(ctx context.Context, b orm.Batch) error {
         // b liefert Zeilen häppchenweise; Checkpoint verwaltet die Engine
         return nil
@@ -759,10 +810,13 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 
 - **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`; die Tags `index`, `unique` und `prefix` brauchen auch die nicht (Index-Abgleich), `orm.Index` und `orm.Unique` dagegen schon. Ein neues `unique` auf einer bestehenden Tabelle baut eine Migration nach dem Backfill: stehen dann noch Dubletten darunter, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen. Ohne neue Version entsteht es erst im Abgleich, Dubletten stehen dann in `Health().Indexes.Err`.
 - **Index-Abgleich:** Nach `Migrate` bringt ORM++ die Indizes in die deklarierte Form (Spalten, Reihenfolge, Eindeutigkeit, Region), auch ohne neue `SchemaVersion`. Fehlende entstehen, abweichende gleichen Namens werden ersetzt, ohne Schreibzugriffe anzuhalten und ohne die Eindeutigkeit zu lösen. Fremde Indizes und solche, deren Deklaration entfallen ist, bleiben stehen; trägt eine andere Tabelle den Namen schon, weicht der Index auf einen eigenen aus. PostgreSQL/YugabyteDB bauen im Hintergrund, eine Instanz zur selben Zeit, und erst, wenn keine Instanz mit einer älteren ORM++-Ausgabe mehr lebt; Fehlschläge werden wiederholt, zuerst nach einer Minute, dann in wachsenden Abständen bis zu einer Stunde, `Close` bricht ab und der nächste Start setzt fort. SQLite gleicht direkt in `Migrate` ab. Solange eine neuere `SchemaVersion` migriert, lässt eine ältere Instanz die Indizes stehen. Stand und letzter Fehler: `Health().Indexes`.
-- **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
+- **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt samt Suchspalte und Indizes bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
+- **Vorab geprüft:** Eine `SchemaVersion` unter 1, ein `MigrationTo` unter 1 oder ein doppelter Schritt lässt `Migrate` vor der ersten Änderung scheitern, ebenso eine neue `enum`-Pflichtspalte (Nicht-Pointer) ohne `default`, deren Menge `""` nicht enthält, auf einer Tabelle mit Zeilen.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).
-- **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`/`enum`-Constraints des Ziel-Models gelten auch im Backfill. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).
+- **`ReplaceModel`-Konventionen:** Der Go-Name des Alt-Structs ist der frühere Model-Name mit Versions-Suffix — `ZoneV2` liest die Tabelle des früheren Models `Zone` (Suffix `V<n>` wird für die Tabellen-Ableitung gestrichen). Tenant, Geo und — sofern die Transformation keine setzt — die ID bleiben über den Umbau erhalten. `required`, `enum` und Verweise (im Tenant der Zeile) gelten auch im Backfill; der Fehler nennt Tabelle und Primärschlüssel. Ziel muss ein CRUD-Model sein (ES-Umbauten laufen über Events/Upcaster).
+- **Eigene IDs:** Setzt die Transformation eine eigene ID, merkt sich ORM++ die Zuordnung zur Alt-Zeile, damit spätere Änderungen und Löschungen dieselbe Zeile treffen. Ein `version`-Wert der Transformation gilt nur beim Anlegen, danach zählt die Version weiter. **Grenze:** Steht eine Migration beim Update der Bibliothek schon im Backfill oder Dual-Write und vergibt eigene IDs, fehlt die Zuordnung für die schon übertragenen Zeilen: Spätere Änderungen der alten Generation erreichen sie nicht. Solche Migrationen vor dem Update abschließen.
 - **`BatchScript`-Checkpoint:** Das Skript arbeitet mit den normalen ORM-APIs und sichert seinen Fortschritt über `b.Checkpoint(ctx)` / `b.SaveCheckpoint(ctx, key, rowsDone)` — bei Wiederaufnahme (Absturz, Neustart) liest es den Schlüssel zurück und setzt dort fort. Erfolgreiche Rückkehr markiert den Schritt als erledigt.
+- **`orm.EncryptFields[T](felder…)` (seit v1.4.0):** In-Place-Nachverschlüsselung bestehender Klartext-Spalten — keine Doppel-Felder, kein eigener Umzugs-Code. Voraussetzung: Das Model trägt zum Zeitpunkt der Migration bereits das `encrypted`-Tag auf den genannten Feldern. Der Schritt liest die Spalten **unter** der Model-Schicht (Klartext-Zeilen würden am Ciphertext-Parser scheitern) und schreibt sie mit dem aktuellen Schlüssel zurück; der Spaltentyp wandert in der expanding-Phase auf `BYTEA` (`ALTER … TYPE BYTEA USING convert_to(…)`, auf SQLite entfällt das). Am Ciphertext-Versionsbyte ist erkennbar, welche Zeilen schon umgezogen sind: der Schritt ist **idempotent** (gültiger Ciphertext wird nie neu verschlüsselt — kein Nonce-Wechsel) und **checkpointfähig** (Abbruch setzt beim letzten gesicherten Primärschlüssel wieder auf; `BatchSize`/`Throttle` aus dem `MigrationPlan` gelten). Er läuft über die ganze Tabelle, also über alle Mandanten einschließlich `SingleTenant`. Als Text gespeicherte Werte (SQLite) sind immer Klartext. Sieht ein Wert wie Ciphertext aus und lässt sich nicht öffnen, gilt er in `string`-Feldern als Klartext, wenn er gültiges UTF-8 ist; in `[]byte`-Feldern, ohne gültiges UTF-8 oder mit `RequireBound` bricht der Schritt ab und nennt Tabelle, Schlüssel und Feld. `lookup`-Felder werden mitgezogen: ihre Index-Spalte wird beim Umzug befüllt, auch für Zeilen, die schon Ciphertext tragen. Während des Umzugs sollten keine Alt-Instanzen auf die betroffenen Spalten schreiben (der Typwechsel setzt ohnehin ein Wartungsfenster für diese Felder voraus).
 
 ### 8.2 Ausführung
 
@@ -780,14 +834,14 @@ err = db.Migrate(ctx, orm.MigrationPlan{        // Cluster-Feintuning (optional)
 
 - **expanding:** additive DDL, global, ein Leader (Lease).
 - **backfill:** geo-parallel; Arbeitseinheit ist der Shard `(Schritt, Geo, Schlüsselbereich)`, vergeben per Lease nur an Worker **derselben Region** (`MigrationRole(MigrationWorker)`). Wiederaufnehmbar, drosselbar.
-- **dual-write:** alte Instanzen laufen unverändert weiter und schreiben in die alte Struktur; ihre Änderungen (Insert/Update/Delete) werden per Trigger-Nachlauf laufend in die neue Struktur nachgezogen (Worker verarbeitet die Queue, at-least-once). Beide App-Generationen koexistieren. Die Rückrichtung — neue Instanzen schreiben zusätzlich in die alte Struktur — erfordert eine Rück-Transformation und ist als optionale `ReplaceModel`-Erweiterung geplant.
+- **dual-write:** alte Instanzen laufen unverändert weiter und schreiben in die alte Struktur; ihre Änderungen (Insert/Update/Delete) werden per Trigger-Nachlauf laufend in die neue Struktur nachgezogen (ein Worker wendet jeden Eintrag genau einmal an). Ein Löschen wirkt wie `Repository.Delete`; was die neue Generation gelöscht hat, legt eine spätere Änderung nach dem Backfill nicht wieder an. Scheitert ein Eintrag an seinen Daten, wird er zurückgestellt, mit wachsendem Abstand (bis 10 Minuten) erneut versucht und im Log gemeldet; nur spätere Änderungen derselben Zeile warten. Beide App-Generationen koexistieren. Die Rückrichtung — neue Instanzen schreiben zusätzlich in die alte Struktur — erfordert eine Rück-Transformation und ist als optionale `ReplaceModel`-Erweiterung geplant.
 - **finalizing:** explizit —
 
 ```go
 err := db.FinalizeMigration(ctx, 3)
 ```
 
-Vorbedingung (von ORM++ geprüft): keine lebende Instanz mit älterer Schema-Version im Instanzregister, alle Regionen mit Backfill fertig. Dann: Dual-Write beenden, `deprecated`-Felder und Alt-Tabellen entfernen.
+Vorbedingung (von ORM++ geprüft): keine lebende Instanz mit älterer Schema-Version im Instanzregister, alle Regionen mit Backfill fertig, Warteschlange abgearbeitet. `FinalizeMigration` holt sie nach, auch Zurückgestelltes; bleiben Einträge, endet der Aufruf mit `ErrMigrationPending` (Tabelle, Schlüssel, Fehler), die Phase bleibt `dual-write`. Dann: Dual-Write beenden, `deprecated`-Felder und Alt-Tabellen entfernen.
 
 ---
 
@@ -840,6 +894,7 @@ App-Instanzen setzen dann `MigrationRole(MigrationNone)` und verzichten optional
 - Worker-Ausfall: Lease läuft ab, andere Instanz derselben Region übernimmt am Checkpoint.
 - `Append`/CRUD während Migration: jederzeit erlaubt (Online-Migration); Dual-Write übernimmt die Engine.
 - Netzsplit zur DB: Operationen liefern Fehler des Pools; Worker pausieren und nehmen nach Reconnect am Checkpoint wieder auf.
+- Ein defektes Aggregat (Fehler oder Panik in `Apply`/Upcaster) hält die übrigen nicht auf: Die Projektion überspringt es, meldet es im Log und holt es nach.
 
 ---
 
@@ -851,6 +906,7 @@ Observability-APIs zeigen dem **Betreiber** die physische Wahrheit — sie sind 
 st, err := db.MigrationStatus(ctx)
 // st.Phase                        "backfill"
 // st.CurrentVersion / TargetVersion
+// st.Deferred                     zurückgestellte Änderungen der alten Generation
 // st.Geo["eu-central"].Percent    87.3
 // st.Geo["eu-central"].Workers    4
 
@@ -874,18 +930,25 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrNotFound` | Datensatz/Aggregat existiert nicht (im Tenant-/Geo-Scope) |
 | `orm.ErrNoTenant` | Context ohne Tenant (fail-closed) |
 | `orm.ErrUnknownTenant` | Tenant-ID existiert nicht im Register oder ist archiviert |
-| `orm.ErrRequiredField` | `required`-Feld beim Insert nicht gesetzt (Zero-Value) |
+| `orm.ErrRequiredField` | `required`-Feld nicht gesetzt (Zero-Value beim Insert, `nil` oder leer bei `UpdateSet`) |
 | `orm.ErrInvalidReference` | `ref`-Ziel existiert nicht oder gehört zu einem anderen Tenant |
 | `orm.ErrReferenceInUse` | Löschen verweigert: Datensatz wird noch referenziert (`ondelete=restrict`) |
-| `orm.ErrInvalidValue` | Wert außerhalb der `enum`-Wertemenge |
+| `orm.ErrInvalidValue` | Wert außerhalb der `enum`-Wertemenge, nicht speicherbar (Abschnitt 5.2), unpassend zum Feldtyp bei `UpdateSet`; negatives `Limit`/`Offset` |
 | `orm.ErrRequiresTx` | Operation (z. B. `GetForUpdate`) außerhalb einer Transaktion |
 | `orm.ErrTenantNotArchived` | `Purge` auf einen nicht archivierten Tenant |
+| `orm.ErrTenantNotEmpty` | `Import` in einen aktiven Tenant, der noch Daten hält |
+| `orm.ErrImportIncomplete` | Tenant aus einem abgebrochenen Import (Schreiben und `Export`); Strom ohne Schlusszeile |
+| `orm.ErrInvalidExport` | Export-Strom ist fehlerhaft |
+| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import` oder `Purge` |
+| `orm.ErrExportSchemaMismatch` | Export von einem anderen Schemastand (ohne `AllowSchemaDrift`) |
+| `orm.ErrUnknownEventType` | Event im Strom, dessen Typ hier nicht deklariert ist |
 | `orm.ErrNoGeo` | Mehr-Regionen-Topologie, aber kein Daten-Geo im Context |
 | `orm.ErrRegionNotActive` | Daten-Geo zeigt auf `bootstrapping`/`draining`/unbekannte Region |
+| `orm.ErrUniqueConflict` | Unique verletzt (auf Geo-Modellen prüft die Engine über alle Regionen) oder ID gehört einem anderen Tenant |
 | `orm.ErrVersionConflict` | Optimistisches Locking: CRUD-`version` oder Aggregat-Version veraltet |
 | `orm.ErrWaitTimeout` | `WaitFor`-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne `SchemaVersion`-Erhöhung |
-| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh) |
+| `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration (z. B. `FinalizeMigration` zu früh oder mit offenen Änderungen) |
 | `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, obwohl `orm.RequireBound()` gesetzt ist |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Schreibzugriff auf Replikat bei `WriteHomeOnly` |

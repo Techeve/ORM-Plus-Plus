@@ -32,7 +32,7 @@ max_wal_size = 4GB
 min_wal_size = 1GB
 checkpoint_timeout = 15min
 work_mem = 8MB
-max_connections = 200           # at least instances × pool_max_conns
+max_connections = 200           # at least instances × (pool_max_conns + 2)
 ```
 
 For us this gained 13% on reads, 14% on inserts and 36% on updates. Larger
@@ -47,7 +47,8 @@ and XFS instead of ext4 made no measurable difference.
   Turn it on only if that is acceptable.
 - **Connections:** on two cores, about 60 connections across all instances were
   fastest; more slows things down. The rest is better off waiting in the pool. Allow at
-  least two per instance: a rebuild keeps one of them busy.
+  least two per instance: a rebuild keeps one of them busy. On top of that, each
+  instance has two connections for the tenant registry.
 
 ## YugabyteDB
 

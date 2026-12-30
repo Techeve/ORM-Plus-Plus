@@ -30,10 +30,12 @@ db, err := orm.Open(orm.Postgres(dsn),
   Ciphertext trägt die ID des benutzten Schlüssels, Rotation erfolgt lazy beim
   nächsten Schreiben.
 - `encrypted` gilt für `string`- und `[]byte`-Felder (auch Pointer) und ist
-  nicht kombinierbar mit `pk`/`index`/`unique`/`json`/`version`/`default`/`enum`/`ref`.
+  nicht kombinierbar mit `pk`/`index`/`json`/`version`/`default`/`enum`/`ref`.
+  `unique` geht nur zusammen mit `lookup` (Blind-Index für Gleichheits-Suchen).
 - Verschlüsselte Felder sind **nicht indizierbar, nicht filterbar und nicht
   sortierbar** — die DB kann Ciphertext nicht sinnvoll vergleichen.
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen
+  (Snapshots und Event-Payloads, auch in verschachtelten Typen; ebenso `lookup`)
   wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
 
 ## Werte an ihre Zeile gebunden
@@ -45,8 +47,9 @@ Zelle zurückzuspielen, fällt dagegen nicht auf.
 
 Der Suchindex eines `lookup`-Felds ist nicht gebunden. Dafür vergleichen
 `First`, `All` und `Iter` jeden Treffer mit dem gesuchten Wert und melden einen
-Fehler, wenn er nicht passt. `Count`, `Exists`, `UpdateSet` und `Delete` tun das
-nicht: Rechte nie allein auf sie stützen.
+Fehler, wenn er nicht passt. `UpdateSet` und `Delete` tun das ebenso: Sie lesen
+die Treffer vorher gesperrt, in derselben Transaktion. `Count` und `Exists` tun
+das nicht: Rechte nie allein auf sie stützen.
 
 Werte aus älteren ORM++-Versionen haben diese Bindung noch nicht. So stellt man
 eine bestehende Anwendung um:
@@ -69,6 +72,15 @@ Klartext mehr; für einen solchen Schritt muss `RequireBound` einmal weg.
 
 Läuft nur eine Instanz, darf Schritt 1 entfallen: alte Version beenden, neue
 starten.
+
+## Bestehenden Klartext verschlüsseln
+
+`orm.EncryptFields` verschlüsselt vorhandene Spalten als Schritt einer
+[Migration](/guides/migration/). Als Text gespeicherte Werte (SQLite) sind dabei
+immer Klartext. Sieht ein Wert wie Ciphertext aus und lässt sich nicht öffnen,
+gilt er in `string`-Feldern als Klartext, wenn er gültiges UTF-8 ist. In
+`[]byte`-Feldern, ohne gültiges UTF-8 oder mit `RequireBound` bricht der Schritt
+ab und nennt Tabelle, Schlüssel und Feld.
 
 ## Beispiel: Schlüsselrotation
 

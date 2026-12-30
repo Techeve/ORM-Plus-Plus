@@ -18,7 +18,7 @@ type Repository[T any] interface {
 	Get(ctx, id orm.ID) (*T, error)           // ErrNotFound
 	GetForUpdate(ctx, id orm.ID) (*T, error)  // nur in Tx (sonst ErrRequiresTx)
 	Update(ctx, entity *T) error              // ErrVersionConflict bei `version`
-	Upsert(ctx, entity *T) error
+	Upsert(ctx, entity *T) error              // anlegen oder überschreiben
 	Delete(ctx, id orm.ID) error
 	Query(ctx) QueryBuilder[T]
 }
@@ -35,6 +35,17 @@ acc.Name = "Cloudflare Production"
 err = accounts.Update(ctx, acc)    // Versionskonflikt ⇒ ErrVersionConflict
 err = accounts.Delete(ctx, acc.ID)
 ```
+
+**`Upsert`** legt die Zeile an oder überschreibt die vorhandene mit den
+übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur
+beim Anlegen. Was eine vorhandene Zeile behalten soll, bekommt das Tag
+`immutable` (etwa `CreatedAt`). Ausnahme: Ein `enum`-Feld ohne `""` in der Menge
+behält bei leerem Wert den gespeicherten. Version, Vorgabe- und
+`autocreate`-Felder stehen danach so im Objekt, wie sie gespeichert sind. Gehört
+die ID einem anderen Tenant, meldet `Upsert` `ErrUniqueConflict`.
+
+`Delete` und die `ondelete`-Regeln gelten ganz oder gar nicht, auch in einer
+eigenen `Tx`, die danach nutzbar bleibt.
 
 ## Query-Builder
 
@@ -53,6 +64,9 @@ Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
 `IsNull`, `NotNull`, `And`, `Or`, `Not`. Feldnamen sind die **Go-Feldnamen** des Structs;
 unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit. Der Tenant-Filter
 (und Geo-Scope) wird **immer** automatisch injiziert.
+
+`And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen
+keine. Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
 
 Für die Suche beim Tippen gibt es `orm.Prefix("Name", text)`: Treffer am
 Wortanfang, ohne Unterscheidung von Groß- und Kleinschreibung. Mit dem Tag
@@ -75,9 +89,17 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-Die **Einfüge-Strategie wählt die Engine**, nicht der Aufrufer — heute ein
-Prepared Statement je Transaktion auf allen Backends. `Limit` und `Offset`
-gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind sie ein Fehler. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad.
+Die **Einfüge-Strategie wählt die Engine**, nicht der Aufrufer: PostgreSQL und
+YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement
+je Transaktion. Scheitert `InsertMany` in einer eigenen `Tx`, bleibt nichts davon
+zurück. `Limit` und `Offset` gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind
+sie ein Fehler. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in
+jedem Pfad.
+
+`UpdateSet` und `Delete` ändern alles oder nichts. `UpdateSet` prüft jede
+Zuweisung, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den
+Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten
+wie beim Insert. `nil` leert ein Zeigerfeld.
 
 ## Pessimistisches Sperren & Transaktionen
 

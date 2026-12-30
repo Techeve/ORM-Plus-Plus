@@ -66,6 +66,13 @@ neuen Stand, ohne auf einen Worker zu warten. Jedes `Append` löst danach
 die Trigger-Kette aus: eingebaute Projektion (zieht nach, nur vorwärts) →
 `OnEvent`-Reaktoren → `Watch`-Streams.
 
+- `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie
+  beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
+- Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant
+  existieren (`ErrInvalidReference`).
+- Scheitert ein `Append` in einer `Tx`, bleibt von ihm nichts zurück und die
+  `Tx` bleibt nutzbar.
+
 ## Viele Schreiber
 
 Appends verschiedener Aggregate dürfen gleichzeitig laufen. Auf PostgreSQL und
@@ -90,6 +97,7 @@ zone, err = orm.Load[DNSZone](ctx, db, zoneID, orm.WaitFor(pos, 2*time.Second))
 
 old, err := zone.AtVersion(ctx, 42)   // Zustand nach Event 42
 old, err  = zone.AtTime(ctx, ts)      // Zustand zu einem Zeitpunkt
+                                      // AtVersion unter 1 ⇒ ErrNotFound
 
 for ev, err := range zone.History(ctx) {  // Event-Strom (Audit) als CloudEvents
 	fmt.Println(ev.Sequence, ev.Type, ev.Time, ev.Data)
@@ -102,7 +110,10 @@ for ev, err := range zone.History(ctx) {  // Event-Strom (Audit) als CloudEvents
 checkpointed, lease-koordiniert, rebuildfähig — für abgeleitete Read-Views,
 Such-Indizes, Benachrichtigungs-Fanout. Handler müssen **idempotent** sein und
 gleichzeitige Aufrufe vertragen: Mit mehreren Regionen stellt jede ihre Events für
-sich zu, der Reihe nach nur innerhalb der Region.
+sich zu, der Reihe nach nur innerhalb der Region. Ein ungültiges Muster lässt
+`StartWorkers` scheitern. Eine Panik im Handler wird zum Fehler, der Checkpoint
+bleibt stehen. Passende Reaktoren bekommen auch Ereignistypen, die diese Instanz
+nicht deklariert.
 
 ```go
 orm.OnEvent[DNSZone](db, "zone.*",
@@ -113,7 +124,14 @@ orm.OnEvent[DNSZone](db, "zone.*",
 ```
 
 **`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an
-verbundene Clients (SSE/WebSocket).
+verbundene Clients (SSE/WebSocket). Tenant und Heimatregion filtert `Watch` vor
+dem Puffer; liest ein Empfänger zu langsam, verliert er Events.
+
+## Rebuild
+
+`orm.RebuildProjection[DNSZone](ctx, db)` baut das Read-Model neu auf, etwa nach
+einer Änderung an `Apply`. Ein Aggregat, das sich nicht falten lässt, hält die
+übrigen nicht auf; der Aufruf liefert die Fehler gesammelt.
 
 ## Upcaster (Event-Schema-Versionen)
 
@@ -128,7 +146,12 @@ orm.Upcast(db, "zone.record_added", 1,
 )
 ```
 
+Ein Upcaster hängt nur am Ereignisnamen. Dieselbe Version zweimal registriert
+lehnt `Migrate` ab: Namen mit Upcastern müssen über alle Models eindeutig sein.
+
 ## Snapshots
 
 Snapshots entstehen automatisch nach der Model-Politik (`SnapshotEvery`),
 asynchron, nie im Schreibpfad. `Load` faltet Snapshot + Restevents transparent.
+Felder mit `json:"-"` bleiben in Snapshot und Export erhalten; mit eigenem
+`SnapshotMarshal` ist die App dafür zuständig.

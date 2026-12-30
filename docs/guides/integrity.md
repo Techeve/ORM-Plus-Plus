@@ -43,6 +43,7 @@ prüfen, dann noch einmal `orm.SealOnly()` eintragen, den Schlüssel wechseln,
 |---|---|
 | Feld geändert, Zeile eingefügt oder kopiert | ja |
 | Zeile einem anderen Tenant zugeordnet | ja |
+| Wert anders abgelegt (binär statt Text, Zeit anders geschrieben) | ja |
 | Prüfwert gelöscht oder aus einer anderen Zeile übernommen | ja |
 | Zeile in eine andere Region kopiert (nur mit Topologie) | nur bei `Get`, beim Schreiben und mit `VerifyIntegrity` |
 | Zeile gelöscht | nein |

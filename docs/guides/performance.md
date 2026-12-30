@@ -33,7 +33,7 @@ max_wal_size = 4GB
 min_wal_size = 1GB
 checkpoint_timeout = 15min
 work_mem = 8MB
-max_connections = 200           # mindestens Instanzen × pool_max_conns
+max_connections = 200           # mindestens Instanzen × (pool_max_conns + 2)
 ```
 
 Das brachte bei uns 13 % beim Lesen, 14 % beim Einfügen und 36 % beim Ändern.
@@ -49,7 +49,8 @@ andere Sync-Methoden und XFS statt ext4 änderten nichts Messbares.
   heil. Nur einschalten, wenn das vertretbar ist.
 - **Verbindungen:** Auf zwei Kernen waren rund 60 Verbindungen über alle
   Instanzen am schnellsten, mehr bremst. Der Rest wartet im Pool besser. Je Instanz
-  mindestens zwei: Ein Umbau hält eine davon fest.
+  mindestens zwei: Ein Umbau hält eine davon fest. Dazu kommen je Instanz zwei
+  Verbindungen für das Tenant-Register.
 
 ## YugabyteDB
 
