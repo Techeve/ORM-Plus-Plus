@@ -22,6 +22,8 @@ func (n *newRow) id(m *model) string {
 	return n.value.FieldByIndex(m.pk.index).Interface().(ID).String()
 }
 
+func (r oldRow) key() oldKey { return oldKey{r.tenant, r.pk} }
+
 // transformRow rechnet eine Alt-Zeile um; eine Panik ist ein Fehler wie jeder andere.
 func transformRow(ctx context.Context, cr *compiledReplace, old any) (newPtr any, err error) {
 	defer func() {
@@ -43,8 +45,9 @@ func rowError(m *model, pk string, err error) error {
 	return fmt.Errorf("orm: Zeile %s %s: %w", m.table, pk, err)
 }
 
-// convertRow rechnet um; setzt die Transformation keine ID, bleibt die alte.
-func convertRow(ctx context.Context, cr *compiledReplace, r oldRow) (*newRow, error) {
+// convertRow rechnet um. Die ID ist die früher zugeordnete, sonst die der
+// Transformation, sonst die alte.
+func convertRow(ctx context.Context, cr *compiledReplace, r oldRow, known map[oldKey]string) (*newRow, error) {
 	newPtr, err := transformRow(ctx, cr, r.ptr)
 	if err != nil {
 		return nil, err
@@ -52,8 +55,12 @@ func convertRow(ctx context.Context, cr *compiledReplace, r oldRow) (*newRow, er
 	m := cr.newM
 	n := &newRow{source: r, value: reflect.ValueOf(newPtr).Elem(), geo: r.geo}
 	pkv := n.value.FieldByIndex(m.pk.index)
-	if pkv.Interface().(ID).IsZero() {
-		id, err := ParseID(r.pk)
+	mapped := known[r.key()]
+	if mapped == "" && pkv.Interface().(ID).IsZero() {
+		mapped = r.pk
+	}
+	if mapped != "" {
+		id, err := ParseID(mapped)
 		if err != nil {
 			return nil, badRow(err)
 		}
@@ -83,10 +90,12 @@ func (d *DB) writeRow(ctx context.Context, q queryer, cr *compiledReplace, n *ne
 	if err != nil {
 		return err
 	}
-	if hit, err := res.RowsAffected(); err != nil || hit > 0 {
+	if hit, err := res.RowsAffected(); err != nil {
 		return err
+	} else if hit == 0 {
+		return fmt.Errorf("%w: %s(%s) gehört einem anderen Tenant", ErrUniqueConflict, m.name, n.id(m))
 	}
-	return fmt.Errorf("%w: %s(%s) gehört einem anderen Tenant", ErrUniqueConflict, m.name, n.id(m))
+	return rememberID(ctx, q, cr.oldM.table, n.source.key(), n.id(m))
 }
 
 // rowValues prüft die Zeile und kodiert sie samt Tenant, Geo und Hash.

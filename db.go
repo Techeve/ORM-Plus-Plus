@@ -854,6 +854,13 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			last_error TEXT NOT NULL DEFAULT '',
 			retry_at TEXT NOT NULL DEFAULT ''
 		)`, d.dial.autoPK(), d.dial.columnType(kInt)),
+		`CREATE TABLE IF NOT EXISTS ormpp_dualwrite_ids (
+			tbl TEXT NOT NULL,
+			tenant_id TEXT NOT NULL,
+			old_id TEXT NOT NULL,
+			new_id TEXT NOT NULL,
+			PRIMARY KEY (tbl, tenant_id, old_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS ormpp_tenants (
 			tenant_id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,

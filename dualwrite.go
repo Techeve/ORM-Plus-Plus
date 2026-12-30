@@ -243,7 +243,7 @@ func (d *DB) catchUp(ctx context.Context) error {
 			return err
 		}
 		if len(cols) == 0 {
-			if err := d.dropQueue(ctx, tbl); err != nil {
+			if err := d.dropLeftovers(ctx, tbl); err != nil {
 				return err
 			}
 		}
@@ -273,7 +273,12 @@ func (d *DB) pendingEntries(ctx context.Context, active map[string]*compiledRepl
 	return fmt.Errorf("orm: %d Nachlauf-Einträge zurückgestellt, etwa %s %s: %s: %w", n, tbl, pk, msg, ErrMigrationPending)
 }
 
-func (d *DB) dropQueue(ctx context.Context, tbl string) error {
-	_, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue WHERE tbl = ?`, tbl)
-	return err
+// dropLeftovers entfernt Warteschlange und ID-Zuordnungen einer Alt-Tabelle.
+func (d *DB) dropLeftovers(ctx context.Context, tbl string) error {
+	for _, system := range []string{"ormpp_dualwrite_queue", "ormpp_dualwrite_ids"} {
+		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE tbl = ?", system), tbl); err != nil {
+			return err
+		}
+	}
+	return nil
 }

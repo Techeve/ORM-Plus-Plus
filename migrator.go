@@ -369,10 +369,8 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		started := time.Now()
 		err = d.Tx(ctx, func(tx Tx) error {
-			for _, r := range batch {
-				if err := d.backfillRow(ctx, tx.q(), cr, r); err != nil {
-					return rowError(cr.oldM, r.pk, err)
-				}
+			if err := d.backfillRows(ctx, tx.q(), cr, batch); err != nil {
+				return err
 			}
 			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
 		})
@@ -386,12 +384,25 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
 }
 
-func (d *DB) backfillRow(ctx context.Context, q queryer, cr *compiledReplace, r oldRow) error {
-	n, err := convertRow(ctx, cr, r)
+func (d *DB) backfillRows(ctx context.Context, q queryer, cr *compiledReplace, batch []oldRow) error {
+	ids := make([]string, len(batch))
+	for i, r := range batch {
+		ids[i] = r.pk
+	}
+	known, err := mappedIDs(ctx, q, cr.oldM.table, ids)
 	if err != nil {
 		return err
 	}
-	return d.writeRow(ctx, q, cr, n, nil)
+	for _, r := range batch {
+		n, err := convertRow(ctx, cr, r, known)
+		if err == nil {
+			err = d.writeRow(ctx, q, cr, n, nil)
+		}
+		if err != nil {
+			return rowError(cr.oldM, r.pk, err)
+		}
+	}
+	return nil
 }
 
 // runBatchScript führt ein Skript aus; den Checkpoint verwaltet das Skript
@@ -504,7 +515,7 @@ func (d *DB) retireOldTables(ctx context.Context) error {
 		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
 		}
-		if err := d.dropQueue(ctx, tbl); err != nil {
+		if err := d.dropLeftovers(ctx, tbl); err != nil {
 			return err
 		}
 	}

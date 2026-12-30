@@ -31,8 +31,12 @@ func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntr
 		}
 	}
 	create := e.op == "insert" || e.op == "upsert" || e.op == "update" && !backfilled
+	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, []string{e.pk})
+	if err != nil {
+		return err
+	}
 	for _, r := range rows {
-		if err := d.replayRow(ctx, tx, cr, e, r, create); err != nil {
+		if err := d.replayRow(ctx, tx, cr, e, r, known, create); err != nil {
 			return rowError(cr.oldM, r.pk, err)
 		}
 	}
@@ -118,8 +122,9 @@ func (d *DB) targetRows(ctx context.Context, tx Tx, m *model, pk, tenant, geo st
 }
 
 // replayRow überträgt eine Alt-Zeile; create erlaubt, sie anzulegen.
-func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, r oldRow, create bool) error {
-	n, err := convertRow(ctx, cr, r)
+func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, r oldRow,
+	known map[oldKey]string, create bool) error {
+	n, err := convertRow(ctx, cr, r, known)
 	if err != nil {
 		return err
 	}
@@ -160,24 +165,53 @@ func (d *DB) deleteMoved(ctx context.Context, tx Tx, m *model, pk string, at tar
 	return err
 }
 
+// deletedKey ergänzt den Tenant, den ältere Einträge nicht nennen, und liefert
+// die ID, unter der die Zeile in der neuen Tabelle steht.
+func deletedKey(ctx context.Context, q queryer, table string, e queueEntry) (oldKey, string, error) {
+	known, err := mappedIDs(ctx, q, table, []string{e.pk})
+	if err != nil {
+		return oldKey{}, "", err
+	}
+	key := oldKey{e.tenant, e.pk}
+	if e.tenant == "" && len(known) > 1 {
+		return key, "", badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen"))
+	}
+	for k, id := range known {
+		if e.tenant == "" || k == key {
+			return k, id, nil
+		}
+	}
+	return key, e.pk, nil
+}
+
 // replayDelete zieht ein Löschen im eigenen Tenant und in der eigenen Region nach.
 func (d *DB) replayDelete(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry) error {
-	m := cr.newM
-	targets, err := d.targetRows(ctx, tx, m, e.pk, e.tenant, e.geo)
+	key, id, err := deletedKey(ctx, tx.q(), cr.oldM.table, e)
+	if err == nil {
+		err = d.deleteTarget(ctx, tx, cr.newM, id, key.tenant, e.geo)
+	}
+	if err != nil {
+		return rowError(cr.oldM, e.pk, err)
+	}
+	return forgetID(ctx, tx.q(), cr.oldM.table, key)
+}
+
+func (d *DB) deleteTarget(ctx context.Context, tx Tx, m *model, id, owner, geo string) error {
+	targets, err := d.targetRows(ctx, tx, m, id, owner, geo)
 	if err != nil || len(targets) == 0 {
 		return err
 	}
 	if len(targets) > 1 {
-		if e.geo != "" {
+		if geo != "" {
 			return nil // keine davon liegt in der Region der gelöschten Zeile
 		}
-		return rowError(cr.oldM, e.pk, badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen")))
+		return badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen"))
 	}
 	var tenant ID
 	if m.tenanted() {
 		if tenant, err = ParseID(targets[0].tenant); err != nil {
-			return rowError(cr.oldM, e.pk, badRow(err))
+			return badRow(err)
 		}
 	}
-	return rowError(cr.oldM, e.pk, d.deleteReplaced(ctx, tx, m, e.pk, tenant, targets[0].geo))
+	return d.deleteReplaced(ctx, tx, m, id, tenant, targets[0].geo)
 }
