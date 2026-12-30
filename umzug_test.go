@@ -95,3 +95,63 @@ func TestUmzugBelegtDenMandanten(t *testing.T) {
 		t.Errorf("Purge während des Umzugs: %v, erwartet ErrTenantBusy", belegt)
 	}
 }
+
+// Alt-Tabellen eines offenen ReplaceModel ziehen nicht mit um, der Nachlauf
+// holte die Zeilen in die alte Region zurück.
+func TestUmzugWartetAufDasEndeVonReplaceModel(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	alt := oeffne(t, store, 1, func(db *DB) { Register[Customer](db, CRUD()) })
+	tenant := neuerTenant(t, alt, "Zieht")
+	ctx := inRegion(tenant, "eu-central")
+	kunde := &Customer{Name: "Alba"}
+	if err := Repo[Customer](alt).Insert(ctx, kunde); err != nil {
+		t.Fatal(err)
+	}
+	neu := oeffne(t, store, 2, func(db *DB) {
+		Register[Account](db, CRUD())
+		MigrationTo(db, 2, ReplaceModel[CustomerV1, Account](func(_ context.Context, old CustomerV1) (Account, error) {
+			return Account{Name: old.Name}, nil
+		}))
+	})
+
+	for name, db := range map[string]*DB{"alt": alt, "neu": neu} {
+		if err := db.MoveTenant(bg, tenant, "na"); !errors.Is(err, ErrMigrationPending) {
+			t.Errorf("MoveTenant (%s): %v, erwartet ErrMigrationPending", name, err)
+		}
+	}
+	konten := Repo[Account](neu)
+	if err := konten.SetGeo(ctx, kunde.ID, "na"); !errors.Is(err, ErrMigrationPending) {
+		t.Errorf("SetGeo: %v, erwartet ErrMigrationPending", err)
+	}
+	err := neu.Tx(bg, func(tx Tx) error { return Repo[Account](tx).SetGeo(ctx, kunde.ID, "eu-central") })
+	if err != nil {
+		t.Errorf("SetGeo ohne Umzug: %v", err)
+	}
+
+	alt.Close()
+	if err := neu.FinalizeMigration(bg, 2); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if err := neu.MoveTenant(bg, tenant, "na"); err != nil {
+		t.Errorf("MoveTenant nach Finalize: %v", err)
+	}
+}
+
+// oeffne startet eine App-Generation mit zwei Regionen.
+func oeffne(t *testing.T, store func() Driver, version int, declare func(*DB)) *DB {
+	t.Helper()
+	db, err := Open(store())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	declare(db)
+	SchemaVersion(db, version)
+	Topology(db, Region("eu-central"), Region("na"))
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate v%d: %v", version, err)
+	}
+	return db
+}

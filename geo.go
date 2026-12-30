@@ -797,7 +797,8 @@ type geoFilter struct {
 // Der Umzug läuft batchweise und ist idempotent: nach einem Abbruch setzt
 // ein erneuter Aufruf ihn fort. GeoGlobal-Modelle bleiben unberührt —
 // sie sind per Definition in allen Regionen vorhanden. Er belegt den
-// Mandanten wie Import und Purge (ErrTenantBusy).
+// Mandanten wie Import und Purge (ErrTenantBusy) und wartet auf das Ende
+// eines offenen ReplaceModel (ErrMigrationPending).
 func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor MoveTenant laufen")
@@ -816,7 +817,14 @@ func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if err := d.tenants.verify(ctx, tenant); err != nil {
 		return err
 	}
-	return d.moveTenantRows(ctx, tenant, toRegion)
+	if err := d.refuseDuringReplace(ctx); err != nil {
+		return err
+	}
+	if err := d.moveTenantRows(ctx, tenant, toRegion); err != nil {
+		return err
+	}
+	// Eine währenddessen begonnene Migration hat Alt-Tabellen, die niemand mitgenommen hat.
+	return d.refuseDuringReplace(ctx)
 }
 
 // moveTenantRows zieht in Durchgängen um, bis nichts mehr außerhalb der
@@ -878,6 +886,64 @@ func rowsOutside(ctx context.Context, q queryer, table string, f geoFilter, geo 
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// openReplace nennt das Ziel einer offenen Migration, deren Alt-Tabellen ein
+// Umzug dieser Instanz nicht mitnähme (0: keine). known ist false, wenn die
+// Instanz zur älteren Generation gehört und die Schritte nicht kennt.
+func (d *DB) openReplace(ctx context.Context, q queryer) (target int, known bool, err error) {
+	st, err := readSchemaStateFrom(ctx, q)
+	if err != nil || st.target <= st.current {
+		return 0, false, err
+	}
+	if st.target > d.schemaVersion {
+		return st.target, false, nil
+	}
+	for v := st.current + 1; v <= st.target; v++ {
+		if slices.ContainsFunc(d.migrations[v], func(s MigrationStep) bool {
+			_, ok := s.(*replaceStep)
+			return ok
+		}) {
+			return st.target, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+func replacePending(target int) error {
+	return fmt.Errorf("orm: Umzug während der Migration auf v%d — erst FinalizeMigration(%d): %w",
+		target, target, ErrMigrationPending)
+}
+
+// refuseDuringReplace: Die Alt-Tabellen ziehen nicht mit, ihr Nachlauf holte die
+// Zeilen in die alte Region zurück. Auch die ältere Generation lehnt ab, sie
+// kennt die neuen Tabellen nicht.
+func (d *DB) refuseDuringReplace(ctx context.Context) error {
+	target, _, err := d.openReplace(ctx, d.q())
+	if err != nil || target == 0 {
+		return err
+	}
+	return replacePending(target)
+}
+
+// checkSetGeo erlaubt SetGeo während eines ReplaceModel nur, wenn nichts
+// umzieht. Die ältere Generation verlegt die Alt-Tabelle selbst, ihr Nachlauf
+// zieht den Wechsel nach.
+func (d *DB) checkSetGeo(ctx context.Context, q queryer, m *model, byID, byAggregate geoFilter, to string) error {
+	target, known, err := d.openReplace(ctx, q)
+	if err != nil || !known {
+		return err
+	}
+	for _, table := range movedTables(m) {
+		f := byAggregate
+		if table == m.table {
+			f = byID
+		}
+		if outside, err := rowsOutside(ctx, q, table, f, to); err != nil || outside {
+			return cmp.Or(err, replacePending(target))
+		}
+	}
+	return nil
 }
 
 // moveModel zieht die vom Filter erfassten Zeilen eines Models um. Auf

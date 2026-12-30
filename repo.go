@@ -855,16 +855,19 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		f.cond += ` AND "tenant_id" = ?`
 		f.args = append(f.args, tenant.String())
 	}
+	ef := geoFilter{cond: `"aggregate_id" = ?`, args: []any{id.String()}}
+	if r.m.tenanted() {
+		ef.cond += ` AND "tenant_id" = ?`
+		ef.args = append(ef.args, tenant.String())
+	}
+	if err := d.checkSetGeo(ctx, r.h.q(), r.m, f, ef, home); err != nil {
+		return err
+	}
 	// Beim Aggregat zuerst der Event-Log: er trägt die Heimatregion, an der
 	// das Geo-Pinning hängt. Der Filter greift dort auf aggregate_id.
 	// Ob das Aggregat existiert, entscheidet der Log — nicht das
 	// Read-Model, das der Projektion hinterherhinken darf.
 	if r.m.kind == kindEventSourced {
-		ef := geoFilter{cond: `"aggregate_id" = ?`, args: []any{id.String()}}
-		if r.m.tenanted() {
-			ef.cond += ` AND "tenant_id" = ?`
-			ef.args = append(ef.args, tenant.String())
-		}
 		var events int64
 		if err := r.h.q().QueryRowContext(ctx, fmt.Sprintf(
 			`SELECT (SELECT COUNT(*) FROM %q WHERE %s) + (SELECT COUNT(*) FROM %q WHERE %s)`,
