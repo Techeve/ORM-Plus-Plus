@@ -359,17 +359,15 @@ type aggKey struct {
 	geo string
 }
 
-// aggregateKeys liest die nächsten Aggregate nach after, sortiert nach ID und Mandant.
-func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after aggRef) ([]aggKey, error) {
-	next, args := `aggregate_id > ?`, []any{after.id}
-	if m.tenanted() {
-		// Die erste Bedingung hält die Suche auf dem Primärschlüssel.
-		next = `aggregate_id >= ? AND (aggregate_id > ? OR tenant_id > ?)`
-		args = []any{after.id, after.id, after.tenant.String()}
-	}
+// aggregateKeys liest die Aggregate der nächsten rebuildBatch IDs nach after,
+// bei gleicher ID eines je Mandant. Die Grenze kommt aus dem Primärschlüssel,
+// sonst sortierte jeder Stapel den ganzen Rest.
+func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after string) ([]aggKey, error) {
+	ev := esEventsTable(m)
 	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo) FROM %[2]q
-		WHERE %[3]s GROUP BY %[1]s ORDER BY %[1]s LIMIT %[4]d`,
-		aggColumns(m, ""), esEventsTable(m), next, rebuildBatch), args...)
+		WHERE aggregate_id > ? AND aggregate_id <= (SELECT MAX(n.aggregate_id) FROM
+			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ? ORDER BY aggregate_id LIMIT %[3]d) n)
+		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch), after, after)
 	if err != nil {
 		return nil, err
 	}
@@ -945,7 +943,7 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 		return fmt.Errorf("orm: RebuildProjection[%T]: kein registriertes EventSourced-Model", *new(T))
 	}
 	var broken []error
-	for after := (aggRef{}); ; {
+	for after := ""; ; {
 		keys, err := d.aggregateKeys(ctx, readQ(h), m, after)
 		if err != nil {
 			return err
@@ -964,7 +962,7 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 			return err
 		}
 		broken = append(broken, failed...)
-		after = keys[len(keys)-1].aggRef
+		after = keys[len(keys)-1].id
 	}
 	return errors.Join(append(broken, d.deleteOrphanedRows(ctx, h.q(), m))...)
 }

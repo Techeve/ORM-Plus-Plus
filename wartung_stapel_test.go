@@ -48,4 +48,10 @@ func TestSnapshotsUndArchivInStapeln(t *testing.T) {
 	if len(jobs) != 0 {
 		t.Errorf("%d Aggregate bleiben Kandidaten", len(jobs))
 	}
+
+	// Auch der Rebuild geht über mehrere Stapel.
+	_, err = db.q().ExecContext(bg, `UPDATE ticket SET title = 'x'`)
+	mussOk(t, err)
+	mussOk(t, RebuildProjection[Ticket](bg, db))
+	erwarte(`SELECT COUNT(*) FROM ticket WHERE title = 'A'`, aggregate)
 }
