@@ -550,12 +550,13 @@ func (d *DB) exportSnapshots(ctx context.Context, q queryer, enc *json.Encoder, 
 		if err := rows.Scan(&aggID, &seq, &taken, &state); err != nil {
 			return err
 		}
-		var st any = state
+		// Binäre Zustände stehen gekennzeichnet als Base64 im eigenen Feld.
+		field, st := "state_base64", any(state)
 		if json.Valid(state) {
-			st = json.RawMessage(state)
+			field, st = "state", json.RawMessage(state)
 		}
 		if err := enc.Encode(map[string]any{"type": "snapshot", "model": m.name, "data": map[string]any{
-			"aggregate_id": aggID, "aggregate_seq": seq, "taken_at": taken, "state": st,
+			"aggregate_id": aggID, "aggregate_seq": seq, "taken_at": taken, field: st,
 		}}); err != nil {
 			return err
 		}

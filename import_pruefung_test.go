@@ -1,7 +1,10 @@
 package orm
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -53,5 +56,69 @@ func TestImportLehntUnlesbareSaetzeAb(t *testing.T) {
 		}
 		unveraendert(t, db, ziel)
 		agg = NewID()
+	}
+}
+
+// BinTicket speichert seinen Snapshot binär.
+type BinTicket struct {
+	Aggregate
+	Title string
+}
+
+func (b *BinTicket) Apply(e Event) error {
+	if ev, ok := e.Payload.(TicketOpened); ok {
+		b.Title = ev.Title
+	}
+	return nil
+}
+
+func (b *BinTicket) SnapshotMarshal() ([]byte, error) {
+	return append([]byte{0xff, 0x00}, b.Title...), nil
+}
+
+func (b *BinTicket) SnapshotUnmarshal(state []byte) error {
+	rest, ok := bytes.CutPrefix(state, []byte{0xff, 0x00})
+	if !ok {
+		return errors.New("kein BinTicket-Stand")
+	}
+	b.Title = string(rest)
+	return nil
+}
+
+// Binäre Snapshots überstehen Export und Import, auch aus Strömen älterer Stände.
+func TestImportBinaererSnapshot(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db, err := Open(newTestStore(t)())
+	mussOk(t, err)
+	t.Cleanup(func() { db.Close() })
+	Register[BinTicket](db, EventSourced(), ticketEvents(), SnapshotEvery(1))
+	mussOk(t, db.Migrate(bg))
+	tenant, ctx := pruefTenant(t, db)
+	tk := New[BinTicket](db)
+	_, err = tk.Append(ctx, TicketOpened{Title: "binär"})
+	mussOk(t, err)
+	mussOk(t, db.maybeSnapshot(bg, db.reg.byName["BinTicket"], ""))
+
+	var strom bytes.Buffer
+	mussOk(t, db.Tenants().Export(bg, tenant, &strom))
+	// Ältere Stände schrieben denselben Zustand als Base64-Text in "state".
+	alt := strings.Replace(strom.String(), `"state_base64":`, `"state":`, 1)
+
+	for name, s := range map[string]string{"neu": strom.String(), "alt": alt} {
+		mussOk(t, db.Tenants().Archive(bg, tenant))
+		if err := importiere(db, tenant, []byte(s)); err != nil {
+			t.Fatalf("%s: Import: %v", name, err)
+		}
+		var state []byte
+		mussOk(t, db.q().QueryRowContext(bg, `SELECT state FROM bin_ticket_snapshots WHERE aggregate_id = ?`,
+			tk.ID().String()).Scan(&state))
+		if !bytes.HasPrefix(state, []byte{0xff, 0x00}) {
+			t.Fatalf("%s: Zustand %q", name, state)
+		}
+		geladen, err := Load[BinTicket](ctx, db, tk.ID())
+		if err != nil || geladen.Title != "binär" {
+			t.Fatalf("%s: Load: %v", name, err)
+		}
 	}
 }

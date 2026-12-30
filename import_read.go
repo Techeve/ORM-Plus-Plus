@@ -35,6 +35,7 @@ type importSnapshot struct {
 	AggregateSeq int64           `json:"aggregate_seq"`
 	TakenAt      string          `json:"taken_at"`
 	State        json.RawMessage `json:"state"`
+	StateBase64  []byte          `json:"state_base64"` // binärer Zustand
 }
 
 // pending sammelt einen Stapel, der in EINER Transaktion landet — der
@@ -343,13 +344,42 @@ func (s *exportStream) addSnapshot(p *pending, m *model, raw json.RawMessage) er
 	if err != nil || !storableTime(taken) {
 		return invalidExport("Snapshot %s %s: taken_at %q ist keine Zeit", m.name, agg, sn.TakenAt)
 	}
-	if err := restores(m, agg, sn.State); err != nil {
+	state, err := snapshotState(m, agg, sn)
+	if err != nil {
 		return invalidExport("Snapshot %s %s: Zustand nicht lesbar: %w", m.name, agg, err)
 	}
 	s.snapSeq[key] = sn.AggregateSeq
 	p.snaps = append(p.snaps, pendingSnap{m: m, aggID: agg.String(), aggSeq: sn.AggregateSeq,
-		takenAt: taken.UTC().Format(timeFormat), state: []byte(sn.State)})
+		takenAt: taken.UTC().Format(timeFormat), state: state})
 	return nil
+}
+
+// snapshotState liefert den zu speichernden Zustand, geprüft wie beim Laden.
+func snapshotState(m *model, id ID, sn importSnapshot) (state []byte, err error) {
+	candidates := [][]byte{sn.State}
+	if sn.StateBase64 != nil {
+		candidates = [][]byte{sn.StateBase64}
+	} else if older := olderBinaryState(m, sn.State); older != nil {
+		candidates = [][]byte{older, sn.State}
+	}
+	for _, state = range candidates {
+		if err = restores(m, id, state); err == nil {
+			return state, nil
+		}
+	}
+	return nil, err
+}
+
+// olderBinaryState: ältere Exporte schrieben binäre Zustände als Base64-Text nach "state".
+func olderBinaryState(m *model, state []byte) []byte {
+	if _, own := reflect.New(m.goType).Interface().(interface{ SnapshotUnmarshal([]byte) error }); !own {
+		return nil
+	}
+	var decoded []byte
+	if json.Unmarshal(state, &decoded) != nil || json.Valid(decoded) {
+		return nil
+	}
+	return decoded
 }
 
 // restores prüft, dass sich der Zustand wie beim Laden des Aggregats lesen lässt.
