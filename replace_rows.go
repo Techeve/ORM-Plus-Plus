@@ -118,7 +118,7 @@ func (d *DB) rowValues(cr *compiledReplace, n *newRow) (cols []string, vals []an
 		add(f.column, v)
 	}
 	for _, f := range m.lookups {
-		v, err := encodeLookup(d, f, n.value.FieldByIndex(f.index))
+		v, err := encodeLookup(d, cell, f, n.value.FieldByIndex(f.index))
 		if err != nil {
 			return nil, nil, err
 		}

@@ -238,11 +238,10 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		}
 		vals = append(vals, v)
 	}
-	// Lookup-Indizes sind abgeleitete Daten: beim Import mit dem AKTUELLEN
-	// Schlüssel neu berechnen — ein Import ist damit nebenbei der Weg, die
-	// Indizes nach einem Schlüsselwechsel nachzuziehen.
+	// Lookup-Indizes sind abgeleitete Daten: beim Import für den Ziel-Tenant
+	// neu berechnen.
 	for _, f := range m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
+		v, err := encodeLookup(d, cell, f, rv.FieldByIndex(f.index))
 		if err != nil {
 			return pendingRow{}, id, fmt.Errorf("orm: Import: Zeile %s.%s (lookup): %w", m.name, f.name, err)
 		}

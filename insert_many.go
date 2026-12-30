@@ -159,7 +159,7 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	done := 0
 	for chunk := range slices.Chunk(entities, bo.chunk) {
 		err := allOrNothing(ctx, r.h, func(h Handle) error {
-			many := &repo[T]{h: h, m: r.m, refs: newRefBatch()}
+			many := &repo[T]{h: h, m: r.m, refs: newRefBatch(), batch: batchValues{}}
 			for batch := range slices.Chunk(chunk, rowsPerInsert) {
 				if err := many.insertBatch(ctx, batch, tenant, geo); err != nil {
 					return err
@@ -178,6 +178,7 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo string) error {
 	rows := make([][]any, len(entities))
 	clear(r.refs.pending)
+	clear(r.batch) // frühere Stapel stehen schon in der Tabelle
 	for i, e := range entities {
 		vals, err := r.prepareWrite(ctx, e, tenant, geo)
 		if err != nil {

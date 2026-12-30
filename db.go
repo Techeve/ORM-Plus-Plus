@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,6 +70,9 @@ type DB struct {
 	watchers  map[*watcher]struct{}
 
 	macKeys sync.Map // Hauptschlüssel → *macKeys (Verified)
+
+	lookup lookupState  // Suchindex der encrypted,lookup-Felder
+	format atomic.Int32 // Stand im Instanzregister
 
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
 	faultHook      func(ctx context.Context, geo string) error
@@ -204,6 +208,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		beatEvery:     heartbeatEvery,
 		indexRetry:    indexRetryIn,
 	}
+	d.format.Store(int32(currentFormat))
 	d.tenants = newTenantRegistry(d)
 	return d, nil
 }
@@ -577,7 +582,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.awaitBoundReaders(ctx); err != nil {
 		return err
 	}
-	if err := d.registerInstance(ctx); err != nil {
+	if err := d.joinRegister(ctx); err != nil {
 		return err
 	}
 	d.startHeartbeat()
@@ -666,6 +671,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
+		return err
+	}
+	if err := d.convertLookups(ctx, plan.BatchSize); err != nil {
 		return err
 	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
@@ -928,6 +936,11 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			topology_version INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL
 		)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_lookup_key (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			wrapped %s NOT NULL,
+			created_at TEXT NOT NULL
+		)`, d.dial.columnType(kBlob)),
 	}
 	for _, s := range stmts {
 		if err := d.execDDL(ctx, d.q(), s); err != nil {

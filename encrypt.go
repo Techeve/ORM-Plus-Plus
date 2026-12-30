@@ -313,7 +313,7 @@ func (d *DB) encryptStored(u *rowUpdate, f *field, cell cellRef, raw, lookup any
 		u.set(f.column, enc)
 	}
 	if f.lookup {
-		lk, err := lookupHash(d.opts.keys, string(plain))
+		lk, err := d.lookupValue(cell, f, string(plain))
 		if err != nil {
 			return err
 		}

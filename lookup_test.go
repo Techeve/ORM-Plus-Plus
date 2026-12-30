@@ -75,7 +75,7 @@ func TestLookupEqUniqueAndNormalization(t *testing.T) {
 		t.Fatal("OrderBy auf lookup-Feld muss scheitern")
 	}
 
-	// Die DB sieht Ciphertext und einen 32-Byte-HMAC — keinen Klartext.
+	// Die DB sieht Ciphertext und Formatkennung samt HMAC — keinen Klartext.
 	var rawMail, rawIdx []byte
 	if err := db.q().QueryRowContext(ctx, `SELECT "email", "email_lookup" FROM "login_account" WHERE "name" = ?`, "a").
 		Scan(&rawMail, &rawIdx); err != nil {
@@ -84,8 +84,8 @@ func TestLookupEqUniqueAndNormalization(t *testing.T) {
 	if len(rawMail) < 2 || rawMail[0] != cipherBound || bytes.Contains(rawMail, []byte("alice")) {
 		t.Fatalf("email-Spalte ist kein Ciphertext: %x", rawMail[:min(8, len(rawMail))])
 	}
-	if len(rawIdx) != 32 {
-		t.Fatalf("email_lookup: %d Bytes statt HMAC-SHA-256", len(rawIdx))
+	if len(rawIdx) != 33 || rawIdx[0] != keyedIndexVersion {
+		t.Fatalf("email_lookup: %x statt Formatkennung und HMAC-SHA-256", rawIdx)
 	}
 
 	// Update zieht den Index nach: alte Adresse verschwindet, neue findet.
@@ -134,7 +134,7 @@ func TestLookupEmptyValuesAreNull(t *testing.T) {
 // Export/Import-Roundtrip mit Schlüsselwechsel: der Export trägt Klartext,
 // der Import verschlüsselt mit dem Schlüssel der Zielanlage neu und
 // berechnet die Lookup-Indizes neu — Eq funktioniert im Ziel sofort,
-// obwohl der Index-Schlüssel ein anderer ist.
+// obwohl jede Anlage ihren eigenen Index-Schlüssel hat.
 func TestLookupSurvivesExportImportWithKeyChange(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
@@ -186,7 +186,7 @@ func TestLookupSurvivesExportImportWithKeyChange(t *testing.T) {
 		t.Fatalf("Lookup nach Import: %+v (%v)", got, err)
 	}
 
-	// Der Index ist mit dem Ziel-Schlüssel berechnet — anders als in der Quelle.
+	// Der Index ist mit dem Index-Schlüssel des Ziels berechnet — anders als in der Quelle.
 	var srcIdx, dstIdx []byte
 	if err := src.q().QueryRowContext(bg, `SELECT "email_lookup" FROM "login_account"`).Scan(&srcIdx); err != nil {
 		t.Fatal(err)
@@ -195,6 +195,6 @@ func TestLookupSurvivesExportImportWithKeyChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if bytes.Equal(srcIdx, dstIdx) {
-		t.Fatal("Index-Schlüssel haengt nicht am Hauptschluessel (Quelle und Ziel identisch)")
+		t.Fatal("Quelle und Ziel rechnen mit demselben Index-Schlüssel")
 	}
 }

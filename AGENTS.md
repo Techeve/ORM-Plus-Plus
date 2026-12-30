@@ -77,6 +77,8 @@ DB-Details.
 | `constraint.go` | Constraint-Verletzungen der Treiber auf die Sentinel-Fehler abbilden |
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `encrypt.go`, `lookup.go` | `EncryptFields`; Blind-Index der `lookup`-Felder |
+| `lookup_key.go`, `lookup_convert.go` | Indexschlüssel der `lookup`-Felder (`ormpp_lookup_key`, verpackt mit dem Hauptschlüssel), Format im Instanzregister, Umstellung alter Suchwerte |
+| `unique.go` | Eindeutigkeit, die die Engine selbst prüft: über Regionen und während der Umstellung der Suchwerte |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
 | `rowkey.go` | Stelle einer Zeile (PK, Geo, Tenant) für Umstellungen, Blättern |
 | `integrity.go`, `integrity_form.go` | `Verified`: Hash je Zeile (`row_mac`), Schlüsselableitung, Normalform der Werte, Prüfung beim Lesen |

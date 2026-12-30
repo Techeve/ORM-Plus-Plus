@@ -58,7 +58,10 @@ const (
 	formatWritesBound = 3 // schreibt ihn auch
 	formatRepeatsRead = 4 // wiederholt Abfragen, die der Index-Tausch einer anderen abbricht
 
-	currentFormat = formatRepeatsRead
+	formatReadsLookupKey  = 5 // sucht in beiden Suchwert-Formaten, schreibt das alte
+	formatWritesLookupKey = 6 // schreibt das mit eigenem Indexschlüssel
+
+	currentFormat = formatWritesLookupKey
 )
 
 // registerInstance trägt diese Instanz ins Instanzregister ein bzw.
@@ -71,9 +74,10 @@ func (d *DB) registerInstance(ctx context.Context) error {
 		ON CONFLICT (instance_id) DO UPDATE SET
 			schema_version = excluded.schema_version,
 			app_version = excluded.app_version,
+			format = excluded.format,
 			last_heartbeat = excluded.last_heartbeat`,
 		d.instanceID.String(), d.hostname, d.opts.instanceGeo, int(d.opts.migrationRole),
-		d.opts.appVersion, d.schemaVersion, now, now, currentFormat)
+		d.opts.appVersion, d.schemaVersion, now, now, d.format.Load())
 	if err != nil {
 		return fmt.Errorf("orm: Instanz registrieren: %w", err)
 	}
@@ -92,21 +96,25 @@ func (d *DB) startHeartbeat() {
 	d.beatCancel = cancel
 	d.beatWG.Add(1)
 	go d.heartbeatLoop(ctx)
+	d.startRewrap(ctx)
 }
 
-// heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz.
+// heartbeat aktualisiert den Lebenszeichen-Stempel dieser Instanz und hebt ihr
+// Format an, sobald das geht.
 func (d *DB) heartbeat(ctx context.Context) error {
+	// Scheitert das Anheben, bleibt das Lebenszeichen trotzdem.
+	followUp := d.advanceFormat(ctx)
 	res, err := d.q().ExecContext(ctx,
-		`UPDATE ormpp_instances SET last_heartbeat = ? WHERE instance_id = ?`,
-		nowUTC().Format(timeFormat), d.instanceID.String())
+		`UPDATE ormpp_instances SET last_heartbeat = ?, format = ? WHERE instance_id = ?`,
+		nowUTC().Format(timeFormat), d.format.Load(), d.instanceID.String())
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil || n > 0 {
-		return err
+		return errors.Join(err, followUp)
 	}
 	// Nach langer Pause ist die Zeile aufgeräumt: ohne sie gälte die Instanz als beendet.
-	return d.registerInstance(ctx)
+	return errors.Join(d.registerInstance(ctx), followUp)
 }
 
 // deregisterInstance entfernt die Instanz aus dem Register und gibt ihre
