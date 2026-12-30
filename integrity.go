@@ -46,6 +46,8 @@ type macCol struct {
 	tag  [macTagLen]byte
 	kind decKind
 	def  []byte // Normalform dessen, was ALTER ADD COLUMN in Bestandszeilen einträgt
+	// textOnly: ORM++ schreibt hier nur Text.
+	textOnly bool
 }
 
 func newMACCol(name string, kind decKind) macCol {
@@ -62,6 +64,7 @@ func compileMACCols(fields []*field) []macCol {
 	for _, f := range fields {
 		c := newMACCol(f.column, macKind(f))
 		c.def = addedForm(f, c.kind)
+		c.textOnly = f.dk == dString || f.dk == dID || f.dk == dTime
 		cols = append(cols, c)
 	}
 	for _, f := range fields {
@@ -132,8 +135,9 @@ func (d *DB) deriveMACKeys(master []byte) (*macKeys, error) {
 		return k.(*macKeys), nil
 	}
 	field := deriveKey(master, fieldKeyInfo)
+	keepsNaN := d.dial.name() != "sqlite" // SQLite speichert NaN als NULL
 	k := &macKeys{row: deriveKey(master, rowKeyInfo)}
-	k.fields.New = func() any { return newFieldMAC(field) }
+	k.fields.New = func() any { return newFieldMAC(field, keepsNaN) }
 	d.macKeys.Store(string(master), k)
 	return k, nil
 }
@@ -235,16 +239,19 @@ func rowSum(key, signed []byte, cell cellRef) []byte {
 type fieldMAC struct {
 	mac      hash.Hash
 	buf, out []byte
+	keepsNaN bool // die Datenbank unterscheidet NaN von NULL
 }
 
-func newFieldMAC(key []byte) *fieldMAC { return &fieldMAC{mac: hmac.New(sha256.New, key)} }
+func newFieldMAC(key []byte, keepsNaN bool) *fieldMAC {
+	return &fieldMAC{mac: hmac.New(sha256.New, key), keepsNaN: keepsNaN}
+}
 
 // sum liefert Prüfwert und Normalform; die Normalform gilt bis zum nächsten
 // Aufruf.
 func (f *fieldMAC) sum(col *macCol, raw any) (check [macCheckLen]byte, form []byte, err error) {
 	f.buf = appendLP(f.buf[:0], col.name)
 	start := len(f.buf)
-	if f.buf, err = appendForm(f.buf, col.kind, raw); err != nil {
+	if f.buf, err = appendStored(f.buf, col, raw, f.keepsNaN); err != nil {
 		return check, nil, err
 	}
 	f.mac.Reset()

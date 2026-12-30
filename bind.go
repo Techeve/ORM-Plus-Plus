@@ -105,34 +105,39 @@ func (d *DB) checkAllBound(ctx context.Context) error {
 // verhindern.
 func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, err error) {
 	cond, condArgs, fields := unboundCond(m)
-	cols := []string{m.pk.column}
+	cols := m.keyColumns()
 	for _, f := range fields {
 		cols = append(cols, f.column)
 	}
-	if m.tenanted() {
-		cols = append(cols, "tenant_id")
-	}
-	query := fmt.Sprintf(`SELECT %s FROM %q WHERE %q > ? AND %s ORDER BY %q LIMIT %d`,
-		quoteAll(cols...), m.table, m.pk.column, cond, m.pk.column, batch)
-
 	broken := 0
-	for last := ""; ; {
-		updates, next, skipped, err := d.readUnbound(ctx, m, fields, query, append([]any{last}, condArgs...))
+	var after *rowKey
+	var stale staleBatch
+	for {
+		where, args := m.pageWhere(cond, condArgs, after)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil {
 			return false, err
 		}
-		if next == "" {
+		if len(rows) == 0 {
 			break
+		}
+		updates, last, skipped, err := d.bindRows(m, fields, rows)
+		if err != nil {
+			return false, err
 		}
 		changed, unsealed, err := d.applyRowUpdates(ctx, m, updates, nil)
 		if err != nil {
 			return false, err
 		}
-		if changed {
+		if changed != nil {
+			if err := stale.wait(ctx, m, *changed); err != nil {
+				return false, err
+			}
 			continue // Stapel mit dem neuen Stand noch einmal lesen
 		}
+		stale, after = 0, &last
 		broken += skipped + unsealed
-		last = next
 	}
 	if broken > 0 {
 		slog.Warn("orm: verschlüsselte Werte nicht lesbar, bleiben ungebunden", "tabelle", m.table, "werte", broken)
@@ -140,48 +145,44 @@ func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, er
 	return broken == 0, nil
 }
 
-// readUnbound liest einen Stapel und verschlüsselt ihn gebunden; last ist der
-// letzte gelesene Schlüssel ("" am Ende der Tabelle).
-func (d *DB) readUnbound(ctx context.Context, m *model, fields []*field, query string, args []any) (updates []rowUpdate, last string, broken int, err error) {
-	rows, err := d.q().QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, "", 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var tenant ID
-		blobs := make([][]byte, len(fields))
-		ptrs := []any{&last}
-		for i := range blobs {
-			ptrs = append(ptrs, &blobs[i])
-		}
-		if m.tenanted() {
-			ptrs = append(ptrs, &tenant)
-		}
-		if err := rows.Scan(ptrs...); err != nil {
-			return nil, "", 0, err
-		}
-		u := rowUpdate{pk: last}
-		cell := m.cell(tenant, last)
-		for i, f := range fields {
-			if len(blobs[i]) == 0 || blobs[i][0] != cipherUnbound {
-				continue
-			}
-			plain, err := decryptValue(d.opts.keys, blobs[i], cell, f.column)
-			if err != nil {
-				broken++
-				continue
-			}
-			bound, err := encryptValue(d.opts.keys, plain, cell, f.column)
-			if err != nil {
-				return nil, "", 0, err
-			}
-			u.set(f.column, bound)
-			u.expect(f.column, blobs[i])
+// bindRows verschlüsselt einen gelesenen Stapel gebunden; last ist seine letzte Zeile.
+func (d *DB) bindRows(m *model, fields []*field, rows [][]any) (updates []rowUpdate, last rowKey, broken int, err error) {
+	for _, raws := range rows {
+		key, values := m.splitKey(raws)
+		u, failed, err := d.bindRow(m, fields, key, values)
+		if err != nil {
+			return nil, rowKey{}, 0, err
 		}
 		if len(u.cols) > 0 {
 			updates = append(updates, u)
 		}
+		last, broken = key, broken+failed
 	}
-	return updates, last, broken, rows.Err()
+	return updates, last, broken, nil
+}
+
+func (d *DB) bindRow(m *model, fields []*field, key rowKey, values []any) (u rowUpdate, broken int, err error) {
+	u.rowKey = key
+	cell, err := m.cellAt(key)
+	if err != nil || cell.pk == "" { // ohne Schlüssel gibt es keine Stelle zum Binden
+		return u, 0, err
+	}
+	for i, f := range fields {
+		blob, _ := rawBytes(values[i])
+		if len(blob) == 0 || blob[0] != cipherUnbound {
+			continue
+		}
+		plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
+		if err != nil {
+			broken++
+			continue
+		}
+		bound, err := encryptValue(d.opts.keys, plain, cell, f.column)
+		if err != nil {
+			return u, 0, err
+		}
+		u.set(f.column, bound)
+		u.expect(f.column, values[i])
+	}
+	return u, broken, nil
 }

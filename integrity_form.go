@@ -15,14 +15,15 @@ import (
 )
 
 // Normalform eines Werts für den Verifizierungshash. Sie ist für den kodierten
-// Treiberwert und den gelesenen Rohwert aller Backends gleich. Die Fehler
-// nennen bewusst keine Werte.
+// Treiberwert und den gelesenen Rohwert aller Backends gleich; nur NaN zählt,
+// wo die Datenbank es speichert. Die Fehler nennen bewusst keine Werte.
 const (
 	formEmpty byte = iota // NULL; bei []byte und JSON auch leer
 	formBytes             // Text, ID, Zeit, []byte, Ciphertext
 	formInt               // Bool, Int, Uint
 	formFloat
 	formJSON
+	formNaN
 )
 
 // maxExponent hält die Rechnung mit Exponenten von JSON-Zahlen überlauffrei.
@@ -32,6 +33,18 @@ var (
 	errValueType = errors.New("der Wert passt nicht zum Feldtyp")
 	errKind      = errors.New("der Feldtyp wird von Verified nicht unterstützt")
 )
+
+// appendStored ergänzt appendForm um das, was nur an der Speicherform eines
+// Werts zu erkennen ist.
+func appendStored(out []byte, col *macCol, raw any, keepsNaN bool) ([]byte, error) {
+	if _, binary := raw.([]byte); binary && col.textOnly {
+		return nil, errValueType // SQL vergleicht Binärwerte anders als Text
+	}
+	if x, ok := raw.(float64); ok && col.kind == dFloat && keepsNaN && math.IsNaN(x) {
+		return append(out, formNaN), nil
+	}
+	return appendForm(out, col.kind, raw)
+}
 
 func appendForm(out []byte, kind decKind, raw any) ([]byte, error) {
 	if raw == nil {
@@ -77,14 +90,22 @@ func appendBytesForm(out []byte, kind decKind, raw any) ([]byte, error) {
 		return append(out, formEmpty), nil // nil und leer speichern die Treiber verschieden
 	}
 	out = append(out, formBytes)
-	if kind == dTime && bytes.HasSuffix(b, []byte("Z")) {
-		// Feste Breite: die Umstellung alter Zeiten ändert den Hash nicht. Andere
-		// Zeitzonen bleiben roh, denn SQL vergleicht den Text.
-		if t, err := time.Parse(time.RFC3339Nano, string(b)); err == nil {
+	if kind == dTime {
+		// Feste Breite: die Umstellung alter Zeiten ändert den Hash nicht.
+		if t, ok := writtenTime(string(b)); ok {
 			return t.AppendFormat(out, timeFormat), nil
 		}
 	}
 	return append(out, b...), nil
+}
+
+// writtenTime erkennt, was ORM++ schreibt: timeFormat oder, aus älteren Ständen,
+// ohne Nullen am Ende. Alles andere bleibt roh, denn SQL vergleicht den Text.
+func writtenTime(s string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	written := err == nil && strings.HasSuffix(s, "Z") &&
+		(s == t.Format(timeFormat) || s == t.Format(time.RFC3339Nano))
+	return t, written
 }
 
 func appendFloatForm(out []byte, raw any) ([]byte, error) {
@@ -98,7 +119,7 @@ func appendFloatForm(out []byte, raw any) ([]byte, error) {
 		return nil, errValueType
 	}
 	if math.IsNaN(x) {
-		return append(out, formEmpty), nil // SQLite speichert NaN als NULL
+		return append(out, formEmpty), nil // wie NULL, siehe appendStored
 	}
 	if x == 0 {
 		x = 0 // -0 wie 0
