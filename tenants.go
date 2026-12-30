@@ -48,6 +48,7 @@ type TenantRegistry struct {
 	loading  *registryLoad // laufende Ladung, höchstens eine
 
 	lookupSem chan struct{} // ein Nachschlagen zugleich, Nachzügler lesen den Cache
+	claims    sync.Map      // Tenants mit laufendem Import oder Purge
 
 	tokenMu           sync.Mutex
 	unknown, inactive tokenBucket // Budget fürs Nachschlagen unbekannter und inaktiver Tenants
@@ -573,6 +574,11 @@ func (t *TenantRegistry) Purge(ctx context.Context, id ID) error {
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor Purge laufen")
 	}
+	ctx, release, err := t.claimTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	info, err := t.Get(ctx, id)
 	if err != nil {
 		return err
@@ -585,6 +591,10 @@ func (t *TenantRegistry) Purge(ctx context.Context, id ID) error {
 	err = d.Tx(ctx, func(tx Tx) error {
 		// Löschreihenfolge: Abhängige vor Zielen (FK-sicher).
 		if err := d.deleteTenantData(ctx, tx, id); err != nil {
+			return err
+		}
+		if _, err := tx.q().ExecContext(ctx,
+			`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, tid); err != nil {
 			return err
 		}
 		// Audit-Eintrag, dann die Tenant-Zeile selbst (Name ist personenbezogen).

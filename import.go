@@ -16,10 +16,14 @@ import (
 // Ersetzen, nicht mischen — und zwar mit erkennbarem Zwischenzustand:
 // Der Tenant steht während des Imports auf Status "importing"; jeder
 // Schreibzugriff scheitert in dieser Zeit mit ErrImportIncomplete. Bricht
-// der Import ab, bleibt der Status stehen: der Tenant ist danach
-// nachweislich unvollständig statt still halb gefüllt. Ein erneuter
-// Import räumt den Rest weg und läuft von vorn — Wiederholen führt also
-// zum korrekten Endstand.
+// der Import ab, nachdem er gelöscht oder geschrieben hat, bleibt der Status
+// stehen: der Tenant ist danach nachweislich unvollständig statt still halb
+// gefüllt. Ein erneuter Import räumt den Rest weg und läuft von vorn —
+// Wiederholen führt also zum korrekten Endstand.
+//
+// Je Tenant läuft ein Import oder Purge, ein zweiter bekommt ErrTenantBusy.
+// Laufen weitere Instanzen, wartet der Import vor dem Leeren, bis deren
+// Tenant-Cache verfallen ist. Ein Archive während des Imports bleibt gültig.
 //
 // Der Zielzustand des Tenants entscheidet über den Einstieg:
 //
@@ -50,58 +54,119 @@ func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ..
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor Import laufen")
 	}
-	cfg := importCfg{}
-	for _, o := range opts {
-		o(&cfg)
-	}
-	info, err := t.Get(ctx, id)
+	job, err := t.newImportJob(ctx, id, opts)
 	if err != nil {
 		return err
 	}
-	geo, err := d.dataGeo(ctx)
+	held, release, err := t.claimTenant(ctx, id)
 	if err != nil {
 		return err
 	}
-	// GeoFlexible: die Replikat-Liste kommt wie bei jedem anderen Schreiben
-	// aus dem Context (der Export trägt sie nicht — sie ist Platzierung,
-	// keine Nutzdaten).
-	g, _ := geoFrom(ctx)
-	replicas, err := d.replicasJSON(g)
-	if err != nil {
-		return err
-	}
-
-	switch info.Status {
-	case "active":
-		tbl, err := d.tenantHasData(ctx, id)
-		if err != nil {
-			return err
-		}
-		if tbl != "" {
-			return fmt.Errorf("%w: %s hält noch Zeilen — Tenant vorher archivieren (Import ersetzt dann) oder purgen",
-				ErrTenantNotEmpty, tbl)
-		}
-	case "archived", "importing":
-		if err := d.wipeTenant(ctx, id); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("orm: Import: unerwarteter Tenant-Status %q", info.Status)
-	}
-
-	if err := t.beginImport(ctx, id); err != nil {
-		return err
-	}
-	if err := t.runImport(ctx, id, geo, replicas, r, cfg); err != nil {
-		return err
-	}
-	if err := t.finishImport(ctx, id); err != nil {
+	defer release()
+	if err := job.replace(held, r); err != nil {
 		return err
 	}
 	_, err = d.q().ExecContext(ctx, `
 		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
 		VALUES (?, 'tenant-import', ?, ?, ?)`,
 		d.schemaVersion, id.String(), nowUTC().Format(timeFormat), d.instanceID.String())
+	return err
+}
+
+// importJob ist der Import eines belegten Tenants.
+type importJob struct {
+	t             *TenantRegistry
+	id            ID
+	geo, replicas string
+	cfg           importCfg
+
+	token    string // kennzeichnet die eigene Marke
+	previous string // Status vor dem Import
+	changed  bool   // es wurde schon gelöscht oder geschrieben
+}
+
+func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportOption) (*importJob, error) {
+	d := t.d
+	j := &importJob{t: t, id: id, token: NewID().String()}
+	for _, o := range opts {
+		o(&j.cfg)
+	}
+	var err error
+	if j.geo, err = d.dataGeo(ctx); err != nil {
+		return nil, err
+	}
+	// GeoFlexible: die Replikat-Liste kommt wie bei jedem anderen Schreiben
+	// aus dem Context (der Export trägt sie nicht — sie ist Platzierung,
+	// keine Nutzdaten).
+	g, _ := geoFrom(ctx)
+	if j.replicas, err = d.replicasJSON(g); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+// replace markiert den Tenant, leert ihn und schreibt den Strom hinein.
+func (j *importJob) replace(ctx context.Context, r io.Reader) error {
+	info, err := j.t.Get(ctx, j.id)
+	if err != nil {
+		return err
+	}
+	hasData, err := j.t.d.tenantHasData(ctx, j.id)
+	if err != nil {
+		return err
+	}
+	if info.Status == "active" && hasData != "" {
+		return errNotEmpty(hasData)
+	}
+	j.previous = info.Status
+	if err := j.mark(ctx); err != nil {
+		return err
+	}
+	if err := j.write(ctx, r); err != nil {
+		j.abandon(ctx)
+		return err
+	}
+	return j.unmark(ctx, "")
+}
+
+func errNotEmpty(table string) error {
+	return fmt.Errorf("%w: %s hält noch Zeilen — Tenant vorher archivieren (Import ersetzt dann) oder purgen",
+		ErrTenantNotEmpty, table)
+}
+
+func (j *importJob) write(ctx context.Context, r io.Reader) error {
+	if err := j.t.awaitStaleCaches(ctx); err != nil {
+		return err
+	}
+	if err := j.clear(ctx); err != nil {
+		return err
+	}
+	return j.t.runImport(ctx, j, r)
+}
+
+// clear leert den Tenant. Ein aktiver muss noch leer sein: bis hierhin konnte
+// eine Instanz mit altem Cache schreiben.
+func (j *importJob) clear(ctx context.Context) error {
+	d := j.t.d
+	hasData, err := d.tenantHasData(ctx, j.id)
+	if err != nil {
+		return err
+	}
+	if j.previous == "active" {
+		if hasData != "" {
+			return errNotEmpty(hasData)
+		}
+		return nil
+	}
+	err = d.Tx(ctx, func(tx Tx) error {
+		if err := j.fence(ctx, tx.q()); err != nil {
+			return err
+		}
+		return d.deleteTenantData(ctx, tx, j.id)
+	})
+	if err == nil && hasData != "" {
+		j.changed = true
+	}
 	return err
 }
 
@@ -195,8 +260,8 @@ type pendingSnap struct {
 
 func (p *pending) len() int { return len(p.rows) + len(p.events) + len(p.snaps) }
 
-func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas string, r io.Reader, cfg importCfg) error {
-	d := t.d
+func (t *TenantRegistry) runImport(ctx context.Context, j *importJob, r io.Reader) error {
+	d, id, geo, replicas, cfg := t.d, j.id, j.geo, j.replicas, j.cfg
 	dec := json.NewDecoder(r)
 	var p pending
 	esSeen := map[*model]bool{}
@@ -272,7 +337,7 @@ func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas str
 		}
 
 		if p.len() >= importBatch {
-			if err := d.flushImport(ctx, &p, id, geo); err != nil {
+			if err := j.flush(ctx, &p); err != nil {
 				return err
 			}
 		}
@@ -283,11 +348,17 @@ func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas str
 	if terminated && !sawEnd {
 		return fmt.Errorf("%w: Schlusszeile fehlt — der Strom ist abgeschnitten", ErrImportIncomplete)
 	}
-	if err := d.flushImport(ctx, &p, id, geo); err != nil {
+	if err := j.flush(ctx, &p); err != nil {
 		return err
 	}
 	for part := range slices.Chunk(p.links, importBatch) {
-		if err := d.Tx(ctx, func(tx Tx) error { return restoreSelfLinks(ctx, tx.q(), part) }); err != nil {
+		err := d.Tx(ctx, func(tx Tx) error {
+			if err := j.fence(ctx, tx.q()); err != nil {
+				return err
+			}
+			return restoreSelfLinks(ctx, tx.q(), part)
+		})
+		if err != nil {
 			return err
 		}
 	}
@@ -466,15 +537,19 @@ func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, ten
 	return nil
 }
 
-// flushImport schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
+// flush schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
 // der Events wird erst hier vergeben — am Ende der Zielregion, wie beim
 // Umzug (siehe moveEvents).
-func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string) error {
+func (j *importJob) flush(ctx context.Context, p *pending) error {
+	d, tenant, geo := j.t.d, j.id, j.geo
 	if p.len() == 0 {
 		return nil
 	}
 	err := d.Tx(ctx, func(tx Tx) error {
 		q := tx.q()
+		if err := j.fence(ctx, q); err != nil {
+			return err
+		}
 		if err := insertPending(ctx, tx, p.rows); err != nil {
 			return err
 		}
@@ -497,6 +572,7 @@ func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string)
 	if err != nil {
 		return err
 	}
+	j.changed = true
 	p.rows, p.events, p.snaps = nil, nil, nil
 	return nil
 }
@@ -546,40 +622,6 @@ func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo strin
 	}
 }
 
-// --- Tenant-Zustand ---
-
-// beginImport markiert den Tenant als „im Import" — die Marke bleibt bei
-// einem Abbruch stehen und macht ihn erkennbar unvollständig. Der
-// Tenant-Status geht zusätzlich auf archived, damit auch eine Instanz mit
-// altem Cache keine Schreibzugriffe durchlässt.
-func (t *TenantRegistry) beginImport(ctx context.Context, id ID) error {
-	if _, err := t.d.q().ExecContext(ctx,
-		`UPDATE ormpp_tenants SET status = 'archived' WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	if _, err := t.d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_tenant_imports (tenant_id, started_at, started_by) VALUES (?, ?, ?)
-		ON CONFLICT (tenant_id) DO UPDATE SET started_at = excluded.started_at, started_by = excluded.started_by`,
-		id.String(), nowUTC().Format(timeFormat), t.d.instanceID.String()); err != nil {
-		return err
-	}
-	t.set(id, "importing")
-	return nil
-}
-
-func (t *TenantRegistry) finishImport(ctx context.Context, id ID) error {
-	if _, err := t.d.q().ExecContext(ctx,
-		`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	if _, err := t.d.q().ExecContext(ctx,
-		`UPDATE ormpp_tenants SET status = 'active' WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	t.set(id, "active")
-	return nil
-}
-
 // tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält.
 func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
 	for _, tbl := range d.tenantTables() {
@@ -616,20 +658,10 @@ func (d *DB) tenantTables() []string {
 	return out
 }
 
-// wipeTenant löscht alle Daten eines Tenants, lässt die Tenant-Zeile aber
-// stehen (anders als Purge, das auch den Namen entfernt).
-func (d *DB) wipeTenant(ctx context.Context, id ID) error {
-	return d.Tx(ctx, func(tx Tx) error { return d.deleteTenantData(ctx, tx, id) })
-}
-
 // deleteTenantData löscht die Nutzdaten eines Tenants inklusive der
 // Alt-Tabellen einer laufenden Migration.
 func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 	tid := id.String()
-	if _, err := tx.q().ExecContext(ctx,
-		`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, tid); err != nil {
-		return err
-	}
 	for _, m := range d.reg.ordered {
 		if m.tenanted() && m.kind == kindCRUD {
 			if err := unlinkSelfRefs(ctx, tx.q(), m, m.table, tid); err != nil {
