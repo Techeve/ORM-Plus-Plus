@@ -522,7 +522,7 @@ func TestSiegelUpdateFehlerWieOhne(t *testing.T) {
 	x := neuesSiegel("x")
 	mussEinfuegen(t, db, ctx, x)
 	fehlt := neuesSiegel("fehlt")
-	fehlt.ID = NewID()
+	fehlt.ID, fehlt.Status = NewID(), "offen"
 	if err := repo.Update(ctx, fehlt); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Update ohne Zeile: %v", err)
 	}
