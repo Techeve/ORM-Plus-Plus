@@ -456,8 +456,9 @@ func TestMigrationWiederaufnahme(t *testing.T) {
 	if err := db.Migrate(bg, MigrationPlan{BatchSize: 1}); err != nil {
 		t.Fatalf("Wiederaufnahme: %v", err)
 	}
-	if aufrufe != 1 {
-		t.Errorf("%d Zeilen neu übertragen, erwartet 1", aufrufe)
+	// Die Zeile am Checkpoint noch einmal: In einer anderen Region kann ihre ID fehlen.
+	if aufrufe != 2 {
+		t.Errorf("%d Zeilen neu übertragen, erwartet 2", aufrufe)
 	}
 
 	// Ein Absturz mitten in der Finalisierung: Phase gesetzt, Tabelle schon weg,

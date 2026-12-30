@@ -295,8 +295,7 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		sel = append(sel, "tenant_id")
 	}
 	sel = append(sel, "geo")
-	query := fmt.Sprintf("SELECT %s FROM %q %s ORDER BY %q LIMIT %d%s",
-		quoteAll(sel...), m.table, cond, m.pk.column, limit, lock)
+	query := fmt.Sprintf("SELECT %s FROM %q %s", quoteAll(sel...), m.table, cond) + m.pageTail(limit) + lock
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -354,12 +353,13 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		return nil
 	}
 	last, done := p.lastKey, p.rowsDone
+	var after *rowKey
+	if last != "" {
+		// Gespeichert ist nur der Primärschlüssel: seine Zeilen noch einmal lesen.
+		after = &rowKey{pk: last, geo: ""}
+	}
 	for {
-		cond, args := "", []any{}
-		if last != "" {
-			cond = fmt.Sprintf("WHERE %q > ?", cr.oldM.pk.column)
-			args = append(args, last)
-		}
+		cond, args := cr.oldM.pageWhere("", nil, after)
 		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize, "")
 		if err != nil {
 			return err
@@ -378,7 +378,8 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 			return fmt.Errorf("orm: Backfill %s: %w", cr.name, err)
 		}
 		done += int64(len(batch))
-		last = batch[len(batch)-1].pk
+		end := batch[len(batch)-1]
+		last, after = end.pk, &rowKey{pk: end.pk, geo: end.geo}
 		throttleBatch(plan.Throttle, len(batch), started)
 	}
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
