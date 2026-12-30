@@ -241,8 +241,9 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 			anchored = true // steckt schon im Snapshot
 			continue
 		}
-		if geo != "" && (!anchored || seq != agg.version+1) {
-			return errGeoGap
+		if !anchored || seq != agg.version+1 {
+			rows.Close()
+			return d.foldGap(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {
@@ -275,6 +276,18 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		return err
 	}
 	return errGeoGap
+}
+
+// foldGap: Vor dem gelesenen Ereignis fehlt eines. Aus einer Region folgt der
+// Lauf über alle, aus dem Hot-Log der mit Archiv; gekürzt wird nie gefaltet.
+func (d *DB) foldGap(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	switch {
+	case geo != "":
+		return errGeoGap
+	case upToSeq > 0 || upToTime != nil: // das Archiv war schon dabei
+		return aggregateFault(fmt.Errorf("orm: %s %s: Ereignis %d fehlt", m.name, agg.id, agg.version+1))
+	}
+	return d.foldEvents(ctx, q, m, agg, tenant, geo, math.MaxInt64, nil)
 }
 
 // --- Snapshot-Format ---

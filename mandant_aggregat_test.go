@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,14 @@ func fremdesEreignis(t *testing.T, db *DB, tenant ID, aggID ID, aggSeq int64) {
 		aggID.String(), aggSeq, NewID().String(), nowUTC().Format(timeFormat), typeID,
 		`{"Title":"fremd"}`, tenant.String(), last+1)
 	mussOk(t, err)
+}
+
+// erwarteLuecke: Dem fremden Ereignis fehlt der Anfang, das wird gemeldet.
+func erwarteLuecke(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "Ereignis 1 fehlt") {
+		t.Fatalf("erwartet ein fehlendes Ereignis, war %v", err)
+	}
 }
 
 func fremderSnapshot(t *testing.T, db *DB, tenant ID, aggID ID, aggSeq int64) {
@@ -126,7 +135,7 @@ func TestProjektionHaeltZeileBeimEigenenMandanten(t *testing.T) {
 	titel("nach der Projektion")
 
 	veralte()
-	mussOk(t, db.reconcileProjection(context.Background(), modelVon[Ticket](db), ""))
+	erwarteLuecke(t, db.reconcileProjection(context.Background(), modelVon[Ticket](db), ""))
 	titel("nach der Nachprojektion")
 }
 
@@ -136,7 +145,7 @@ func TestRebuildBehandeltJedenMandantenFuerSich(t *testing.T) {
 	mussOk(t, db.maybeSnapshot(context.Background(), modelVon[Ticket](db), ""))
 	fremdesEreignis(t, db, fremd, tk.ID(), 1000000)
 
-	mussOk(t, RebuildProjection[Ticket](context.Background(), db))
+	erwarteLuecke(t, RebuildProjection[Ticket](context.Background(), db))
 	erwarteWerte(t, "Titel A", werte(t, db, "ticket", "title", "id", tk.ID(), tenantVon(ctx)), "eigen")
 	erwarteWerte(t, "Snapshots A", werte(t, db, "ticket_snapshots", "aggregate_seq", "aggregate_id", tk.ID(), tenantVon(ctx)), "1")
 	erwarteWerte(t, "Snapshots B", werte(t, db, "ticket_snapshots", "aggregate_seq", "aggregate_id", tk.ID(), fremd))
