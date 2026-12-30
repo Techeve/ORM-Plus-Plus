@@ -432,19 +432,37 @@ var errHomeMoved = fmt.Errorf("orm: Aggregat ist umgezogen: %w", ErrVersionConfl
 // ab dem ersten Event am Aggregat, unabhängig vom Context.
 func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) error {
 	p.top = 0
-	top, found, err := a.logTop(ctx, q)
-	if err != nil || !found {
+	top, found, err := a.logTop(ctx, q, p.tenant)
+	if err != nil {
 		return err
 	}
-	// Der Context kann inzwischen einem anderen Tenant gehören.
-	if a.rt.m.tenanted() && top.tenant != p.tenant.String() {
-		return ErrNotFound
+	if !found {
+		return a.checkOwner(ctx, q)
 	}
 	if top.version > a.version {
 		return ErrVersionConflict
 	}
 	p.geo, p.top = top.geo, top.version
 	return nil
+}
+
+// checkOwner: Hat ein geladenes Aggregat kein eigenes Event im Log, darf unter
+// seiner ID auch keines eines anderen Mandanten liegen. Sonst gehört der
+// Context inzwischen einem anderen Mandanten.
+func (a *Aggregate) checkOwner(ctx context.Context, q queryer) error {
+	if a.version == 0 || !a.rt.m.tenanted() {
+		return nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? LIMIT 1`,
+		esEventsTable(a.rt.m)), a.id.String()).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	return ErrNotFound
 }
 
 // logRow ist die Log-Zeile des i-ten Events in der Reihenfolge von logColumns.
@@ -601,8 +619,8 @@ func (d *DB) lastGeoSeq(ctx context.Context, q queryer, m *model, geo string) (l
 }
 
 type logPos struct {
-	version     int64
-	geo, tenant string
+	version int64
+	geo     string
 }
 
 // logTop liest Log-Spitze und Heimat-Geo des Aggregats. Im
@@ -610,11 +628,13 @@ type logPos struct {
 // den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
 // es in allen Regionen gesucht: sonst legte der Append es in der falschen
 // Region neu an und das Geo-Pinning risse.
-func (a *Aggregate) logTop(ctx context.Context, q queryer) (top logPos, found bool, err error) {
+func (a *Aggregate) logTop(ctx context.Context, q queryer, tenant ID) (top logPos, found bool, err error) {
 	d, m := a.rt.h.db(), a.rt.m
+	owned, args := ownedBy(m, tenant, []any{a.id.String()})
 	read := func(scope string) error {
-		return q.QueryRowContext(ctx, m.es.sqlTop+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, a.id.String()).
-			Scan(&top.version, &top.geo, &top.tenant)
+		var owner string // sqlTop liest die Spalte mit
+		return q.QueryRowContext(ctx, m.es.sqlTop+owned+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, args...).
+			Scan(&top.version, &top.geo, &owner)
 	}
 	scope := ""
 	if home, ok := d.homeGeo(ctx, m); ok {
