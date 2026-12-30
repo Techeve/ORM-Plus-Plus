@@ -203,6 +203,25 @@ func TestSuchindexUeberstehtSchluesselwechsel(t *testing.T) {
 	}
 }
 
+// Verpacken zwei Instanzen zugleich neu, gilt ein Umschlag. Beide müssen ihn beim
+// nächsten Wechsel wieder ersetzen können.
+func TestIndexschluesselZweiInstanzenVerpackenNeu(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, keys := newTestStore(t), schluesselbund("k1")
+	keys.keys["k3"] = testKey(3)
+	a, b := aboStart(t, store, keys), aboStart(t, store, keys)
+	keys.wechsle("k2")
+	mussOk(t, a.rewrapLookupKey(ctx))
+	mussOk(t, b.rewrapLookupKey(ctx))
+
+	keys.wechsle("k3")
+	mussOk(t, b.rewrapLookupKey(ctx)) // die zuletzt unterlegene
+	if id := umschlagID(t, b); id != "k3" {
+		t.Errorf("Indexschlüssel verpackt mit %q, erwartet k3", id)
+	}
+}
+
 func TestSuchindexSchluesselwechselImBetrieb(t *testing.T) {
 	t.Parallel()
 	keys := schluesselbund("k1")

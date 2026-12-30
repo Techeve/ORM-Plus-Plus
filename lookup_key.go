@@ -240,10 +240,30 @@ func (d *DB) rewrapLookupKey(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Hat eine andere Instanz schon neu verpackt, bleibt ihr Umschlag stehen.
-	if _, err := d.q().ExecContext(ctx, `UPDATE ormpp_lookup_key SET wrapped = ? WHERE id = 1 AND wrapped = ?`,
-		wrapped, old.wrapped); err != nil {
+	res, err := d.q().ExecContext(ctx, `UPDATE ormpp_lookup_key SET wrapped = ? WHERE id = 1 AND wrapped = ?`,
+		wrapped, old.wrapped)
+	if err != nil {
 		return fmt.Errorf("orm: Indexschlüssel neu verpacken: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return d.adoptEnvelope(ctx)
+	}
+	d.lookup.envelope.Store(&keyEnvelope{wrapped: wrapped, keyID: keyID})
+	return nil
+}
+
+// adoptEnvelope übernimmt den Umschlag, den eine andere Instanz inzwischen
+// gespeichert hat: Nur diesen könnte der nächste Wechsel ersetzen.
+func (d *DB) adoptEnvelope(ctx context.Context) error {
+	wrapped, err := d.readLookupKey(ctx)
+	if err != nil {
+		return err
+	}
+	_, keyID, err := d.openLookupKey(wrapped)
+	if err != nil {
+		return fmt.Errorf("orm: Indexschlüssel in %s: %w", lookupKeyTable, err)
 	}
 	d.lookup.envelope.Store(&keyEnvelope{wrapped: wrapped, keyID: keyID})
 	return nil
