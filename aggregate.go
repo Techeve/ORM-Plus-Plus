@@ -1,12 +1,14 @@
 package orm
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"reflect"
 	"strings"
 	"time"
@@ -134,32 +136,10 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 	}
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
 	if upToTime == nil && !m.opts.snapshotDisabled {
-		query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?`, esSnapsTable(m))
-		args := []any{agg.id.String()}
-		if m.tenanted() {
-			query += ` AND tenant_id = ?`
-			args = append(args, tenant.String())
-		}
-		if geo != "" {
-			var cond string
-			cond, args = d.geoIs(geo, args)
-			query += ` AND ` + cond
-		}
-		if upToSeq > 0 {
-			query += ` AND aggregate_seq <= ?`
-			args = append(args, upToSeq)
-		}
-		query += ` ORDER BY aggregate_seq DESC LIMIT 1`
-		var seq int64
-		var state []byte
-		switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); err {
-		case nil:
-			if err := restoreSnapshot(agg.self, state); err != nil {
-				return fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err)
-			}
-			agg.version = seq
-		case sql.ErrNoRows:
-		default:
+		switch err := d.loadSnapshot(ctx, q, m, agg, tenant, geo, upToSeq); {
+		case errors.Is(err, errSnapshotIncomplete):
+			upToSeq = cmp.Or(upToSeq, math.MaxInt64) // ohne Stand auch aus dem Archiv falten
+		case err != nil:
 			return err
 		}
 	}
@@ -169,6 +149,35 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 		return d.foldInto(ctx, q, m, agg, tenant, "", upToSeq, upToTime)
 	}
 	return err
+}
+
+// loadSnapshot stellt den jüngsten Stand bis upToSeq her, falls es einen gibt.
+func (d *DB) loadSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64) error {
+	owned, args := ownedBy(m, tenant, []any{agg.id.String()})
+	query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned)
+	if geo != "" {
+		var cond string
+		cond, args = d.geoIs(geo, args)
+		query += ` AND ` + cond
+	}
+	if upToSeq > 0 {
+		query += ` AND aggregate_seq <= ?`
+		args = append(args, upToSeq)
+	}
+	query += ` ORDER BY aggregate_seq DESC LIMIT 1`
+	var seq int64
+	var state []byte
+	switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := restoreSnapshot(m, agg.self, state); err != nil {
+		return fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err)
+	}
+	agg.version = seq
+	return nil
 }
 
 // errGeoGap: In der gelesenen Region fehlt der Anfang des Aggregats.
@@ -245,20 +254,84 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 	return rows.Err()
 }
 
-// restoreSnapshot stellt den Zustand her — SnapshotUnmarshal, wenn das
-// Model es implementiert, sonst JSON.
-func restoreSnapshot(self any, state []byte) error {
-	if su, ok := self.(interface{ SnapshotUnmarshal([]byte) error }); ok {
-		return su.SnapshotUnmarshal(state)
+// --- Snapshot-Format ---
+
+type snapshotMarshaler interface{ SnapshotMarshal() ([]byte, error) }
+type snapshotUnmarshaler interface{ SnapshotUnmarshal([]byte) error }
+
+// snapshotHidden ist der Zusatz im Standard-Snapshot für Felder mit json:"-";
+// ältere Instanzen übergehen ihn beim Lesen.
+const snapshotHidden = "$ormpp_hidden"
+
+var errSnapshotIncomplete = errors.New(`orm: Snapshot ohne die Felder mit json:"-"`)
+
+// unseenByJSON sind die Felder, die der Standard-Snapshot gesondert trägt.
+func unseenByJSON(m *model, self any) []*field {
+	if _, own := self.(snapshotMarshaler); own {
+		return nil
 	}
-	return json.Unmarshal(state, self)
+	var out []*field
+	for _, f := range m.fields {
+		if f.jsonSkip {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
-func marshalSnapshot(self any) ([]byte, error) {
-	if sm, ok := self.(interface{ SnapshotMarshal() ([]byte, error) }); ok {
+// restoreSnapshot stellt den Zustand her — SnapshotUnmarshal, wenn das
+// Model es implementiert, sonst JSON.
+func restoreSnapshot(m *model, self any, state []byte) error {
+	if su, ok := self.(snapshotUnmarshaler); ok {
+		return su.SnapshotUnmarshal(state)
+	}
+	fields := unseenByJSON(m, self)
+	var extra struct {
+		Hidden map[string]json.RawMessage `json:"$ormpp_hidden"`
+	}
+	if len(fields) > 0 {
+		if err := json.Unmarshal(state, &extra); err != nil {
+			return errSnapshotIncomplete
+		}
+	}
+	for _, f := range fields {
+		if _, ok := extra.Hidden[f.name]; !ok {
+			return errSnapshotIncomplete
+		}
+	}
+	if err := json.Unmarshal(state, self); err != nil {
+		return err
+	}
+	rv := reflect.ValueOf(self).Elem()
+	for _, f := range fields {
+		if err := json.Unmarshal(extra.Hidden[f.name], rv.FieldByIndex(f.index).Addr().Interface()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func marshalSnapshot(m *model, self any) ([]byte, error) {
+	if sm, ok := self.(snapshotMarshaler); ok {
 		return sm.SnapshotMarshal()
 	}
-	return json.Marshal(self)
+	state, err := json.Marshal(self)
+	fields := unseenByJSON(m, self)
+	if err != nil || len(fields) == 0 {
+		return state, err
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(state, &object) != nil || object == nil {
+		return state, nil // eigenes MarshalJSON ohne Objekt: Laden faltet dann aus den Events
+	}
+	rv, hidden := reflect.ValueOf(self).Elem(), map[string]any{}
+	for _, f := range fields {
+		hidden[f.name] = rv.FieldByIndex(f.index).Addr().Interface()
+	}
+	if object[snapshotHidden], err = json.Marshal(hidden); err != nil {
+		return nil, err
+	}
+	return json.Marshal(object)
 }
 
 // --- Schreiben ---

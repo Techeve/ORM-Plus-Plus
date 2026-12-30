@@ -746,7 +746,7 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 	if err != nil || !held {
 		return err
 	}
-	state, err := marshalSnapshot(agg.self)
+	state, err := marshalSnapshot(m, agg.self)
 	if err != nil {
 		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
 	}
