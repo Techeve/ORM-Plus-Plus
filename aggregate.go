@@ -381,7 +381,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	case a.rt.h.inTx():
 		// Der Aufrufer kann trotz Fehler festschreiben: Der Sicherungspunkt nimmt
 		// genau diese Events zurück, auch wenn ctx schon beendet ist.
-		err = atomically(context.WithoutCancel(ctx), a.rt.h, func() error { return a.writeAppend(ctx, a.rt.h.q(), p) })
+		err = atomically(context.WithoutCancel(ctx), a.rt.h, func() error { return a.writeAppend(ctx, a.rt.h, p) })
 	case d.writesInBulk():
 		err = a.queueAppend(ctx, p)
 	default:
@@ -566,6 +566,48 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 	return nil
 }
 
+// applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
+// geändert haben, bevor etwas geschrieben ist.
+func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
+	m := a.rt.m
+	before := a.refTargets()
+	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	check := &repo[Aggregate]{h: h, m: m}
+	for f, target := range a.refTargets() {
+		if target == before[f] || target.IsZero() {
+			continue
+		}
+		if err := check.checkRef(ctx, f, reflect.ValueOf(target), p.tenant); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refTargets sind die Ziele der ref-Felder; der Nullwert heißt "kein Verweis".
+func (a *Aggregate) refTargets() map[*field]ID {
+	var out map[*field]ID
+	for _, f := range a.rt.m.fields {
+		if f.ref == nil {
+			continue
+		}
+		if out == nil {
+			out = map[*field]ID{}
+		}
+		var target ID
+		v := reflect.ValueOf(a.self).Elem().FieldByIndex(f.index)
+		if v.Kind() != reflect.Pointer {
+			target = v.Interface().(ID)
+		} else if !v.IsNil() {
+			target = v.Elem().Interface().(ID)
+		}
+		out[f] = target
+	}
+	return out
+}
+
 // stateRow ist die Read-Model-Zeile nach Apply. Sie geht in derselben
 // Transaktion wie die Events hinaus: Damit stimmt das Read-Model ab dem Commit
 // auf jedem Knoten, ohne auf einen Worker zu warten. Der bleibt das Netz
@@ -581,7 +623,7 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 	if err := a.checkTop(ctx, d.qr(), p); err != nil {
 		return err
 	}
-	if err := a.applyStaged(p); err != nil {
+	if err := a.applyChecked(ctx, a.rt.h, p); err != nil {
 		return err
 	}
 	for attempt := 1; ; attempt++ {
@@ -626,7 +668,7 @@ const appendRetries = 8
 func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 	d, log := a.rt.h.db(), esEventsTable(a.rt.m)
 	for attempt := 1; ; attempt++ {
-		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx.q(), p) })
+		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx, p) })
 		if err == nil || p.applied || attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
 			return err
 		}
@@ -634,10 +676,13 @@ func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 	}
 }
 
-// writeAppend schreibt in der laufenden Transaktion.
-func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend) error {
-	d, m := a.rt.h.db(), a.rt.m
+// writeAppend schreibt in der laufenden Transaktion von h.
+func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend) error {
+	d, m, q := a.rt.h.db(), a.rt.m, h.q()
 	if err := a.lockHome(ctx, q, p); err != nil {
+		return err
+	}
+	if err := a.applyChecked(ctx, h, p); err != nil {
 		return err
 	}
 	last, err := d.lastGeoSeq(ctx, q, m, p.geo)
@@ -654,10 +699,6 @@ func (a *Aggregate) writeAppend(ctx context.Context, q queryer, p *pendingAppend
 		if _, err := q.ExecContext(ctx, m.es.sqlInsert, append(row, p.lastSeq)...); err != nil {
 			return err
 		}
-	}
-	// Ein Apply-Fehler nimmt die Events mit der Transaktion zurück.
-	if err := a.applyStaged(p); err != nil {
-		return err
 	}
 	state, err := a.stateRow(p)
 	if err != nil {
