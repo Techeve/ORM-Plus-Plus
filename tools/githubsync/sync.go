@@ -77,13 +77,13 @@ func markerURL(description string) string {
 }
 
 // gitlabDescription baut die Beschreibung des GitLab-Zwillings: Zuordnung und
-// Herkunft zuerst, dann der GitHub-Text unverändert (beides ist Markdown).
+// Herkunft zuerst, dann der GitHub-Text wörtlich als Codeblock.
 func gitlabDescription(gh githubIssue) string {
-	head := markerLine(gh.HTMLURL) + "\n\n_Von @" + gh.User.Login + " auf GitHub gemeldet - Diskussion bitte dort._\n"
+	head := markerLine(gh.HTMLURL) + "\n\n_Von " + inlineCode(gh.User.Login) + " auf GitHub gemeldet - Diskussion bitte dort._\n"
 	if strings.TrimSpace(gh.Body) == "" {
 		return head
 	}
-	return head + "\n---\n\n" + gh.Body
+	return head + "\n---\n\n" + codeBlock(gh.Body)
 }
 
 func sync(cfg config) (summary, error) {
@@ -172,7 +172,7 @@ func fetchSyncedGitLabIssues(cfg config) (map[string]gitlabIssue, error) {
 
 func createGitLabIssue(cfg config, gh githubIssue) error {
 	payload := map[string]any{
-		"title":       gh.Title,
+		"title":       plainTitle(gh.Title),
 		"description": gitlabDescription(gh),
 		"labels":      "github",
 	}
