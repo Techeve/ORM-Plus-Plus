@@ -716,15 +716,39 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 		return err
 	}
 	return d.Tx(ctx, func(tx Tx) error {
-		if held, err := d.holdHome(ctx, tx.q(), m, aggID, agg.version, geo); err != nil || !held {
-			return err
-		}
 		return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo)
 	})
 }
 
-// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab.
+// holdEvent sperrt das Event (aggID, seq) bis zum Ende der Tx: Weder ein Umzug
+// noch ein Purge entfernt es dann unter dem Schreiber. false heißt, es ist weg.
+// holdHome genügt dafür nicht, es prüft nur partitionierte Tabellen.
+func (d *DB) holdEvent(ctx context.Context, q queryer, m *model, aggID string, tenant ID, seq int64, geo string) (bool, error) {
+	owned, args := ownedBy(m, tenant, []any{aggID, seq})
+	query := fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? AND aggregate_seq = ?%s`, esEventsTable(m), owned)
+	if d.partModel(m) {
+		var inGeo string
+		inGeo, args = d.geoIs(geo, args)
+		query += ` AND ` + inGeo
+	}
+	if d.dial.forUpdate() != "" { // SQLite hat ohnehin nur einen Schreiber
+		query += ` FOR SHARE`
+	}
+	var held int
+	err := q.QueryRowContext(ctx, query, args...).Scan(&held)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab, aber nur,
+// solange es das Event dazu noch gibt.
 func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string) error {
+	held, err := d.holdEvent(ctx, q, m, agg.id.String(), tenant, agg.version, geo)
+	if err != nil || !held {
+		return err
+	}
 	state, err := marshalSnapshot(agg.self)
 	if err != nil {
 		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
@@ -832,8 +856,8 @@ func (d *DB) archiveAggregate(ctx context.Context, q queryer, m *model, j archiv
 	inGeo, args := d.geoIs(j.geo, []any{j.id, j.bound, j.checkpoint})
 	owned, args := ownedBy(m, j.tenant, args)
 	which := `aggregate_id = ? AND aggregate_seq <= ? AND seq <= ? AND ` + inGeo + owned
-	// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt zurück:
-	// Er wartet auf die gesperrten Zeilen.
+	// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt zurück, ein
+	// Purge die Kopie: Beide warten auf die gesperrten Zeilen.
 	lock := fmt.Sprintf(`SELECT seq FROM %q WHERE %s%s`, ev, which, d.dial.forUpdate())
 	if _, err := q.ExecContext(ctx, lock, args...); err != nil {
 		return err
