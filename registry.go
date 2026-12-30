@@ -737,9 +737,10 @@ func (m *model) buildSQL() {
 	m.sqlc.deleteByPK = dq
 }
 
-// emptyIsUnset: "" ist kein Wert der enum-Menge und lässt sich nicht speichern.
+// emptyIsUnset: Leer heißt hier nicht angegeben, eine vorhandene Zeile behält ihren
+// Wert. Das gilt für den Anlagezeitpunkt und für ein enum, dessen Menge "" nicht hat.
 func (f *field) emptyIsUnset() bool {
-	return len(f.enum) > 0 && !slices.Contains(f.enum, "")
+	return f.autoCreate || len(f.enum) > 0 && !slices.Contains(f.enum, "")
 }
 
 // buildReturning: Version und Vorgabefelder liest Upsert aus der gespeicherten Zeile zurück.

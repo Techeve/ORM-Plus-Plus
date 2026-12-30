@@ -513,6 +513,10 @@ func (r *repo[T]) existingValues(vals []any, blank []*field) ([]any, error) {
 	}
 	out := slices.Clone(vals)
 	for _, f := range blank {
+		if f.autoCreate {
+			out[slices.Index(r.m.fields, f)] = "" // siehe emptyIsUnset
+			continue
+		}
 		v, err := encodeField(r.h.db(), f, cellRef{}, reflect.Zero(f.goType))
 		if err != nil {
 			return nil, err
