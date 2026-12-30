@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"path"
 	"reflect"
@@ -280,14 +281,21 @@ func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consume
 		return true, nil
 	}
 	w.projected[m] = true
-	err = w.Tx(ctx, func(tx Tx) error {
-		for _, t := range order {
-			if err := w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
-				return err
-			}
+	var broken []error
+	err = w.Tx(ctx, func(tx Tx) (err error) {
+		broken, err = eachAggregate(ctx, tx, order, func(t aggRef) error {
+			return w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo)
+		})
+		if err != nil {
+			return err
 		}
 		return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, last)
 	})
+	if err == nil && len(broken) > 0 {
+		slog.Error("orm: Aggregate nicht projiziert, sie werden nachgeholt",
+			"model", m.name, "anzahl", len(broken), "fehler", errors.Join(broken...))
+		w.reconciled[m] = false
+	}
 	return events < projectBatch, err
 }
 
@@ -295,7 +303,7 @@ func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consume
 func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
@@ -319,7 +327,7 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggKey) error {
 	id, err := ParseID(key.id)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
@@ -410,6 +418,9 @@ func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv refl
 	row := []any{aggID}
 	for _, f := range m.fields {
 		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
+		if err != nil && f.dk != dEncrypted { // ein fehlender Schlüssel trifft alle
+			return nil, aggregateFault(err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -472,19 +483,15 @@ func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) e
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, b := range todo {
+	return keepGoing(todo, func(b aggRef) error {
 		geo, err := d.aggregateGeo(ctx, m, b.id, region)
 		if err != nil {
 			return err
 		}
-		err = d.Tx(ctx, func(tx Tx) error {
+		return d.Tx(ctx, func(tx Tx) error {
 			return d.projectAggregate(ctx, tx.q(), m, b.id, b.tenant, geo)
 		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 // --- Reaktoren (OnEvent) ---
@@ -575,7 +582,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 			}
 			err = d.Tx(ctx, func(tx Tx) error {
 				if matched {
-					if err := r.fn(finishing(ctx), ce, tx); err != nil {
+					if err := withoutPanic(func() error { return r.fn(finishing(ctx), ce, tx) }); err != nil {
 						return err
 					}
 				}
@@ -676,10 +683,10 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 	}
 
 	now := nowUTC()
-	for _, c := range cands {
+	return keepGoing(cands, func(c candidate) error {
 		st := snaps[c.aggRef]
 		if c.cur <= st.seq {
-			continue
+			return nil
 		}
 		need := every > 0 && c.cur-st.seq >= int64(every)
 		if !need && maxAge > 0 {
@@ -690,19 +697,16 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 			need = !ref.IsZero() && now.Sub(ref) >= maxAge
 		}
 		if !need {
-			continue
+			return nil
 		}
-		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant, region); err != nil {
-			return err
-		}
-	}
-	return nil
+		return d.snapshotAggregate(ctx, m, c.id, c.tenant, region)
+	})
 }
 
 func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID, region string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
@@ -751,7 +755,7 @@ func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 	}
 	state, err := marshalSnapshot(m, agg.self)
 	if err != nil {
-		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err))
 	}
 	sn, aggID := esSnapsTable(m), agg.id.String()
 	cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
@@ -801,13 +805,13 @@ func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
 	if err != nil {
 		return err
 	}
-	for _, j := range jobs {
+	return keepGoing(jobs, func(j archiveJob) error {
 		err := d.Tx(ctx, func(tx Tx) error { return d.archiveAggregate(ctx, tx.q(), m, j) })
 		if err != nil {
-			return fmt.Errorf("orm: Archivierung %s (%s): %w", m.name, j.id, err)
+			return fmt.Errorf("orm: Archivierung %s: %w", m.name, err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // archiveJob: die Events eines Aggregats bis bound, soweit die Projektion der
@@ -923,6 +927,7 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 	if m == nil || m.kind != kindEventSourced {
 		return fmt.Errorf("orm: RebuildProjection[%T]: kein registriertes EventSourced-Model", *new(T))
 	}
+	var broken []error
 	for after := (aggRef{}); ; {
 		keys, err := d.aggregateKeys(ctx, readQ(h), m, after)
 		if err != nil {
@@ -931,20 +936,20 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 		if len(keys) == 0 {
 			break
 		}
-		err = inTransaction(ctx, h, func(h Handle) error {
-			for _, k := range keys {
-				if err := d.rebuildAggregate(ctx, h.q(), m, k); err != nil {
-					return err
-				}
-			}
-			return nil
+		var failed []error
+		err = inTransaction(ctx, h, func(h Handle) (err error) {
+			failed, err = eachAggregate(ctx, h, keys, func(k aggKey) error {
+				return d.rebuildAggregate(ctx, h.q(), m, k)
+			})
+			return err
 		})
 		if err != nil {
 			return err
 		}
+		broken = append(broken, failed...)
 		after = keys[len(keys)-1].aggRef
 	}
-	return d.deleteOrphanedRows(ctx, h.q(), m)
+	return errors.Join(append(broken, d.deleteOrphanedRows(ctx, h.q(), m))...)
 }
 
 // deleteOrphanedRows entfernt Read-Model-Zeilen ohne Ereignisse ihres Mandanten.

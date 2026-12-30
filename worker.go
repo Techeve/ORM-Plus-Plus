@@ -101,7 +101,7 @@ func (w *regionWorker) bounded(ctx context.Context, task, geo string, work func(
 	defer func() { <-w.workSlots }()
 	wctx, cancel := context.WithTimeout(ctx, w.regionTimeout)
 	defer cancel()
-	err := work(wctx)
+	err := withoutPanic(func() error { return work(wctx) })
 	if err != nil && ctx.Err() == nil {
 		w.pausedUntil[key] = time.Now().Add(w.regionPause)
 		slog.Warn("orm: Worker-Aufgabe gescheitert, pausiert", "aufgabe", key, "pause", w.regionPause, "fehler", err)

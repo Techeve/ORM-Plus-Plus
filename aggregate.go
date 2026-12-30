@@ -174,7 +174,7 @@ func (d *DB) loadSnapshot(ctx context.Context, q queryer, m *model, agg *Aggrega
 		return err
 	}
 	if err := restoreSnapshot(m, agg.self, state); err != nil {
-		return fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err)
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err))
 	}
 	agg.version = seq
 	return nil
@@ -233,7 +233,7 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if upToTime != nil && t.After(*upToTime) {
 			break
@@ -242,17 +242,19 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		if !ok {
 			// Erst den Cursor freigeben, dann nachladen und ab hier weiterfalten.
 			rows.Close()
-			if _, err := d.typeName(ctx, q, typeID); err != nil {
-				return fmt.Errorf("%w in %s", err, esEventsTable(m))
+			if _, err := d.typeName(ctx, q, typeID); errors.Is(err, errUnknownTypeID) {
+				return aggregateFault(fmt.Errorf("%w in %s", err, esEventsTable(m)))
+			} else if err != nil {
+				return err
 			}
 			return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		payload, decl, err := d.decodePayload(m, full, data)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if err := ap.Apply(Event{Type: decl.name, Version: decl.version, Time: t, Seq: seq, Payload: payload}); err != nil {
-			return fmt.Errorf("orm: %s.Apply: %w", m.name, err)
+			return aggregateFault(fmt.Errorf("orm: %s.Apply: %w", m.name, err))
 		}
 		agg.version, agg.updatedAt = seq, t
 	}
