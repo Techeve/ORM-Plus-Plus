@@ -495,8 +495,8 @@ func TestGebundenErstWennAlleLesen(t *testing.T) {
 	}
 }
 
-// Mit RequireBound verschlüsselt auch EncryptFields nichts mehr: wer die
-// Schema-Version zurücksetzt, könnte sonst Klartext unterschieben.
+// Ein abgeschlossener EncryptFields-Schritt verschlüsselt keinen Klartext mehr,
+// auch wenn die Datenbank ihn wieder als offen führt.
 func TestRequireBoundLehntKlartextAb(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
@@ -545,8 +545,8 @@ func TestRequireBoundLehntKlartextAb(t *testing.T) {
 	if _, err := start(RequireBound()); !errors.Is(err, ErrUnboundCiphertext) {
 		t.Errorf("Klartext mit RequireBound: %v", err)
 	}
-	if _, err := start(); err != nil {
-		t.Errorf("Klartext ohne RequireBound: %v", err)
+	if _, err := start(); err == nil {
+		t.Error("Klartext ohne RequireBound nach Abschluss verschlüsselt")
 	}
 }
 

@@ -151,14 +151,12 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 		return db
 	}
 
-	// Erster vollstaendiger Lauf, dann kuenstlich auf einen abgebrochenen
-	// Stand zurueckdrehen: Zustand auf v1, ein Checkpoint mitten in der
-	// Tabelle, die Zeilen HINTER dem Checkpoint wieder Klartext — und eine
-	// Kanarien-Zeile VOR dem Checkpoint ebenfalls Klartext (sie darf beim
-	// Wiederaufsetzen NICHT angefasst werden, das beweist den Checkpoint).
-	db := open()
-	if err := db.Migrate(bg, MigrationPlan{BatchSize: 5}); err != nil {
-		t.Fatalf("Migrate v2: %v", err)
+	// Erster Lauf bricht an einer Zeile hinter dem ersten Stapel ab; danach wird
+	// eine Kanarien-Zeile VOR dem Checkpoint wieder Klartext — sie darf beim
+	// Wiederaufsetzen NICHT angefasst werden, das beweist den Checkpoint.
+	db, err := Open(store())
+	if err != nil {
+		t.Fatal(err)
 	}
 	type rawRow struct {
 		id     string
@@ -184,46 +182,22 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 	}
 	pivot := sorted[rows/2].id
 	canary := sorted[2].id
-	const step = "encrypt:Locker2.Secret"
-	rewind := func(lastKey string, withCheckpoint bool) {
-		for _, stmt := range []struct {
-			sql  string
-			args []any
-		}{
-			{`UPDATE ormpp_schema_state SET schema_version = 1, target_version = 0, phase = 'idle', models_checksum = '' WHERE id = 1`, nil},
-			{`DELETE FROM ormpp_instances`, nil},
-			{`DELETE FROM ormpp_migration_progress WHERE version = 2 AND step = ?`, []any{step}},
-		} {
-			if _, err := db.q().ExecContext(bg, stmt.sql, stmt.args...); err != nil {
-				t.Fatalf("Rewind: %v", err)
-			}
-		}
-		if withCheckpoint {
-			if err := db.writeProgress(bg, db.q(), 2, step, lastKey, int64(rows/2), "running"); err != nil {
-				t.Fatal(err)
-			}
-		}
+	ownerOf := func(id string) (owner string) {
+		mussOk(t, db.q().QueryRowContext(bg, `SELECT "owner" FROM "locker2" WHERE "id" = ?`, id).Scan(&owner))
+		return owner
 	}
-	plaintextify := func(ids ...string) {
-		for _, id := range ids {
-			var owner string
-			if err := db.q().QueryRowContext(bg, `SELECT "owner" FROM "locker2" WHERE "id" = ?`, id).Scan(&owner); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.q().ExecContext(bg, `UPDATE "locker2" SET "secret" = ? WHERE "id" = ?`,
-				[]byte("plain-"+owner[1:]), id); err != nil {
-				t.Fatal(err)
-			}
-		}
+	weiter := haltAn(t, db, "locker2", ownerOf(pivot))
+	db.Close()
+	db = open()
+	if err := db.Migrate(bg, MigrationPlan{BatchSize: 5}); err == nil {
+		t.Fatal("Halt blieb ohne Wirkung")
 	}
-	rewind(pivot, true)
+	weiter(db)
 	var behind []string
-	for _, r := range sorted {
-		if r.id > pivot {
-			behind = append(behind, r.id)
-		}
+	for _, r := range sorted[rows/2-1:] {
+		behind = append(behind, r.id)
 	}
-	plaintextify(append(behind, canary)...)
+	setzeRohwert(t, db, "locker2", "secret", canary, []byte("plain-"+ownerOf(canary)[1:]))
 	db.Close()
 
 	// Wiederaufnahme: nur die Zeilen hinter dem Checkpoint werden umgezogen.
@@ -249,10 +223,13 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 	}
 	db.Close()
 
-	// Voller idempotenter Lauf ohne Checkpoint: die Kanarien-Zeile wird
-	// jetzt verschluesselt, schon gueltiger Ciphertext bleibt BYTE-GLEICH
-	// (kein Nonce-Wechsel — der Schritt schreibt Erledigtes nicht neu).
+	// Voller idempotenter Lauf ohne Checkpoint: gueltiger Ciphertext bleibt
+	// BYTE-GLEICH (kein Nonce-Wechsel — der Schritt schreibt Erledigtes nicht neu).
 	db = open()
+	cell := modelVon[Locker2](db).cell(SingleTenant, canary)
+	enc, err := encryptValue(StaticKey(testKey(5)), []byte("plain-"+ownerOf(canary)[1:]), cell, "secret")
+	mussOk(t, err)
+	setzeRohwert(t, db, "locker2", "secret", canary, enc)
 	before := map[string][]byte{}
 	{
 		rowsQ, err := db.q().QueryContext(bg, `SELECT "id", "secret" FROM "locker2"`)
@@ -269,7 +246,7 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 		}
 		rowsQ.Close()
 	}
-	rewind("", false)
+	zuruecksetzen(t, db)
 	if err := db.Migrate(bg, MigrationPlan{BatchSize: 5}); err != nil {
 		t.Fatalf("Migrate (Idempotenz): %v", err)
 	}
@@ -283,14 +260,11 @@ func TestEncryptFieldsResumeAndIdempotence(t *testing.T) {
 		}
 	}
 	for id, prev := range before {
-		if id == canary {
-			continue
-		}
 		var s []byte
 		if err := db.q().QueryRowContext(bg, `SELECT "secret" FROM "locker2" WHERE "id" = ?`, id).Scan(&s); err != nil {
 			t.Fatal(err)
 		}
-		if prev[0] == cipherBound && !bytes.Equal(prev, s) {
+		if !bytes.Equal(prev, s) {
 			t.Fatalf("Zeile %s wurde neu verschluesselt, obwohl schon Ciphertext vorlag", id)
 		}
 	}
