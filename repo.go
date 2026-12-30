@@ -181,6 +181,9 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 		args = append(args, tenant.String())
 	}
 	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
+	if r.h.db().locksRef(f) {
+		refSQL += forKeyShare
+	}
 	var one int
 	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
@@ -191,11 +194,36 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	return nil
 }
 
+// forKeyShare hält das Ziel gegen Löschen fest, nicht gegen Änderungen.
+const forKeyShare = " FOR KEY SHARE"
+
+// locksRef: Auf ein partitioniertes Ziel gibt es keinen nativen Fremdschlüssel.
+// Dort hält nur eine Zeilensperre das Ziel bis zum Schreiben fest.
+func (d *DB) locksRef(f *field) bool {
+	return f.ref != nil && f.ref.kind == kindCRUD && d.partModel(f.ref)
+}
+
+// holdingRefs führt write in einer Transaktion aus, wenn dabei Ziele zu sperren sind.
+func (r *repo[T]) holdingRefs(ctx context.Context, rv reflect.Value, fields []*field, write func(*repo[T]) error) error {
+	d := r.h.db()
+	locks := slices.ContainsFunc(fields, func(f *field) bool { return d.locksRef(f) && !rv.FieldByIndex(f.index).IsZero() })
+	if r.h.inTx() || !locks {
+		return write(r)
+	}
+	return d.Tx(ctx, func(tx Tx) error { return write(&repo[T]{h: tx, m: r.m}) })
+}
+
 func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 	tenant, geo, err := r.scope(ctx)
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.insert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error {
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
 	if err != nil {
 		return err
@@ -332,6 +360,12 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.updateFields, func(r *repo[T]) error {
+		return r.update(ctx, e, tenant)
+	})
+}
+
+func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 	rv := reflect.ValueOf(e).Elem()
 	pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID)
 	if pk.IsZero() {
@@ -488,11 +522,17 @@ func (r *repo[T]) existingValues(vals []any, blank []*field) ([]any, error) {
 	return out, nil
 }
 
-func (r *repo[T]) Upsert(ctx context.Context, e *T) (err error) {
+func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	tenant, geo, err := r.scope(ctx)
 	if err != nil {
 		return err
 	}
+	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.upsert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err error) {
 	rv := reflect.ValueOf(e).Elem()
 	blank := r.blankOnInsert(rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
@@ -580,46 +620,50 @@ func (r *repo[T]) Delete(ctx context.Context, id ID) error {
 		return err
 	}
 	d := r.h.db()
+	if !r.m.sealedRefs && !(d.geoEngine(r.m) && len(r.m.referencedBy) > 0) {
+		return r.deleteOne(ctx, r.h, id, tenant)
+	}
+	return allOrNothing(ctx, r.h, func(h Handle) error {
+		// Nur was der Aufruf wirklich löscht, darf Verweise verlieren. Die Sperre
+		// hält bis zum Ende neue Verweise fern.
+		where, args := d.pkScope(ctx, r.m, id.String(), tenant)
+		locked, err := d.lockRows(ctx, h, r.m, where, args)
+		if err != nil {
+			return err
+		}
+		if len(locked) == 0 {
+			return ErrNotFound
+		}
+		return r.deleteOne(ctx, h, id, tenant)
+	})
+}
+
+// deleteOne löscht eine Zeile samt den ondelete-Regeln, die ORM++ selbst durchsetzt.
+func (r *repo[T]) deleteOne(ctx context.Context, h Handle, id ID, tenant ID) error {
+	d := r.h.db()
 	args := []any{id.String()}
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
 	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
-	del := func(h Handle) error {
-		ids := []string{id.String()}
-		if r.m.sealedRefs {
-			// Nur was der Aufruf wirklich löscht, darf Verweise verlieren.
-			where, whereArgs := d.pkScope(ctx, r.m, id.String(), tenant)
-			locked, err := d.lockRows(ctx, h, r.m, where, whereArgs)
-			if err != nil {
-				return err
-			}
-			if len(locked) == 0 {
-				return ErrNotFound
-			}
-		}
-		// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
-		if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+	ids := []string{id.String()}
+	// Der FK verhindert es auch; die Vorprüfung nennt das verweisende Feld.
+	if err := d.checkRestrict(ctx, h, r.m, ids, tenant); err != nil {
+		return err
+	}
+	if r.m.sealedRefs {
+		if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
 			return err
 		}
-		if r.m.sealedRefs {
-			if err := d.releaseSealedRefs(ctx, h, r.m, ids, tenant); err != nil {
-				return err
-			}
-		}
-		res, err := h.q().ExecContext(ctx, deleteSQL, args...)
-		if err != nil {
-			return constraintErr(err, ErrReferenceInUse)
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 	}
-	if r.m.sealedRefs || d.geoEngine(r.m) && len(r.m.referencedBy) > 0 {
-		return allOrNothing(ctx, r.h, del)
+	res, err := h.q().ExecContext(ctx, deleteSQL, args...)
+	if err != nil {
+		return constraintErr(err, ErrReferenceInUse)
 	}
-	return del(r.h)
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return d.emulateOnDelete(ctx, h, r.m, ids, tenant)
 }
 
 // idChunk begrenzt die Platzhalter je Anweisung (SQLite 32766, PG 65535).
@@ -715,7 +759,7 @@ func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []stri
 func (d *DB) cascadeChildren(ctx context.Context, h Handle, by *model, f *field, in string, args []any, tenant ID) error {
 	query, scoped := d.scopeToHome(ctx, by, fmt.Sprintf(
 		"SELECT %q FROM %q WHERE %q", by.pkColumn(), by.table, f.column)+in, args)
-	children, err := queryStrings(ctx, h.q(), query, scoped)
+	children, err := queryStrings(ctx, h.q(), query+d.dial.forUpdate(), scoped)
 	if err != nil || len(children) == 0 {
 		return err
 	}

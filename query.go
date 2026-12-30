@@ -575,9 +575,16 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 			return 0, fmt.Errorf("orm: %s: unbekanntes Feld %q in UpdateSet", q.r.m.name, s.field)
 		}
 	}
-	return q.checked(where, args, func(q *queryBuilder[T]) (int64, error) {
+	change := func(q *queryBuilder[T]) (int64, error) {
 		return q.updateSet(fields, sets, where, args)
-	})
+	}
+	for i, f := range fields {
+		// Ziele ohne Fremdschlüssel bleiben bis zum Schreiben gesperrt.
+		if q.r.h.db().locksRef(f) && sets[i].value != nil {
+			return q.inTx(func(q *queryBuilder[T]) (int64, error) { return q.checked(where, args, change) })
+		}
+	}
+	return q.checked(where, args, change)
 }
 
 // checked führt eine Massenänderung aus. Filtert sie nach Suchfeldern, liest und

@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -109,5 +110,100 @@ func TestQueryDeletePrueftDenFilterNachDerSperre(t *testing.T) {
 	}
 	if _, err := Repo[SperrAkte](db).Get(ctx, akte.ID); err != nil {
 		t.Fatalf("Akte: %v", err)
+	}
+}
+
+// Ein Verweis, der gerade entsteht, hält das Löschen seines Ziels auf.
+func TestNeuerVerweisHaeltDasLoeschenAuf(t *testing.T) {
+	t.Parallel()
+	for name, schreiben := range map[string]func(tx Tx, ctx context.Context, akte ID, leer *SperrBlatt) error{
+		"Insert": func(tx Tx, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](tx).Insert(ctx, &SperrBlatt{Akte: &akte})
+		},
+		"InsertMany": func(tx Tx, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](tx).InsertMany(ctx, []*SperrBlatt{{Akte: &akte}})
+		},
+		"Update": func(tx Tx, ctx context.Context, akte ID, b *SperrBlatt) error {
+			b.Akte = &akte
+			return Repo[SperrBlatt](tx).Update(ctx, b)
+		},
+		"Upsert": func(tx Tx, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](tx).Upsert(ctx, &SperrBlatt{Akte: &akte})
+		},
+		"UpdateSet": func(tx Tx, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			_, err := Query[SperrBlatt](tx, ctx).UpdateSet(Set("Akte", akte))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db, ctx, akte := sperrDB(t)
+			leer := &SperrBlatt{}
+			mussOk(t, Repo[SperrBlatt](db).Insert(ctx, leer))
+			err := nebenOffenerTx(t, db, ctx,
+				func(tx Tx) error { return schreiben(tx, ctx, akte.ID, leer) },
+				func() error { return Repo[SperrAkte](db).Delete(ctx, akte.ID) })
+			if !errors.Is(err, ErrReferenceInUse) {
+				t.Fatalf("Delete: %v", err)
+			}
+		})
+	}
+}
+
+// Wer auf ein Ziel verweist, das gerade gelöscht wird, geht leer aus. Das gilt
+// auch ohne Tx der Anwendung.
+func TestVerweisWartetAufDasLoeschen(t *testing.T) {
+	t.Parallel()
+	for name, schreiben := range map[string]func(db *DB, ctx context.Context, akte ID, leer *SperrBlatt) error{
+		"Insert": func(db *DB, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](db).Insert(ctx, &SperrBlatt{Akte: &akte})
+		},
+		"InsertMany": func(db *DB, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](db).InsertMany(ctx, []*SperrBlatt{{Akte: &akte}})
+		},
+		"Update": func(db *DB, ctx context.Context, akte ID, b *SperrBlatt) error {
+			b.Akte = &akte
+			return Repo[SperrBlatt](db).Update(ctx, b)
+		},
+		"Upsert": func(db *DB, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			return Repo[SperrBlatt](db).Upsert(ctx, &SperrBlatt{Akte: &akte})
+		},
+		"UpdateSet": func(db *DB, ctx context.Context, akte ID, _ *SperrBlatt) error {
+			_, err := Query[SperrBlatt](db, ctx).UpdateSet(Set("Akte", akte))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db, ctx, akte := sperrDB(t)
+			leer := &SperrBlatt{}
+			mussOk(t, Repo[SperrBlatt](db).Insert(ctx, leer))
+			err := nebenOffenerTx(t, db, ctx,
+				func(tx Tx) error { return Repo[SperrAkte](tx).Delete(ctx, akte.ID) },
+				func() error { return schreiben(db, ctx, akte.ID, leer) })
+			if !errors.Is(err, ErrInvalidReference) {
+				t.Fatalf("Schreiben: %v", err)
+			}
+			if n, err := Query[SperrBlatt](db, ctx).Where(NotNull("Akte")).Count(); err != nil || n != 0 {
+				t.Fatalf("verwaist: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// Auch die von der Kaskade erfassten Kinder sind gesperrt, bevor geprüft wird.
+func TestKaskadeWartetAufNeueVerweise(t *testing.T) {
+	t.Parallel()
+	db, ctx, akte := sperrDB(t)
+	anhang := &SperrAnhang{Akte: akte.ID}
+	mussOk(t, Repo[SperrAnhang](db).Insert(ctx, anhang))
+	err := nebenOffenerTx(t, db, ctx,
+		func(tx Tx) error { return Repo[SperrVermerk](tx).Insert(ctx, &SperrVermerk{Anhang: anhang.ID}) },
+		func() error { return Repo[SperrAkte](db).Delete(ctx, akte.ID) })
+	if !errors.Is(err, ErrReferenceInUse) {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := Repo[SperrAnhang](db).Get(ctx, anhang.ID); err != nil {
+		t.Fatalf("Anhang: %v", err)
 	}
 }

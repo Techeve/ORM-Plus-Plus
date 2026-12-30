@@ -102,6 +102,9 @@ func (r *repo[T]) checkOpenRefs(ctx context.Context, tenant ID) error {
 				args = append(args, tenant.String())
 			}
 			query, args = d.scopeToHome(ctx, f.ref, query, args)
+			if d.locksRef(f) {
+				query += forKeyShare
+			}
 			part, err := queryStrings(ctx, readQ(r.h), query, args)
 			if err != nil {
 				return err
