@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -108,4 +109,79 @@ func lookupQueryValue(d *DB, m *model, f *field, v any) (any, error) {
 		return nil, fmt.Errorf("orm: %s.%s: lookup-Vergleich braucht einen string, nicht %T", m.name, f.name, v)
 	}
 	return lookupHash(d.opts.keys, s)
+}
+
+// lookupProbe sind die in einer Abfrage gesuchten Werte eines Suchfelds.
+type lookupProbe struct {
+	f    *field
+	want map[string]string // Index-Wert → normalisierter Suchwert
+}
+
+// lookupProbes sammelt die gesuchten Werte aller Bedingungen, gleich wie sie verknüpft sind.
+func lookupProbes(d *DB, m *model, conds []Cond) ([]*lookupProbe, error) {
+	var probes []*lookupProbe
+	var walk func(c Cond) error
+	walk = func(c Cond) error {
+		for _, child := range c.children {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		f := m.fieldByName(c.field)
+		if f == nil || !f.lookup || c.op != "cmp" && c.op != "in" {
+			return nil
+		}
+		at := slices.IndexFunc(probes, func(p *lookupProbe) bool { return p.f == f })
+		if at < 0 {
+			at, probes = len(probes), append(probes, &lookupProbe{f: f, want: map[string]string{}})
+		}
+		values := c.values
+		if c.op == "cmp" {
+			values = []any{c.value}
+		}
+		return probes[at].add(d, values)
+	}
+	for _, c := range conds {
+		if err := walk(c); err != nil {
+			return nil, err
+		}
+	}
+	return probes, nil
+}
+
+func (p *lookupProbe) add(d *DB, values []any) error {
+	for _, v := range values {
+		text, _ := lookupText(v)
+		index, err := lookupHash(d.opts.keys, text)
+		if err != nil {
+			return err
+		}
+		if raw, ok := index.([]byte); ok {
+			p.want[string(raw)] = normalizeLookup(text)
+		}
+	}
+	return nil
+}
+
+// sought meldet, ob index für einen der gesuchten Werte steht.
+func (p *lookupProbe) sought(index any) bool {
+	raw, _ := rawBytes(index)
+	_, ok := p.want[string(raw)]
+	return ok
+}
+
+// fits: Trägt die Zeile den Index eines gesuchten Werts, muss ihr Klartext dieser
+// Wert sein. Alte Indizes nach einem Schlüsselwechsel stehen für keinen.
+func (p *lookupProbe) fits(rv reflect.Value, index any) bool {
+	if !p.sought(index) {
+		return true
+	}
+	raw, _ := rawBytes(index)
+	have := reflect.Indirect(rv.FieldByIndex(p.f.index))
+	return have.IsValid() && normalizeLookup(have.String()) == p.want[string(raw)]
+}
+
+// lookupMismatch: Der Suchindex ist nicht an seine Zeile gebunden, der Wert schon.
+func lookupMismatch(m *model, id string) error {
+	return fmt.Errorf("orm: %s (%s): Suchindex passt nicht zum verschlüsselten Wert — Zeile wurde außerhalb von ORM++ verändert", m.name, id)
 }

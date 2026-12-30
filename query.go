@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"iter"
 	"reflect"
@@ -351,76 +352,6 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 	}
 }
 
-// checkLookups gleicht einen Treffer mit den gesuchten Werten ab: der
-// Suchindex ist nicht an seine Zeile gebunden, der entschlüsselte Wert schon.
-func (q *queryBuilder[T]) checkLookups(e *T) error {
-	if len(q.r.m.lookups) == 0 {
-		return nil
-	}
-	rv := reflect.ValueOf(e).Elem()
-	for _, c := range q.conds {
-		if q.lookupMatch(c, rv) == matchNo {
-			return fmt.Errorf("orm: %s (%s): Suchindex passt nicht zum verschlüsselten Wert — Zeile wurde außerhalb von ORM++ verändert",
-				q.r.m.name, rv.FieldByIndex(q.r.m.pk.index).Interface())
-		}
-	}
-	return nil
-}
-
-type match int
-
-const (
-	matchUnknown match = iota
-	matchYes
-	matchNo
-)
-
-// lookupMatch wertet nur aus, was sich sicher sagen lässt: positive
-// Gleichheit. Ne und IsNull treffen nach einer Schlüsselrotation auch Zeilen,
-// deren Index noch der alte ist.
-func (q *queryBuilder[T]) lookupMatch(c Cond, rv reflect.Value) match {
-	switch c.op {
-	case "and", "or":
-		stop, result := matchNo, matchYes
-		if c.op == "or" {
-			stop, result = matchYes, matchNo
-		}
-		for _, ch := range c.children {
-			switch q.lookupMatch(ch, rv) {
-			case stop:
-				return stop
-			case matchUnknown:
-				result = matchUnknown
-			}
-		}
-		if len(c.children) == 0 {
-			return matchUnknown
-		}
-		return result
-	case "cmp", "in":
-		f := q.r.m.fieldByName(c.field)
-		if f == nil || !f.lookup || c.op == "cmp" && c.cmp != "=" {
-			return matchUnknown
-		}
-		wanted := c.values
-		if c.op == "cmp" {
-			wanted = []any{c.value}
-		}
-		have := reflect.Indirect(rv.FieldByIndex(f.index))
-		for _, w := range wanted {
-			s, _ := w.(string)
-			if normalizeLookup(s) == "" {
-				return matchUnknown // sucht leere Felder über IS NULL
-			}
-			if have.IsValid() && normalizeLookup(have.String()) == normalizeLookup(s) {
-				return matchYes
-			}
-		}
-		return matchNo
-	}
-	return matchUnknown
-}
-
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).
 func encodeQueryValue(f *field, v any) (any, error) {
 	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer {
@@ -450,50 +381,26 @@ func encodeQueryValue(f *field, v any) (any, error) {
 }
 
 func (q *queryBuilder[T]) All() ([]*T, error) {
-	where, args, tail, err := q.build()
-	if err != nil {
-		return nil, err
-	}
-	query := fmt.Sprintf("SELECT %s FROM %q", selectList(q.r.m), q.r.m.table) + where + tail
-	rows, err := readQ(q.r.h).QueryContext(q.ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	tenant, _ := tenantFrom(q.ctx)
-	list, err := scanModelRows[T](q.r.h, q.r.m, tenant, rows)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range list {
-		if err := q.checkLookups(e); err != nil {
+	var list []*T
+	for e, err := range q.Iter() {
+		if err != nil {
 			return nil, err
 		}
+		list = append(list, e)
 	}
 	return list, nil
 }
 
 func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 	return func(yield func(*T, error) bool) {
-		where, args, tail, err := q.build()
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		query := fmt.Sprintf("SELECT %s FROM %q", selectList(q.r.m), q.r.m.table) + where + tail
-		rows, err := readQ(q.r.h).QueryContext(q.ctx, query, args...)
+		rows, read, err := q.open()
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		defer rows.Close()
-		tenant, _ := tenantFrom(q.ctx)
 		for rows.Next() {
-			e, err := scanModelRow[T](q.r.h, q.r.m, tenant, rows)
-			if err == nil {
-				if err = q.checkLookups(e); err != nil {
-					e = nil
-				}
-			}
+			e, err := read(rows)
 			if !yield(e, err) || err != nil {
 				return
 			}
@@ -502,6 +409,102 @@ func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
 			yield(nil, err)
 		}
 	}
+}
+
+// open startet die Lese-Abfrage. Zu gesuchten Suchfeldern liest sie die
+// Index-Spalten mit und gleicht jede Zeile damit ab.
+func (q *queryBuilder[T]) open() (*sql.Rows, func(*sql.Rows) (*T, error), error) {
+	where, args, tail, err := q.build()
+	if err != nil {
+		return nil, nil, err
+	}
+	m := q.r.m
+	probes, err := lookupProbes(q.r.h.db(), m, q.conds)
+	if err != nil {
+		return nil, nil, err
+	}
+	cols := selectList(m)
+	for _, p := range probes {
+		cols += ", " + strconv.Quote(p.f.lookupColumn())
+	}
+	rows, err := readQ(q.r.h).QueryContext(q.ctx, fmt.Sprintf("SELECT %s FROM %q", cols, m.table)+where+tail, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rows, q.rowReader(probes), nil
+}
+
+func (q *queryBuilder[T]) rowReader(probes []*lookupProbe) func(*sql.Rows) (*T, error) {
+	m := q.r.m
+	tenant, _ := tenantFrom(q.ctx)
+	width := m.selectWidth()
+	raws := make([]any, width+len(probes))
+	ptrs := make([]any, len(raws))
+	for i := range raws {
+		ptrs[i] = &raws[i]
+	}
+	return func(rows *sql.Rows) (*T, error) {
+		e, err := scanModelRowInto[T](q.r.h, m, tenant, rows, raws[:width], ptrs)
+		if err != nil {
+			return nil, err
+		}
+		for i, p := range probes {
+			if rv := reflect.ValueOf(e).Elem(); !p.fits(rv, raws[width+i]) {
+				return nil, lookupMismatch(m, fmt.Sprint(rv.FieldByIndex(m.pk.index).Interface()))
+			}
+		}
+		return e, nil
+	}
+}
+
+// checkHits liest die Treffer einer Massenänderung gesperrt und gleicht sie ab wie beim Lesen.
+func (q *queryBuilder[T]) checkHits(probes []*lookupProbe, where string, args []any) error {
+	d, m := q.r.h.db(), q.r.m
+	cols := []string{m.pk.column}
+	for _, p := range probes {
+		cols = append(cols, p.f.column, p.f.lookupColumn())
+	}
+	query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + d.dial.forUpdate()
+	rows, err := q.r.h.q().QueryContext(q.ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	raws := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range raws {
+		ptrs[i] = &raws[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		if err := q.checkHit(probes, raws); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// checkHit prüft eine Zeile aus checkHits: Primärschlüssel, dann je Suche Wert und Index.
+func (q *queryBuilder[T]) checkHit(probes []*lookupProbe, raws []any) error {
+	d, m := q.r.h.db(), q.r.m
+	tenant, _ := tenantFrom(q.ctx)
+	id, _ := rawString(raws[0])
+	rv := reflect.ValueOf(new(T)).Elem()
+	for i, p := range probes {
+		value, index := raws[1+2*i], raws[2+2*i]
+		if !p.sought(index) {
+			continue
+		}
+		if err := decodeField(d, p.f, m.cell(tenant, id), rv.FieldByIndex(p.f.index), value); err != nil {
+			return err
+		}
+		if !p.fits(rv, index) {
+			return lookupMismatch(m, id)
+		}
+	}
+	return nil
 }
 
 func (q *queryBuilder[T]) First() (*T, error) {
@@ -567,22 +570,59 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 		return 0, err
 	}
 	fields := make([]*field, len(sets))
-	encrypted := false
 	for i, s := range sets {
-		f := q.r.m.fieldByName(s.field)
-		if f == nil {
+		if fields[i] = q.r.m.fieldByName(s.field); fields[i] == nil {
 			return 0, fmt.Errorf("orm: %s: unbekanntes Feld %q in UpdateSet", q.r.m.name, s.field)
 		}
-		fields[i] = f
-		encrypted = encrypted || f.encrypted
 	}
+	return q.checked(where, args, func(q *queryBuilder[T]) (int64, error) {
+		return q.updateSet(fields, sets, where, args)
+	})
+}
+
+// checked führt eine Massenänderung aus. Filtert sie nach Suchfeldern, liest und
+// prüft sie ihre Treffer vorher, in derselben Transaktion.
+func (q *queryBuilder[T]) checked(where string, args []any, change func(*queryBuilder[T]) (int64, error)) (int64, error) {
+	probes, err := lookupProbes(q.r.h.db(), q.r.m, q.conds)
+	if err != nil {
+		return 0, err
+	}
+	if len(probes) == 0 {
+		return change(q)
+	}
+	return q.inTx(func(q *queryBuilder[T]) (int64, error) {
+		if err := q.checkHits(probes, where, args); err != nil {
+			return 0, err
+		}
+		return change(q)
+	})
+}
+
+// inTx führt change auf der laufenden oder einer eigenen Transaktion aus.
+func (q *queryBuilder[T]) inTx(change func(*queryBuilder[T]) (int64, error)) (n int64, err error) {
+	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
+		bound := *q
+		bound.r = &repo[T]{h: h, m: q.r.m}
+		n, err = change(&bound)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where string, args []any) (int64, error) {
 	// Geprüft wird jede Zuweisung einmal und auch dann, wenn keine Zeile passt.
 	tenant, _ := tenantFrom(q.ctx)
 	parts := make([]setPart, len(sets))
+	encrypted := false
 	for i, f := range fields {
+		var err error
 		if parts[i], err = q.assignment(f, q.r.m.cell(tenant, NewID().String()), sets[i].value); err != nil {
 			return 0, err
 		}
+		encrypted = encrypted || f.encrypted
 	}
 	for _, f := range q.r.m.updateFields {
 		switch {
@@ -593,18 +633,22 @@ func (q *queryBuilder[T]) UpdateSet(sets ...Assignment) (int64, error) {
 			parts = append(parts, setPart{columns: []string{f.column}, values: []any{nowUTC().Format(timeFormat)}})
 		}
 	}
-	if q.r.m.opts.verified {
+	switch {
+	case q.r.m.opts.verified:
 		return q.updateSealed(parts, fields, sets, where, args)
+	case encrypted:
+		return q.updateEncrypted(parts, fields, sets, where, args)
 	}
-	if !encrypted {
-		return q.execSet(q.r.h, parts, where, args)
-	}
+	return q.execSet(q.r.h, parts, where, args)
+}
 
-	// Ciphertext gehört zu genau einer Zeile, also bekommt jede ihren eigenen.
+// updateEncrypted schreibt zeilenweise: Ciphertext gehört zu genau einer Zeile.
+func (q *queryBuilder[T]) updateEncrypted(parts []setPart, fields []*field, sets []Assignment, where string, args []any) (int64, error) {
+	tenant, _ := tenantFrom(q.ctx)
 	pk := q.r.m.pk.column
 	ids := fmt.Sprintf("SELECT %q FROM %q%s ORDER BY %q", pk, q.r.m.table, where, pk) + q.r.h.db().dial.forUpdate()
 	var total int64
-	err = inTransaction(q.ctx, q.r.h, func(h Handle) error {
+	err := inTransaction(q.ctx, q.r.h, func(h Handle) error {
 		return atomically(q.ctx, h, func() error {
 			total = 0
 			rows, err := queryStrings(q.ctx, h.q(), ids, args)
@@ -737,6 +781,12 @@ func (q *queryBuilder[T]) Delete() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return q.checked(where, args, func(q *queryBuilder[T]) (int64, error) {
+		return q.deleteWhere(where, args)
+	})
+}
+
+func (q *queryBuilder[T]) deleteWhere(where string, args []any) (int64, error) {
 	d, m := q.r.h.db(), q.r.m
 	if m.sealedRefs || d.geoEngine(m) && len(m.referencedBy) > 0 {
 		return q.deleteWithRefs(where, args)

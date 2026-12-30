@@ -65,3 +65,110 @@ func TestSuchfeldVergleichMitNil(t *testing.T) {
 		}
 	}
 }
+
+// vertauschterIndex legt "a" und "b" an und setzt an "b" den Suchindex von "a".
+func vertauschterIndex(t *testing.T) (*DB, context.Context) {
+	t.Helper()
+	db, ctx := kontaktDB(t, newTestStore(t), StaticKey(testKey(1)))
+	a := &Kontakt{Name: "a", Email: "a@example.org"}
+	b := &Kontakt{Name: "b", Email: "b@example.org"}
+	mussOk(t, Repo[Kontakt](db).Insert(ctx, a))
+	mussOk(t, Repo[Kontakt](db).Insert(ctx, b))
+	mustExec(t, db, `UPDATE "kontakt" SET "email_lookup" = (SELECT "email_lookup" FROM "kontakt" WHERE "id" = ?) WHERE "id" = ?`,
+		a.ID.String(), b.ID.String())
+	return db, ctx
+}
+
+// Ein Treffer über einen unpassenden Suchindex gilt nie, egal wie die Bedingung verknüpft ist.
+func TestSuchindexWirdInJederVerknuepfungGeprueft(t *testing.T) {
+	t.Parallel()
+	db, ctx := vertauschterIndex(t)
+	passt := Eq("Email", "a@example.org")
+
+	for name, c := range map[string]Cond{
+		"Eq":          passt,
+		"Or":          Or(passt, Eq("Name", "niemand")),
+		"Or in And":   And(NotNull("ID"), Or(Eq("Name", "niemand"), passt)),
+		"Not Not":     Not(Not(passt)),
+		"Not Ne":      Not(Ne("Email", "a@example.org")),
+		"In mit leer": In("Email", "", "a@example.org"),
+		"In mit nil":  In("Email", nil, "a@example.org"),
+	} {
+		q := func() QueryBuilder[Kontakt] { return Query[Kontakt](db, ctx).Where(c) }
+		if _, err := q().All(); err == nil {
+			t.Errorf("%s All: kein Fehler", name)
+		}
+		var errIter error
+		for _, err := range q().Iter() {
+			errIter = err
+		}
+		if errIter == nil {
+			t.Errorf("%s Iter: kein Fehler", name)
+		}
+		if _, err := q().UpdateSet(Set("Name", "neu")); err == nil {
+			t.Errorf("%s UpdateSet: kein Fehler", name)
+		}
+		if _, err := q().Delete(); err == nil {
+			t.Errorf("%s Delete: kein Fehler", name)
+		}
+		err := db.Tx(ctx, func(tx Tx) error {
+			if _, err := Query[Kontakt](tx, ctx).Where(c).Delete(); err == nil {
+				t.Errorf("%s Delete in Tx: kein Fehler", name)
+			}
+			return nil
+		})
+		mussOk(t, err)
+	}
+	if got := kontaktNamen(t, db, ctx, Eq("Email", "b@example.org")); got != nil {
+		t.Errorf("Index von b: %q", got)
+	}
+	if n, err := Query[Kontakt](db, ctx).Where(In("Name", "a", "b")).Count(); err != nil || n != 2 {
+		t.Errorf("Zeilen mit altem Namen: %d %v", n, err)
+	}
+}
+
+func TestSuchindexAenderungMitPassendemWert(t *testing.T) {
+	t.Parallel()
+	db, ctx := kontaktDB(t, newTestStore(t), StaticKey(testKey(1)))
+	for _, n := range []string{"a", "b", "c"} {
+		mussOk(t, Repo[Kontakt](db).Insert(ctx, &Kontakt{Name: n, Email: n + "@example.org"}))
+	}
+	c := Or(Eq("Email", "a@example.org"), Eq("Name", "b"))
+	if got := kontaktNamen(t, db, ctx, c); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("Or: %q", got)
+	}
+	if n, err := Query[Kontakt](db, ctx).Where(c).UpdateSet(Set("Email", "neu@example.org")); err != nil || n != 2 {
+		t.Fatalf("UpdateSet: %d %v", n, err)
+	}
+	if n, err := Query[Kontakt](db, ctx).Where(Eq("Email", "neu@example.org")).Delete(); err != nil || n != 2 {
+		t.Fatalf("Delete: %d %v", n, err)
+	}
+}
+
+// Nach einem Schlüsselwechsel erreicht man alte Zeilen nur noch ohne ihren Index.
+func TestSuchindexNachSchluesselwechsel(t *testing.T) {
+	t.Parallel()
+	keys := map[string][]byte{"k1": testKey(1), "k2": testKey(2)}
+	store := newTestStore(t)
+	alt, ctx := kontaktDB(t, store, rotatingKeys{current: "k1", keys: keys})
+	mussOk(t, Repo[Kontakt](alt).Insert(ctx, &Kontakt{Name: "a", Email: "a@example.org"}))
+	alt.Close()
+	db, ctx := kontaktDB(t, store, rotatingKeys{current: "k2", keys: keys})
+
+	for name, c := range map[string]Cond{
+		"Ne":      Ne("Email", "a@example.org"),
+		"Not Eq":  Not(Eq("Email", "a@example.org")),
+		"Not In":  Not(In("Email", "a@example.org", "b@example.org")),
+		"Or Name": Or(Eq("Email", "a@example.org"), Eq("Name", "a")),
+	} {
+		if got := kontaktNamen(t, db, ctx, c); !slices.Equal(got, []string{"a"}) {
+			t.Errorf("%s: %q", name, got)
+		}
+		if n, err := Query[Kontakt](db, ctx).Where(c).UpdateSet(Set("Name", "a")); err != nil || n != 1 {
+			t.Errorf("%s UpdateSet: %d %v", name, n, err)
+		}
+	}
+	if n, err := Query[Kontakt](db, ctx).Where(Ne("Email", "a@example.org")).Delete(); err != nil || n != 1 {
+		t.Errorf("Delete: %d %v", n, err)
+	}
+}
