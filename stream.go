@@ -10,12 +10,19 @@ import (
 // --- Live-Hub (Watch) ---
 
 type watcher struct {
-	m  *model
-	ch chan CloudEvent
+	m      *model
+	tenant ID     // TenantFree: leer
+	home   string // "" = alle Regionen
+	ch     chan CloudEvent
 }
 
-func (d *DB) subscribe(m *model) *watcher {
-	w := &watcher{m: m, ch: make(chan CloudEvent, 256)}
+// wants filtert vor dem Puffer: Fremde Events sollen ihn nicht füllen.
+func (w *watcher) wants(m *model, ce CloudEvent) bool {
+	return w.m == m && (!m.tenanted() || ce.Tenant == w.tenant) && (w.home == "" || ce.Geo == w.home)
+}
+
+func (d *DB) subscribe(m *model, tenant ID, home string) *watcher {
+	w := &watcher{m: m, tenant: tenant, home: home, ch: make(chan CloudEvent, 256)}
 	d.watchMu.Lock()
 	d.watchers[w] = struct{}{}
 	d.watchMu.Unlock()
@@ -41,13 +48,13 @@ func (d *DB) hasWatchers(m *model) bool {
 	return false
 }
 
-// publish verteilt ein committetes Event an alle Watcher des Models.
+// publish verteilt ein committetes Event an die Watcher, die es sehen dürfen.
 // Flüchtig: volle Empfänger verlieren Events (Verlässlichkeit kommt aus OnEvent).
 func (d *DB) publish(m *model, ce CloudEvent) {
 	d.watchMu.Lock()
 	defer d.watchMu.Unlock()
 	for w := range d.watchers {
-		if w.m != m {
+		if !w.wants(m, ce) {
 			continue
 		}
 		select {
@@ -156,8 +163,7 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 	for _, o := range opts {
 		o(&so)
 	}
-	home := d.homeGeoOr(ctx, m)
-	w := d.subscribe(m)
+	w := d.subscribe(m, tenant, d.homeGeoOr(ctx, m))
 	go func() {
 		defer close(out)
 		defer d.unsubscribe(w)
@@ -181,12 +187,6 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 			case <-ctx.Done():
 				return
 			case ce := <-w.ch:
-				if m.tenanted() && ce.Tenant != tenant {
-					continue
-				}
-				if home != "" && ce.Geo != home {
-					continue
-				}
 				// Nur gegen die Wiedergabe abgleichen: gleichzeitige Appends
 				// melden sich nicht unbedingt in der Reihenfolge ihrer Sequenz.
 				if ce.Sequence <= delivered[ce.Geo] {
