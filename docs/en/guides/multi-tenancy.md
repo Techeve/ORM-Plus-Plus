@@ -78,7 +78,7 @@ What you can rely on:
   for that: an `io.ReadSeeker` is rewound, any other stream goes encrypted into a
   file in `os.TempDir()` that is removed afterwards. An empty tenant is checked
   and written batch by batch.
-- **One at a time.** One import or `Purge` runs per tenant, else
+- **One at a time.** One import, `Purge` or `MoveTenant` runs per tenant, else
   `ErrTenantBusy`. If other instances are running, the import waits about 16.5 s
   before writing.
 - **No silent half state.** During the import the tenant sits at
@@ -87,8 +87,8 @@ What you can rely on:
   visibly incomplete. Running the import again discards the remains and reaches
   the correct end state. An `Archive` during the import stays in effect.
 - **References stay within the tenant.** If a target is missing altogether and no
-  foreign key points at it (event-sourced or geo-partitioned), the reference is
-  taken over as it was and reported as a warning in the log.
+  foreign key points at it (for instance event-sourced, geo-partitioned or a
+  reference field added later), the reference is taken over as it was and reported as a warning in the log.
 - **Reactors wait.** `OnEvent` receives the events only after the import. While
   it runs, the region's reactor waits. It skips the remains of an aborted
   import.

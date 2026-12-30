@@ -105,6 +105,16 @@ References may only point to records of the **same tenant** (exception: the
 target is `TenantFree` or `GeoGlobal` master data). `ondelete`:
 `restrict` (default) · `cascade` · `setnull` (pointer fields only).
 
+When a reference field is added to an existing table later, or its delete rule
+changes, ORM++ does not retrofit a foreign key but enforces the target check and
+the rule itself. Two limits: if the database still has the stricter `RESTRICT`,
+the result stays `ErrReferenceInUse`, and existing orphaned references are left
+as they are.
+
+For ES models a delete event triggers no `ondelete` rule. If the reference field
+itself sits in an ES model, `ondelete` changes its read model only, not the
+event log: a later event or a rebuild writes what the log says again.
+
 ## Field encryption
 
 See [Encryption](/en/guides/encryption/).

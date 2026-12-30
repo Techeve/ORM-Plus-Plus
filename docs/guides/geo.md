@@ -23,10 +23,13 @@ orm.Topology(db,
   braucht null Geo-Code.
 - **Region hinzufügen** = zusätzliche `orm.Region(...)`-Zeile + Rollout.
   Additiv, kein Sondermodus. `Migrate` gleicht die Partitionen bei **jedem**
-  Lauf gegen die Topologie ab, auch ohne neue Schema-Version.
+  Lauf gegen die Topologie ab, auch ohne neue Schema-Version. Zeilen der neuen
+  Region aus der DEFAULT-Partition ziehen mit um, auch nebenher geschriebene;
+  ein abgebrochener Lauf setzt fort.
 - **Region entfernen** = aus der Deklaration nehmen, ausrollen, dann
-  `db.RemoveRegion(ctx, name)`. Hält die Region noch Daten, schlägt der Aufruf
-  mit `ErrRegionHasData` fehl und nennt die Tabellen.
+  `db.RemoveRegion(ctx, name)`. Der Name muss registriert sein, sonst
+  `ErrRegionNotActive`. Hält die Region noch Daten, schlägt der Aufruf mit
+  `ErrRegionHasData` fehl und nennt die Tabellen.
 - Auf SQLite/Single-Region-Postgres kollabieren alle Regionen auf eine — die
   Deklaration bleibt gültig (Grundprinzip Verhaltensgleichheit).
 
@@ -37,7 +40,9 @@ Sobald eine Topologie deklariert ist, partitioniert ORM++ auf PG/YB
 ES-Read-Models, Event-Logs, Archive und Snapshots. Die API ändert sich dadurch
 nicht. Bestehende Installationen mit unpartitionierten
 Tabellen überführt `Migrate` selbsttätig (wiederaufnehmbar; den ersten
-`Migrate` nach dem Upgrade in eine ruhige Phase legen).
+`Migrate` nach dem Upgrade in eine ruhige Phase legen). Verletzen doppelte Werte
+dabei eine Eindeutigkeit, bricht `Migrate` ab und nennt Tabelle und Spalten; die
+Alt-Tabelle bleibt stehen, nach dem Bereinigen setzt der nächste Lauf fort.
 
 ### Zugriffe bleiben in der Heimatregion
 
@@ -134,10 +139,11 @@ Umbindung vorzutäuschen.
 Wechselt ein bisher geo-partitioniertes CRUD-Modell auf `orm.GeoGlobal()`,
 baut `Migrate` die Tabelle um: Indizes und Tabelle werden beiseite benannt
 (`<tabelle>_vorglobal`), die Tabelle entsteht unpartitioniert in der
-Standardplatzierung, die Zeilen werden kopiert (mit ihrem Geo-Etikett), die
-Alt-Tabelle fällt weg, und die Fremdschlüssel der Kindtabellen werden auf das
-nun unpartitionierte Ziel nachgezogen. Der Umbau ist wiederaufnehmbar; er läuft
-beim nächsten `Migrate` an der Marke weiter.
+Standardplatzierung, die Zeilen werden kopiert (mit ihrem Geo-Etikett), und die
+Alt-Tabelle fällt weg. Die Fremdschlüssel der Kindtabellen auf das nun
+unpartitionierte Ziel legt `Migrate` an, wo der Bestand sie erfüllt; sonst steht
+eine Warnung im Log, und ORM++ setzt die Löschregel selbst durch. Der Umbau ist
+wiederaufnehmbar; er läuft beim nächsten `Migrate` an der Marke weiter.
 
 Die Zeilen werden in Stapeln zu 5000 kopiert (nach Schlüsselbereich, jeder
 Stapel ein eigener kurzer Befehl). Ein `statement_timeout` in der DSN reißt die
@@ -179,11 +185,22 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
 - Umgezogene Events, auch archivierte, bekommen neue `seq`-Werte am Ende der
   Zielregion (die Geo-Sequenz ist pro Region monoton). Projektionen dort wenden
   sie als Nachzügler erneut an — at-least-once, idempotent.
-- `MoveTenant` läuft batchweise und ist idempotent: nach einem Abbruch setzt
-  ein erneuter Aufruf ihn fort.
+- `MoveTenant` läuft stapelweise und ist idempotent: nach einem Abbruch setzt
+  ein erneuter Aufruf ihn fort. Ein Stapel nimmt ganze Aggregate samt Archiv und
+  Snapshots mit.
+- Was während des Umzugs mit der alten Heimat entsteht, holt `MoveTenant` in
+  weiteren Durchgängen nach, höchstens fünf. Liegt dann noch etwas außerhalb der
+  Zielregion, liefert es `ErrRegionHasData`.
+- Solange für den Tenant ein Import, `Purge` oder anderer Umzug läuft, liefert
+  `MoveTenant` `ErrTenantBusy`.
+- Während eines offenen `ReplaceModel` liefert `MoveTenant`
+  `ErrMigrationPending`, auf Instanzen der neuen Version auch ein `SetGeo`, das
+  etwas verlegen müsste — erst `FinalizeMigration`.
 - Der Umzug läuft neben Workern und Appends. Den Heimat-Kontext (`WithGeo`)
   erst umstellen, wenn er zurück ist: Vorher findet ein Zugriff in der
-  Zielregion ein Aggregat noch nicht oder nur zum Teil.
+  Zielregion noch nicht verlegte Daten nicht. Was nach der Rückkehr noch mit der
+  alten Heimat geschrieben wird, bleibt dort liegen — Schreibzugriffe bis zum
+  Umstellen anhalten oder `MoveTenant` danach erneut aufrufen.
 
 ## Geo-Modi je Modell
 
@@ -208,6 +225,12 @@ vom Instanz-Geo. Eine EU-Instanz darf einen US-Datensatz schreiben; er landet
 korrekt in der US-Partition (mit Latenz). Lesen ist **lokal-bevorzugt**:
 existiert in der Region der lesenden Instanz eine Kopie, kommt sie von dort;
 sonst antwortet die Heimatregion.
+
+Nennt `WithGeo` eine Region, die nicht zur Topologie gehört, liefern Lese- wie
+Schreibzugriffe `ErrRegionNotActive`, auch bei `SingleTenant`, `TenantFree` und
+`GeoGlobal`; `Watch` schließt den Kanal. Ohne Topologie gibt es nur `local`:
+`Insert`, `InsertMany`, `Upsert`, `Append` und `Import` lehnen eine andere Region
+ab, alle übrigen Zugriffe beachten `WithGeo` nicht.
 
 **Geo-Pinning (ES):** Das Daten-Geo klebt ab dem ersten Event am Aggregat.
 `WithGeo` bestimmt die Heimatregion bei der Entstehung; Folge-Appends schreiben

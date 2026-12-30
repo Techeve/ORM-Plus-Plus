@@ -37,6 +37,10 @@ generation. Tenant and region are kept, and so is the ID unless the
 transformation sets one. `required`, `enum` and references (within the row's
 tenant) apply. An error in the backfill names table and primary key.
 
+Until `FinalizeMigration`, moves are blocked: `MoveTenant` and a `SetGeo` that
+would have to move something return `ErrMigrationPending`
+([Geo-partitioning](/en/guides/geo/#moving-to-another-region)).
+
 If the transformation sets its own ID, ORM++ remembers the mapping to the old
 row, so later updates and deletes hit the same row. A `version` value from the
 transformation applies only on creation.

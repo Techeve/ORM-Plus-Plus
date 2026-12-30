@@ -105,6 +105,17 @@ Referenzen dürfen nur auf Datensätze **desselben Tenants** zeigen (Ausnahme:
 Ziel ist `TenantFree` oder `GeoGlobal`-Stammdaten). `ondelete`:
 `restrict` (Default) · `cascade` · `setnull` (nur Pointer-Felder).
 
+Kommt ein Referenzfeld nachträglich zu einer bestehenden Tabelle oder ändert
+sich seine Löschregel, rüstet ORM++ keinen Fremdschlüssel nach, sondern setzt
+Zielprüfung und Regel selbst durch. Zwei Grenzen: Steht in der Datenbank noch
+das strengere `RESTRICT`, bleibt es bei `ErrReferenceInUse`, und vorhandene
+verwaiste Verweise bleiben liegen.
+
+Bei ES-Models löst ein Lösch-Ereignis keine `ondelete`-Regel aus. Liegt das
+Referenzfeld selbst in einem ES-Model, ändert `ondelete` nur dessen Read-Model,
+nicht das Event-Log: Ein späteres Ereignis oder ein Rebuild schreibt wieder, was
+im Log steht.
+
 ## Feld-Verschlüsselung
 
 Siehe [Verschlüsselung](/guides/encryption/).

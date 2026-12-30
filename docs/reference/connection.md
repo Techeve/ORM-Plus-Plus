@@ -16,6 +16,10 @@ registriert die Instanz im Instanzregister (mit Heartbeat) und lädt das
 Typ-Wörterbuch. `Open` führt **keine** Schema-Änderungen aus — das macht
 `Migrate`.
 
+Auf PostgreSQL/YugabyteDB prüft `Open`, ob das Backend Advisory-Sperren kennt.
+Nur wenn es sie ablehnt, arbeitet ORM++ ohne sie. Kommt die Prüfung aus einem
+anderen Grund auch nach mehreren Versuchen nicht durch, schlägt `Open` fehl.
+
 **Treiber:** `orm.SQLite(path)` · `orm.Postgres(dsn)` · `orm.Yugabyte(dsn)`.
 
 **Verbindungspool (Postgres/YugabyteDB):** Wer zuerst wartet, bekommt zuerst

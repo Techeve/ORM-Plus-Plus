@@ -79,8 +79,8 @@ Worauf Verlass ist:
   andere Strom landet verschlüsselt in einer Datei in `os.TempDir()`, die danach
   wieder verschwindet. Ein leerer Tenant wird stapelweise geprüft und
   geschrieben.
-- **Einer zur Zeit.** Je Tenant läuft ein Import oder `Purge`, sonst
-  `ErrTenantBusy`. Laufen weitere Instanzen, wartet der Import vor dem
+- **Einer zur Zeit.** Je Tenant läuft ein Import, `Purge` oder `MoveTenant`,
+  sonst `ErrTenantBusy`. Laufen weitere Instanzen, wartet der Import vor dem
   Schreiben rund 16,5 s.
 - **Kein stiller Halb-Zustand.** Während des Imports steht der Tenant auf
   `importing`, jeder Schreibzugriff und `Export` scheitern mit
@@ -89,8 +89,9 @@ Worauf Verlass ist:
   erneuter Import verwirft den Rest und führt zum korrekten Endstand. Ein
   `Archive` während des Imports bleibt gültig.
 - **Verweise bleiben im Tenant.** Fehlt ein Ziel ganz, auf das kein
-  Fremdschlüssel zeigt (event-sourced oder geo-partitioniert), wird der Verweis
-  wie im Bestand übernommen und im Log als Warnung gemeldet.
+  Fremdschlüssel zeigt (etwa event-sourced, geo-partitioniert oder ein
+  nachträglich ergänztes Referenzfeld), wird der Verweis wie im Bestand
+  übernommen und im Log als Warnung gemeldet.
 - **Reaktoren warten.** `OnEvent` bekommt die Events erst nach dem Import.
   Solange er läuft, wartet der Reaktor der Region. Reste eines abgebrochenen
   Imports überspringt er.

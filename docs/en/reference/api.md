@@ -38,6 +38,8 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error)
 
 Builds the connection pool, validates the instance geo against the topology, registers the instance in the instance registry (with heartbeat) and loads the type dictionary. `Open` performs **no** schema changes — that is `Migrate`'s job (Section 8).
 
+On PostgreSQL/YugabyteDB `Open` checks whether the backend knows advisory locks. Only if it rejects them does ORM++ work without them. If the check does not get through for any other reason, even after several attempts, `Open` fails.
+
 **Drivers:**
 
 ```go
@@ -93,25 +95,62 @@ The topology describes **which regions the cluster has**. It is cluster state (t
 func Topology(db *DB, regions ...RegionDecl)
 func Region(name string, opts ...RegionOption) RegionDecl
 
-orm.Placement(cloudPlacement string)   // YB: tablespace/placement mapping
+orm.Placement(tablespace string)   // PG/YB: name of an EXISTING tablespace
+
+func (db *DB) RemoveRegion(ctx context.Context, name string) error
 ```
 
 **Example:**
 
 ```go
 orm.Topology(db,
-    orm.Region("eu-central", orm.Placement("cloud1.eu-central-1")),
-    orm.Region("us-east",    orm.Placement("cloud1.us-east-1")),
-    orm.Region("ap-south",   orm.Placement("cloud1.ap-south-1")),
+    orm.Region("eu-central",   orm.Placement("ts_eu_central")),
+    orm.Region("eu-southwest", orm.Placement("ts_eu_southwest")),
+    orm.Region("na",           orm.Placement("ts_na")),
 )
 ```
 
 **Rules:**
 
 - No `Topology` declaration ⇒ implicit region `local`. The simplest case needs zero geo code.
-- **Add a region** = one more `orm.Region(...)` line + rollout. Additive, no special mode. The new region runs through the lifecycle `bootstrapping → active`; while `bootstrapping`, `GeoGlobal` models and `ReplicateAll` records get replicated in; writes into the region are fail-closed blocked until `active`.
-- **Remove a region** = set status `draining` (an ops action, also available via API in stage 2): no new data; records *homed* in the region move out via geo-distributed backfill; replicas are discarded; only then `removed`.
+- **Add a region** = one more `orm.Region(...)` line + rollout. Additive, no special mode. `Migrate` reconciles partitions against the topology on **every** run, even if the schema version stays the same. Rows of the new region that sat in the DEFAULT partition move along, including ones written meanwhile. An aborted run resumes with the next `Migrate`; if duplicate values are in the way, `Migrate` names the table.
+- **Remove a region** = drop it from the declaration, roll out, then call `db.RemoveRegion(ctx, name)`. The name must be registered, otherwise `ErrRegionNotActive`. If the region still holds data, the call fails with `ErrRegionHasData` and names the affected tables — moving data is the job of `MoveTenant`/`SetGeo`. Merely leaving it out of `Topology` removes nothing: old instances in a rollout may still know the region.
 - On SQLite/single-region Postgres all regions collapse onto one — the declaration stays valid (core principle).
+
+**Geo-partitioning is a core capability — it applies to all tables:**
+
+As soon as a topology is declared, **all** tables of a non-GeoGlobal model are LIST-partitioned by `geo` on PG/YB: CRUD tables, ES read models, event logs, archives and snapshots. The primary key physically contains the partition key (`(pk, geo)` or `(aggregate_id, aggregate_seq, geo)`); the API does not change. In the home context (`WithTenant` ≠ `SingleTenant` plus `WithGeo`, tenant-bound model, not GeoFlexible/GeoGlobal) every access is pruned to `geo = <home>`; without `WithGeo`, for `SingleTenant`, `TenantFree`, export/import/`MoveTenant` they read across all regions; the workers read only the partition of their region. `Migrate` converts existing installations with unpartitioned tables itself (stepwise, resumable; `<table>_vorgeo` exists temporarily during the rebuild — schedule it into a quiet period). If duplicate values violate a uniqueness during that, `Migrate` aborts and names table and columns; the old table stays, and after cleaning up the next run continues. GeoGlobal models stay unpartitioned: by definition they are in all regions.
+
+Because a unique on a partitioned table has to include the partition key, two things can no longer be expressed natively and move into the engine — **bound to the topology, not the backend**, so that SQLite behaves identically:
+
+- **FKs to partitioned targets** are omitted from the DDL. The engine keeps checking: the reference target on every write (`ErrInvalidReference`), restrict before delete (`ErrReferenceInUse`), `ondelete=setnull/cascade` emulated inside the delete transaction (recursively, restrict protection at every level). FKs that remain possible (to `ormpp_tenants`, to GeoGlobal targets) stay in the DDL. Section 5.4 lists where else a foreign key is missing.
+- **Unique constraints** apply physically per geo; the engine checks tenant-global uniqueness before every insert/update/upsert and reports `ErrUniqueConflict`. The remaining case of two simultaneous inserts in different regions cannot be enforced by a constraint across partition boundaries (the same documented limit as with ES geo pinning).
+
+`Upsert` runs in two steps on geo models (UPDATE by pk — outside the home context across all regions —, otherwise INSERT) — a native `ON CONFLICT` would only hit the context geo and create a moved record twice.
+
+**Placement — physical residency:**
+
+`orm.Placement("ts_eu_central")` names an **existing** tablespace. ORM++ never creates tablespaces: replica count and placement blocks are an operations decision, not an ORM decision. If the tablespace does not exist, `Migrate` aborts with `ErrPlacementNotFound` before any DDL runs.
+
+```sql
+-- Operations task, once per region (YugabyteDB):
+CREATE TABLESPACE ts_eu_central WITH (replica_placement='{
+  "num_replicas": 3,
+  "placement_blocks": [
+    {"cloud":"cloud1","region":"eu-central","zone":"eu-central-1a","min_num_replicas":3}
+  ]}');
+```
+
+The binding only happens at the partition's `CREATE TABLE`:
+
+```sql
+CREATE TABLE "zone_events_geo_eu-central" PARTITION OF "zone_events"
+  FOR VALUES IN ('eu-central') TABLESPACE "ts_eu_central";
+```
+
+On YugabyteDB `WITH (COLOCATION = false)` additionally precedes `TABLESPACE`: in a colocated database the tablespace would otherwise have no effect, without any error.
+
+`ALTER TABLE … SET TABLESPACE` is **no substitute** and ORM++ does not use it: YugabyteDB reports "data movement successfully initiated" and rewrites `reltablespace`, but does not move the tablets without `ysql_beta_feature_tablespace_alteration` — the catalog would then claim a placement that does not exist. So if an existing partition is not in the declared tablespace, `Migrate` reports `ErrPlacementMismatch` instead of faking a rebind. A real rebind means `DETACH` → recreate with tablespace → copy → `ATTACH` and remains a deliberate operations task.
 
 ---
 
@@ -132,7 +171,8 @@ orm.ReplicateAll()                   // copies in all active regions, follows th
 - Missing tenant ⇒ `orm.ErrNoTenant` (fail-closed). Nothing runs tenant-less by accident. Single-tenant apps set a constant tenant once at startup.
 - Missing geo ⇒ the topology's default region (`local` if no topology is declared); with a multi-region topology and no default ⇒ `orm.ErrNoGeo`.
 - `WithGeo` sets the **data geo** (where a record belongs) — independent of the instance geo. An EU instance may write a US record; it lands correctly in the US partition (with latency).
-- Geo pointing at a non-active region ⇒ `orm.ErrRegionNotActive`.
+- `WithGeo` with a region that is not part of the topology ⇒ `orm.ErrRegionNotActive`, on reads as on writes, also with `SingleTenant`, `TenantFree` and `GeoGlobal`; `Watch` then closes the channel.
+- Without a topology there is only `local`: `Insert`, `InsertMany`, `Upsert`, `Append` and `Import` reject any other region with the same error, all other accesses ignore `WithGeo`.
 
 **Example — typical request handler:**
 
@@ -172,8 +212,8 @@ err = tenants.Purge(ctx, id)
 // Replace, don't merge — the target must be empty or archived (else
 // ErrTenantNotEmpty); an aborted import leaves it visibly incomplete
 // (status "importing", ErrImportIncomplete on every write), and repeating
-// it reaches the correct end state. Only one import or Purge runs per tenant
-// (else ErrTenantBusy).
+// it reaches the correct end state. Only one import, Purge or MoveTenant runs
+// per tenant (else ErrTenantBusy).
 err = tenants.Import(ctx, id, r)
 err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema state
 ```
@@ -189,12 +229,12 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema stat
 | Semantics | **Replace, don't merge.** The target must be `active` and empty (else `ErrTenantNotEmpty`) or `archived` — then the import replaces what is there. An `Archive` during the import stays in effect. |
 | Checking | Every record is checked before it is written: header, known models, unique IDs, gapless aggregate sequences, readable payloads and snapshots, years 0–9999. Else `ErrInvalidExport`. If the tenant holds data, the import checks the whole stream including references **before it deletes anything**. An empty tenant is checked and written batch by batch. |
 | Temporary file | The pre-check reads the stream twice. An `io.ReadSeeker` (file) is rewound; any other stream is stored encrypted in `os.TempDir()` and removed afterwards. |
-| Concurrency | One import or `Purge` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
+| Concurrency | One import, `Purge` or `MoveTenant` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
 | Abort | No silent half state: during the import the tenant sits at `importing` and every write fails with `ErrImportIncomplete`, as does `Export`. If the import has changed nothing yet, the tenant gets its previous status back, otherwise the status stays. Running it again discards the remains and starts over. |
 | Truncated stream | The export ends with a terminator line (`{"type":"end"}`). Without it the import refuses with `ErrImportIncomplete` — a half-written backup point would otherwise look like a whole one. |
 | Encryption | The export carries `encrypted` fields in clear text; the import re-encrypts them with the target database's **current** key. An import is therefore also the path for a key rotation. |
 | Geo | The **target's** home region applies, not the export's — the same semantics as `MoveTenant`. With several regions `orm.WithGeo` is mandatory (`ErrNoGeo`). Without a topology it stays `local`. |
-| References | Apply within the tenant only (`ErrInvalidReference`). If a target is missing altogether and has no foreign key (event-sourced or geo-partitioned), the import takes over the reference as it was and reports it as a warning in the log. |
+| References | Apply within the tenant only (`ErrInvalidReference`). If a target is missing altogether and no foreign key points at it (for instance event-sourced, geo-partitioned or a reference field added later; ORM++ reads this from the database), the import takes over the reference as it was and reports it as a warning in the log. |
 | Read models | **Not** taken from the stream but re-projected from the imported events — they are derived state. |
 | Reactors | `OnEvent` reactors receive the events only after the import has ended; while it runs, the region's reactor waits. It skips the remains of an aborted import. |
 | Continuing | Events land at the end of the target region's geo sequence. `Append` continues seamlessly; `WaitFor` and projections behave as on grown data. |
@@ -350,8 +390,11 @@ type Document struct {
 1. **Insert/update verification:** the referenced record must exist — otherwise `orm.ErrInvalidReference`. Checked in the same step as tenant verification.
 2. **Tenant coupling:** references may only point to records of the **same tenant** (exception: the target model is `TenantFree` or `GeoGlobal` master data). A `TenantFree` model may **not** reference a tenant-scoped model — registration already rejects that, because without a tenant scope the reference couldn't be checked unambiguously.
 3. **Delete behaviour** (`ondelete`, default `restrict`): `restrict` — deleting the target fails while references exist (`orm.ErrReferenceInUse`); `cascade` — dependent records are deleted too; `setnull` — the reference field becomes `NULL` (allowed only on pointer fields, otherwise a registration error).
-4. **Target types:** references always point at the primary key. The target may also be an ES model — checked against its read model; `ondelete` actions there are triggered by the delete event.
+4. **Target types:** references always point at the primary key. The target may also be an ES model — checked against its read model; A delete event (such as `ZoneDeleted`) triggers no `ondelete` rule: the read-model row stays, and the application takes care of references to the aggregate.
 5. **Geo:** references across region boundaries are allowed (e.g. `GeoGlobal` master data is always checkable locally); for `GeoScoped` targets in foreign regions the engine checks remotely — with latency, but correctly (the behavioural-equality core principle).
+6. **Without a foreign key:** there is none for references to ES models and to geo-partitioned targets, for reference fields in ES read models, and for fields added later to an existing table. During `Migrate` ORM++ reads what the database enforces itself and takes over the target check and `restrict`/`cascade`/`setnull` there — also when the delete rule changes later. Two limits: if the database still has the stricter `RESTRICT`, the result stays `ErrReferenceInUse`. Existing orphaned references are left as they are.
+7. **Foreign keys and rebuilds:** `Migrate` does not retrofit foreign keys for new fields. When it rebuilds a table (new topology, `GeoGlobal`), the table only gets back those it had before. When a target switches to `GeoGlobal`, it creates the keys of the child tables where the existing data satisfies them, otherwise it logs a warning.
+8. **Reference fields in ES models:** there `ondelete` changes the read model only (`cascade` removes the row, `setnull` clears the field), not the event log. A later event or a rebuild writes what the log says again.
 
 No eager loading in v1 — references are an integrity tool; loading is explicit (`orm.Repo[User](db).Get(ctx, doc.CreatedBy)`). Convenience loading (joins/preload) is stage 2.
 
@@ -452,7 +495,7 @@ type Repository[T any] interface {
     Update(ctx context.Context, entity *T) error          // ErrVersionConflict with `version` tag
     Upsert(ctx context.Context, entity *T) error          // create or overwrite; ErrUniqueConflict if the ID belongs to another tenant
     Delete(ctx context.Context, id orm.ID) error
-    SetGeo(ctx context.Context, id orm.ID, home string, opts ...GeoOption) error  // GeoFlexible only
+    SetGeo(ctx context.Context, id orm.ID, home string, opts ...GeoOption) error  // move; opts GeoFlexible only
     Query(ctx context.Context) QueryBuilder[T]
 }
 ```
@@ -489,6 +532,34 @@ err = groups.SetGeo(ctx, g.ID, "us-east", orm.ReplicateTo("eu-central"))
 ```
 
 Reads are **locality-preferred**: if a copy exists in the reading instance's region, it comes from there; otherwise the home region answers.
+
+### 6.1.1 Moving to another region
+
+`SetGeo` moves **one** record, `MoveTenant` a whole tenant across all models:
+
+```go
+func (db *DB) MoveTenant(ctx context.Context, tenant orm.ID, toRegion string) error
+```
+
+```go
+// An organisation relocates to North America — every model at once:
+err := db.MoveTenant(ctx, tenant, "na")
+
+// Or a single record / an aggregate:
+err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
+```
+
+**Rules:**
+
+- `SetGeo` applies to **every** geo mode except `GeoGlobal` (which is everywhere by definition). Replica options (`ReplicateTo`/`ReplicateAll`) stay reserved for `GeoFlexible`; on `GeoScoped` they are an error.
+- On **event-sourced** models `SetGeo` moves the whole aggregate: event log, archive and read model together — otherwise geo pinning would break. Whether the aggregate exists is decided by the event log, not by the (possibly lagging) read model.
+- On partitioned backends the rows move **physically** into the target region's partition. On collapsed backends it stays a column value — same API, same observable behaviour.
+- The geo sequence (`seq`) is monotonic per region. Moved events, archived ones included, therefore get fresh `seq` values at the tail of the target region; projections there see them as latecomers and re-apply them (at-least-once, idempotent).
+- `MoveTenant` runs in batches and is **idempotent**: after an abort, calling it again resumes. A batch takes whole aggregates including archive and snapshots. `GeoGlobal` and `TenantFree` models stay untouched.
+- Whatever appears with the old home during the move, `MoveTenant` picks up in further passes, at most five. If something is still outside the target region then, it returns `ErrRegionHasData`.
+- While an import, `Purge` or another move runs for the tenant, `MoveTenant` returns `ErrTenantBusy`.
+- While a `ReplaceModel` is open, `MoveTenant` returns `ErrMigrationPending`, and on instances of the new version so does a `SetGeo` that would have to move something — run `FinalizeMigration` first.
+- A move runs alongside workers and appends. Switch the home context (`WithGeo`) only after it has returned: until then, access in the target region does not find data that has not moved yet. Whatever is written with the old home after the return stays there — pause writes until you have switched, or call `MoveTenant` again afterwards.
 
 ### 6.2 Query builder
 
@@ -673,7 +744,7 @@ active, err := orm.Query[DNSZone](db, ctx).
     All()
 ```
 
-`Load` internally loads: last snapshot + remaining events through `Apply` — transparent, the caller notices nothing of it.
+`Load` internally loads: last snapshot + remaining events through `Apply` — transparent, the caller notices nothing of it. It never folds across a gap: if an event is missing from the hot log, `Load` reads the archive too; if it is missing there as well, it returns an error instead of a truncated state.
 
 ### 7.4 Reading: history & time travel
 
@@ -803,7 +874,7 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 - **Dropped fields** are marked `deprecated`, never deleted automatically. The column is dropped, together with its search column and indexes, by `FinalizeMigration` of the version in which the field was also removed from the struct.
 - **Checked up front:** a `SchemaVersion` below 1, a `MigrationTo` below 1 or a duplicate step makes `Migrate` fail before the first change, and so does a new non-pointer `enum` column without `default` whose set lacks `""` on a table with rows.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum comparison).
-- **`ReplaceModel` conventions:** the Go name of the old struct is the former model name plus a version suffix — `ZoneV2` reads the table of the former model `Zone` (the `V<n>` suffix is stripped for table derivation). Tenant, geo and — unless the transform sets its own — the ID survive the rebuild. `required`, `enum` and references (within the row's tenant) apply during backfill too; the error names table and primary key. The target must be a CRUD model (ES rebuilds go via events/upcasters).
+- **`ReplaceModel` conventions:** the Go name of the old struct is the former model name plus a version suffix — `ZoneV2` reads the table of the former model `Zone` (the `V<n>` suffix is stripped for table derivation). Tenant, geo and — unless the transform sets its own — the ID survive the rebuild. `required`, `enum` and references (within the row's tenant) apply during backfill too; the error names table and primary key. The target must be a CRUD model (ES rebuilds go via events/upcasters). Until `FinalizeMigration`, moves are blocked (Section 6.1.1).
 - **Own IDs:** if the transform sets its own ID, ORM++ remembers the mapping to the old row, so later updates and deletes hit the same row. A `version` value from the transform applies only on creation, after that the version keeps counting. **Limit:** if a migration is already in backfill or dual-write when the library is updated and it assigns own IDs, there is no mapping for the rows already carried over: later changes of the old generation do not reach them. Finish such migrations before updating.
 - **`BatchScript` checkpoint:** the script works with the normal ORM APIs and saves its progress via `b.Checkpoint(ctx)` / `b.SaveCheckpoint(ctx, key, rowsDone)` — on resumption (crash, restart) it reads the key back and continues there. A successful return marks the step done.
 - **`orm.EncryptFields[T](fields…)` (since v1.4.0):** re-encrypts existing plain-text columns in place — no duplicate fields, no migration code of your own. Precondition: at the time of the migration the model already carries the `encrypted` tag on the named fields. The step reads the columns **below** the model layer (plain-text rows would fail in the ciphertext parser) and writes them back with the current key; in the expanding phase the column type changes to `BYTEA` (`ALTER … TYPE BYTEA USING convert_to(…)`, not needed on SQLite). The ciphertext version byte shows which rows have been converted: the step is **idempotent** (valid ciphertext is never encrypted again — no new nonce) and **checkpointed** (after an abort it resumes at the last saved primary key; `BatchSize`/`Throttle` from the `MigrationPlan` apply). It runs over the whole table, so across all tenants including `SingleTenant`. Values stored as text (SQLite) are always plain text. If a value looks like ciphertext and cannot be opened, it counts as plain text in `string` fields if it is valid UTF-8; in `[]byte` fields, without valid UTF-8 or with `RequireBound` the step aborts and names table, key and field. `lookup` fields are carried along: their index column is filled during the conversion, also for rows that already hold ciphertext. During the conversion no old instances should write to the affected columns (the type change needs a maintenance window for these fields anyway).
@@ -903,7 +974,7 @@ st, err := db.MigrationStatus(ctx)
 h, err := db.Health(ctx)
 // h.Instances        live instances (geo, role, app/schema version, heartbeat)
 // h.Projections      lag per projection/region (events behind the log)
-// h.Regions          topology status (active/bootstrapping/draining)
+// h.Regions          topology register (status active/removed)
 // h.Indexes          index sync: Declared, Pending (names), Err
 ```
 
@@ -929,16 +1000,19 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
 | `orm.ErrImportIncomplete` | Tenant from an aborted import (writes and `Export`); stream without terminator |
 | `orm.ErrInvalidExport` | Export stream is faulty |
-| `orm.ErrTenantBusy` | An `Import` or `Purge` is already running for the tenant |
+| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
 | `orm.ErrNoGeo` | Multi-region topology, but no data geo in the context |
-| `orm.ErrRegionNotActive` | Data geo points at a `bootstrapping`/`draining`/unknown region |
+| `orm.ErrRegionNotActive` | The named region is not part of the topology (`WithGeo`, `ReplicateTo`, `SetGeo`, `MoveTenant`); `RemoveRegion` on an unregistered region |
+| `orm.ErrPlacementNotFound` | `Placement(...)` names a tablespace the backend does not have |
+| `orm.ErrPlacementMismatch` | A partition is not in the declared tablespace (rebinding is an ops action) |
+| `orm.ErrRegionHasData` | `RemoveRegion` on a region that still holds rows; `MoveTenant` when rows remain outside the target after its passes |
 | `orm.ErrUniqueConflict` | Unique violated (on geo models the engine checks across all regions), or the ID belongs to another tenant |
 | `orm.ErrVersionConflict` | Optimistic locking: CRUD `version` or aggregate version stale |
 | `orm.ErrWaitTimeout` | `WaitFor` deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a `SchemaVersion` bump |
-| `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes) |
+| `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes, a move during a `ReplaceModel`) |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding although `orm.RequireBound()` is set |
 | `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
 | `orm.ErrReadOnlyReplica` | Write access to a replica under `WriteHomeOnly` |

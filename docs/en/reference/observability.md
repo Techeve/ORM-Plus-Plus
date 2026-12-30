@@ -20,7 +20,7 @@ st, err := db.MigrationStatus(ctx)
 h, err := db.Health(ctx)
 // h.Instances    live instances (geo, role, app/schema version, heartbeat)
 // h.Projections  lag per projection/region (events behind the log)
-// h.Regions      topology status (active/bootstrapping/draining)
+// h.Regions      topology register (status active/removed)
 // h.Indexes      index sync: Declared, Pending (names), Err
 ```
 

@@ -153,5 +153,7 @@ lehnt `Migrate` ab: Namen mit Upcastern müssen über alle Models eindeutig sein
 
 Snapshots entstehen automatisch nach der Model-Politik (`SnapshotEvery`),
 asynchron, nie im Schreibpfad. `Load` faltet Snapshot + Restevents transparent.
+Fehlt dabei ein Event auch im Archiv, liefert `Load` einen Fehler statt eines
+gekürzten Stands.
 Felder mit `json:"-"` bleiben in Snapshot und Export erhalten; mit eigenem
 `SnapshotMarshal` ist die App dafür zuständig.
