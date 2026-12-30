@@ -106,3 +106,53 @@ func (a autocommit) QueryRowContext(ctx ctxType, query string, args ...any) (row
 	})
 	return row
 }
+
+// readCatalog liest eine Katalogabfrage vollständig. YugabyteDB bricht sie bei
+// fremder DDL auch nach der ersten Zeile ab, dann beginnt das Lesen von vorn. In
+// einer Transaktion geht das nicht: Der Abbruch beendet sie, Tx wiederholt sie ganz.
+func readCatalog[T any](ctx context.Context, q queryer, scan func(*sql.Rows) (T, error), query string, args ...any) (out []T, err error) {
+	read := func() (err error) {
+		out, err = readRows(ctx, q, scan, query, args...)
+		return err
+	}
+	if boundToTx(q) {
+		err = read()
+	} else {
+		err = retryConflicts(ctx, read)
+	}
+	return out, err
+}
+
+func boundToTx(q queryer) bool {
+	d, ok := q.(dialq)
+	if !ok {
+		return false
+	}
+	_, ok = d.q.(*sql.Tx)
+	return ok
+}
+
+func readRows[T any](ctx context.Context, q queryer, scan func(*sql.Rows) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		row, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func scanString(rows *sql.Rows) (s string, err error) {
+	err = rows.Scan(&s)
+	return s, err
+}

@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"iter"
 	"slices"
@@ -19,20 +20,10 @@ type foreignKeyInfo struct {
 }
 
 func queryForeignKeys(ctx context.Context, q queryer, query string) ([]foreignKeyInfo, error) {
-	rows, err := q.QueryContext(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []foreignKeyInfo
-	for rows.Next() {
-		var fk foreignKeyInfo
-		if err := rows.Scan(&fk.table, &fk.column, &fk.target, &fk.onDelete); err != nil {
-			return nil, err
-		}
-		out = append(out, fk)
-	}
-	return out, rows.Err()
+	return readCatalog(ctx, q, func(rows *sql.Rows) (fk foreignKeyInfo, err error) {
+		err = rows.Scan(&fk.table, &fk.column, &fk.target, &fk.onDelete)
+		return fk, err
+	}, query)
 }
 
 func ruleFromSQL(rule string) onDelete {
@@ -47,12 +38,7 @@ func ruleFromSQL(rule string) onDelete {
 
 // foreignKeyRules liest je Spalte und Ziel, was die Datenbank beim Löschen tut.
 func (d *DB) foreignKeyRules(ctx context.Context) (map[foreignKeyRef]onDelete, error) {
-	var found []foreignKeyInfo
-	// Wiederholbar: YugabyteDB bricht unter fremder DDL auch Katalogabfragen ab.
-	err := retryConflicts(ctx, func() (err error) {
-		found, err = d.dial.foreignKeys(ctx, d.q())
-		return err
-	})
+	found, err := d.dial.foreignKeys(ctx, d.q())
 	rules := map[foreignKeyRef]onDelete{}
 	for _, fk := range found {
 		// Von zwei Schlüsseln auf derselben Spalte zählt der, der selbst handelt.

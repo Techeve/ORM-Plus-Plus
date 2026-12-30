@@ -255,22 +255,9 @@ func (d pgDialect) name() string { return d.n }
 func (pgDialect) rebind(query string) string { return rebindDollar(query) }
 
 func (pgDialect) tableColumns(q queryer, table string) ([]string, error) {
-	rows, err := q.QueryContext(bgCtx(),
+	return readCatalog(bgCtx(), q, scanString,
 		`SELECT column_name FROM information_schema.columns
 		 WHERE table_name = ? AND table_schema = current_schema()`, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var cols []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		cols = append(cols, name)
-	}
-	return cols, rows.Err()
 }
 
 func (pgDialect) columnType(k colKind) string {
@@ -416,7 +403,11 @@ func (pgDialect) placementExists(q queryer, name string) (bool, error) {
 }
 
 func (pgDialect) geoPartitions(q queryer, table string) (map[string]string, error) {
-	rows, err := q.QueryContext(bgCtx(), `
+	type partition struct{ bound, space string }
+	found, err := readCatalog(bgCtx(), q, func(rows *sql.Rows) (p partition, err error) {
+		err = rows.Scan(&p.bound, &p.space)
+		return p, err
+	}, `
 		SELECT pg_get_expr(c.relpartbound, c.oid), COALESCE(ts.spcname, '')
 		FROM pg_class p
 		JOIN pg_inherits i ON i.inhparent = p.oid
@@ -426,16 +417,11 @@ func (pgDialect) geoPartitions(q queryer, table string) (map[string]string, erro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	parts := map[string]string{}
-	for rows.Next() {
-		var bound, space string
-		if err := rows.Scan(&bound, &space); err != nil {
-			return nil, err
-		}
-		parts[partitionRegion(bound)] = space
+	for _, p := range found {
+		parts[partitionRegion(p.bound)] = p.space
 	}
-	return parts, rows.Err()
+	return parts, nil
 }
 
 // partitionRegion liest die Region aus einer Partitionsgrenze
@@ -478,7 +464,10 @@ func (pgDialect) tableKind(q queryer, table string) (byte, error) {
 }
 
 func (pgDialect) incomingFKs(q queryer, table string) ([][2]string, error) {
-	rows, err := q.QueryContext(bgCtx(), `
+	return readCatalog(bgCtx(), q, func(rows *sql.Rows) (fk [2]string, err error) {
+		err = rows.Scan(&fk[0], &fk[1])
+		return fk, err
+	}, `
 		SELECT cl.relname, c.conname
 		FROM pg_constraint c
 		JOIN pg_class cl ON cl.oid = c.conrelid
@@ -486,19 +475,6 @@ func (pgDialect) incomingFKs(q queryer, table string) ([][2]string, error) {
 		WHERE c.contype = 'f' AND tg.relname = ?
 		  AND tg.relnamespace = current_schema()::regnamespace
 		  AND cl.relname <> tg.relname`, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var fks [][2]string
-	for rows.Next() {
-		var t, c string
-		if err := rows.Scan(&t, &c); err != nil {
-			return nil, err
-		}
-		fks = append(fks, [2]string{t, c})
-	}
-	return fks, rows.Err()
 }
 
 func (pgDialect) foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error) {
@@ -515,21 +491,8 @@ func (pgDialect) foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error) {
 }
 
 func (pgDialect) tableIndexes(q queryer, table string) ([]string, error) {
-	rows, err := q.QueryContext(bgCtx(),
+	return readCatalog(bgCtx(), q, scanString,
 		`SELECT indexname FROM pg_indexes WHERE tablename = ? AND schemaname = current_schema()`, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
-		}
-		names = append(names, n)
-	}
-	return names, rows.Err()
 }
 
 // lockGeoSeq nimmt eine Advisory-Sperre auf (Tabelle, Geo) bis zum Ende der

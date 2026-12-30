@@ -1,11 +1,15 @@
 package orm
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -226,5 +230,70 @@ func TestTxEchterSchreibkonflikt(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("Aufrufe = %d, erwartet 2 (Konflikt, Wiederholung)", calls.Load())
+	}
+}
+
+// abbruchDB liefert eine Zeile und bricht die Abfrage danach ab, bis abbrueche
+// verbraucht sind.
+type abbruchDB struct {
+	abbrueche int32
+	abfragen  atomic.Int32
+}
+
+func (d *abbruchDB) Connect(context.Context) (driver.Conn, error) { return d, nil }
+func (d *abbruchDB) Driver() driver.Driver                        { return nil }
+func (d *abbruchDB) Prepare(string) (driver.Stmt, error)          { return nil, errors.ErrUnsupported }
+func (d *abbruchDB) Begin() (driver.Tx, error)                    { return d, nil }
+func (d *abbruchDB) Commit() error                                { return nil }
+func (d *abbruchDB) Rollback() error                              { return nil }
+func (d *abbruchDB) Close() error                                 { return nil }
+
+func (d *abbruchDB) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	zeilen := &abbruchZeilen{werte: []string{"id", "name"}}
+	if d.abfragen.Add(1) <= d.abbrueche {
+		zeilen.werte, zeilen.ende = zeilen.werte[:1], pgFehler("40001")
+	}
+	return zeilen, nil
+}
+
+type abbruchZeilen struct {
+	werte []string
+	ende  error
+}
+
+func (z *abbruchZeilen) Columns() []string { return []string{"name"} }
+func (z *abbruchZeilen) Close() error      { return nil }
+func (z *abbruchZeilen) Next(ziel []driver.Value) error {
+	if len(z.werte) == 0 {
+		return cmp.Or(z.ende, io.EOF)
+	}
+	ziel[0], z.werte = z.werte[0], z.werte[1:]
+	return nil
+}
+
+func TestKatalogLesenBeginntNachAbbruchVonVorn(t *testing.T) {
+	t.Parallel()
+	quelle := &abbruchDB{abbrueche: 2}
+	db := sql.OpenDB(quelle)
+	defer func() { _ = db.Close() }()
+	cols, err := pgDialect{}.tableColumns(dialq{q: autocommit{db}, dial: pgDialect{}}, "akte")
+	if err != nil || !slices.Equal(cols, []string{"id", "name"}) {
+		t.Fatalf("Spalten = %q (%v), erwartet id und name je einmal", cols, err)
+	}
+}
+
+// Der Abbruch hat die Transaktion schon beendet, ein zweiter Versuch darin
+// verdeckte nur den Grund.
+func TestKatalogLesenInTransaktionWiederholtNicht(t *testing.T) {
+	t.Parallel()
+	quelle := &abbruchDB{abbrueche: 1}
+	db := sql.OpenDB(quelle)
+	defer func() { _ = db.Close() }()
+	tx, err := db.Begin()
+	mussOk(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = pgDialect{}.tableColumns(dialq{q: tx, dial: pgDialect{}}, "akte")
+	if !isRetryable(err) || quelle.abfragen.Load() != 1 {
+		t.Fatalf("err=%v nach %d Abfragen, erwartet den Abbruch nach einer", err, quelle.abfragen.Load())
 	}
 }

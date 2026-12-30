@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -232,7 +233,10 @@ type tablePartition struct{ table, tablespace string }
 // partitionsWithout nennt die Partitionen, die noch keinen Teil von parent tragen
 // (eine inzwischen angelegte bekommt ihn von selbst).
 func partitionsWithout(q queryer, table, parent string) ([]tablePartition, error) {
-	rows, err := q.QueryContext(bgCtx(), `
+	return readCatalog(bgCtx(), q, func(rows *sql.Rows) (p tablePartition, err error) {
+		err = rows.Scan(&p.table, &p.tablespace)
+		return p, err
+	}, `
 		SELECT c.relname, COALESCE(ts.spcname, '')
 		FROM pg_inherits h
 		JOIN pg_class c ON c.oid = h.inhrelid
@@ -244,19 +248,6 @@ func partitionsWithout(q queryer, table, parent string) ([]tablePartition, error
 				JOIN pg_index x ON x.indexrelid = ih.inhrelid
 				WHERE i.relname = ? AND i.relnamespace = t.relnamespace AND x.indrelid = c.oid)
 		ORDER BY c.relname`, table, parent)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []tablePartition
-	for rows.Next() {
-		var p tablePartition
-		if err := rows.Scan(&p.table, &p.tablespace); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
 }
 
 // takeName ersetzt den alten Index durch den fertigen neuen. Zwischen beiden

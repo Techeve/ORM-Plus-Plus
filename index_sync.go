@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -66,22 +67,24 @@ func newNamesFirst(specs []indexSpec, have map[string]indexState) []indexSpec {
 
 // scanIndexes liest eine Zeile je Index-Spalte, in Spaltenreihenfolge.
 func scanIndexes(q queryer, query string) (map[string]indexState, error) {
-	rows, err := q.QueryContext(bgCtx(), query)
+	type indexColumn struct {
+		index, column string
+		state         indexState
+	}
+	found, err := readCatalog(bgCtx(), q, func(rows *sql.Rows) (c indexColumn, err error) {
+		st := &c.state
+		err = rows.Scan(&c.index, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &st.special, &c.column)
+		return c, err
+	}, query)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := map[string]indexState{}
-	for rows.Next() {
-		var name, col string
-		var st indexState
-		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &st.special, &col); err != nil {
-			return nil, err
-		}
-		st.cols = append(out[name].cols, col)
-		out[name] = st
+	for _, c := range found {
+		c.state.cols = append(out[c.index].cols, c.column)
+		out[c.index] = c.state
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // indexHash kennzeichnet alles, was beim Tausch eines Index entsteht.
