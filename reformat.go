@@ -16,8 +16,10 @@ const reformatSettle = 24 * time.Hour
 // reformat stellt gespeicherte Werte auf ein neues Format um, unabhängig von
 // der Schema-Version der Anwendung.
 type reformat struct {
-	name    string // Lease und, mit der Tabelle, Fortschritts-Schlüssel
-	format  int    // ab diesem Stand schreibt eine Instanz das neue Format
+	name   string // Lease und, mit der Tabelle, Fortschritts-Schlüssel
+	format int    // ab diesem Stand schreibt eine Instanz das neue Format
+	// older meldet, ob noch Altes nachkommen kann (nil: eine Instanz unter format).
+	older   func(context.Context) (bool, error)
 	applies func(*model) bool
 	// convert meldet, ob danach nichts Altes mehr übrig ist.
 	convert func(ctx context.Context, m *model, batch int) (bool, error)
@@ -55,7 +57,7 @@ func (d *DB) reformat(ctx context.Context, r reformat, batch int) error {
 	if ok, err := finished(); err != nil || ok {
 		return err
 	}
-	old, err := d.instancesBelow(ctx, r.format)
+	old, err := d.olderWriters(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -92,7 +94,7 @@ func (d *DB) reformatDue(ctx context.Context, r reformat) ([]*model, map[string]
 	if err != nil {
 		return nil, nil, err
 	}
-	old, err := d.instancesBelow(ctx, r.format)
+	old, err := d.olderWriters(ctx, r)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -140,9 +142,16 @@ func (d *DB) writeReformatState(ctx context.Context, r reformat, m *model, st re
 	return d.writeProgress(ctx, d.q(), 0, r.step(m), st.since.Format(timeFormat), st.runs, state)
 }
 
+func (d *DB) olderWriters(ctx context.Context, r reformat) (bool, error) {
+	if r.older != nil {
+		return r.older(ctx)
+	}
+	return d.instancesBelow(ctx, "format", r.format)
+}
+
 // instancesBelow meldet, ob das Register eine Instanz unter diesem Stand führt.
-func (d *DB) instancesBelow(ctx context.Context, format int) (bool, error) {
+func (d *DB) instancesBelow(ctx context.Context, column string, min int) (bool, error) {
 	var n int64
-	err := d.q().QueryRowContext(ctx, `SELECT COUNT(*) FROM ormpp_instances WHERE format < ?`, format).Scan(&n)
+	err := d.q().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM ormpp_instances WHERE %s < ?`, column), min).Scan(&n)
 	return n > 0, err
 }
