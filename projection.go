@@ -416,11 +416,8 @@ func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv refl
 	row := []any{aggID}
 	for _, f := range m.fields {
 		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
-		if err != nil && f.dk != dEncrypted { // ein fehlender Schlüssel trifft alle
-			return nil, aggregateFault(err)
-		}
 		if err != nil {
-			return nil, err
+			return nil, aggregateFault(err)
 		}
 		row = append(row, v)
 	}
