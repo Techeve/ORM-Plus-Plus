@@ -611,3 +611,72 @@ func TestGeaenderteLoeschregelUnterNativerKaskade(t *testing.T) {
 		}
 	}
 }
+
+// Wird ein partitioniertes Ziel GeoGlobal, bleiben verwaiste Zeilen ohne
+// Fremdschlüssel, und die Löschregel gilt weiter.
+func TestUmbauAufGeoGlobalMitVerwaistenZeilen(t *testing.T) {
+	t.Parallel()
+	modelle := func(opts ...ModelOption) func(*DB) {
+		return func(db *DB) {
+			Register[NtAkte](db, CRUD(), opts...)
+			Register[NtAnhang](db, CRUD())
+			Topology(db, syncRegionen...)
+		}
+	}
+	store := newTestStore(t)
+	db := ntStart(t, store, 1, modelle())
+	if !partitioniert(db) {
+		t.Skip("nur PostgreSQL und YugabyteDB partitionieren")
+	}
+	tenant := neuerTenant(t, db, "A")
+	ctx := WithGeo(WithTenant(context.Background(), tenant), "eu-central")
+	_, err := db.q().ExecContext(context.Background(),
+		`INSERT INTO nt_anhang ("id", "akte", tenant_id, geo) VALUES (?, ?, ?, 'eu-central')`,
+		NewID().String(), NewID().String(), tenant.String())
+	mussOk(t, err)
+	db.Close()
+
+	db = ntStart(t, store, 2, modelle(GeoGlobal()))
+	akte := &NtAkte{}
+	mussEinfuegen(t, db, ctx, akte)
+	anhang := &NtAnhang{Akte: akte.ID}
+	mussEinfuegen(t, db, ctx, anhang)
+	mussOk(t, Repo[NtAkte](db).Delete(ctx, akte.ID))
+	mussFehlen[NtAnhang](t, db, ctx, anhang.ID)
+}
+
+// Ein Umbau für die Topologie rüstet keinen Fremdschlüssel nach.
+func TestUmbauPartitionierterTabellenMitVerwaistenZeilen(t *testing.T) {
+	t.Parallel()
+	modelle := func(topologie ...RegionDecl) func(*DB) {
+		return func(db *DB) {
+			Register[NtAkte](db, CRUD(), GeoGlobal())
+			Register[NtAnhang](db, CRUD())
+			Topology(db, topologie...)
+		}
+	}
+	store := newTestStore(t)
+	ntStart(t, store, 1, func(db *DB) {
+		type NtAnhang struct {
+			ID ID `orm:"pk"`
+		}
+		Register[NtAkte](db, CRUD(), GeoGlobal())
+		Register[NtAnhang](db, CRUD())
+	}).Close()
+	db := ntStart(t, store, 2, modelle())
+	tenant := neuerTenant(t, db, "A")
+	ctx := WithGeo(WithTenant(context.Background(), tenant), "eu-central")
+	_, err := db.q().ExecContext(context.Background(),
+		`INSERT INTO nt_anhang ("id", "akte", tenant_id) VALUES (?, ?, ?)`,
+		NewID().String(), NewID().String(), tenant.String())
+	mussOk(t, err)
+	db.Close()
+
+	db = ntStart(t, store, 2, modelle(syncRegionen...))
+	akte := &NtAkte{}
+	mussEinfuegen(t, db, ctx, akte)
+	anhang := &NtAnhang{Akte: akte.ID}
+	mussEinfuegen(t, db, ctx, anhang)
+	mussOk(t, Repo[NtAkte](db).Delete(ctx, akte.ID))
+	mussFehlen[NtAnhang](t, db, ctx, anhang.ID)
+}

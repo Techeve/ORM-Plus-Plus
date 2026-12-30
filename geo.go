@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sort"
@@ -111,7 +112,7 @@ func (d *DB) regionPlacements() []regionPlacement {
 type geoTableSpec struct {
 	table  string
 	key    []string
-	create func() []string
+	create func(keepFK func(column string) bool) []string
 }
 
 // geoTables liefert die Tabellen eines Models, die der Geo-Partitionierung
@@ -123,13 +124,13 @@ func (d *DB) geoTables(m *model) []geoTableSpec {
 	}
 	if m.kind == kindEventSourced {
 		return []geoTableSpec{
-			{m.table, []string{"id"}, func() []string { return esReadModelSQL(d, m) }},
-			{esArchiveTable(m), esEventKey, func() []string { return esArchiveSQL(d, m) }},
-			{esSnapsTable(m), esEventKey, func() []string { return esSnapshotsSQL(d, m) }},
+			{m.table, []string{"id"}, func(func(string) bool) []string { return esReadModelSQL(d, m) }},
+			{esArchiveTable(m), esEventKey, func(func(string) bool) []string { return esArchiveSQL(d, m) }},
+			{esSnapsTable(m), esEventKey, func(func(string) bool) []string { return esSnapshotsSQL(d, m) }},
 		}
 	}
 	return []geoTableSpec{
-		{m.table, []string{m.pk.column}, func() []string { return createTableSQL(d, m) }},
+		{m.table, []string{m.pk.column}, func(keepFK func(string) bool) []string { return tableSQL(d, m, keepFK) }},
 	}
 }
 
@@ -272,8 +273,12 @@ func (d *DB) rebuildPartitioned(ctx context.Context, q queryer, spec geoTableSpe
 			return err
 		}
 	}
+	keepFK, err := d.keptForeignKeys(ctx, q, old)
+	if err != nil {
+		return err
+	}
 	// "Existiert bereits" zählt als erledigt, was fehlt, kommt dazu.
-	for _, stmt := range spec.create() {
+	for _, stmt := range spec.create(keepFK) {
 		if err := d.execDDL(ctx, q, stmt); err != nil {
 			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
 		}
@@ -455,9 +460,13 @@ func (d *DB) rebuildUnpartitioned(ctx context.Context, q queryer, m *model, curK
 			return err
 		}
 	}
+	keepFK, err := d.keptForeignKeys(ctx, q, old)
+	if err != nil {
+		return err
+	}
 	// Anlegen ist idempotent (execDDL kennt "existiert bereits"): auch eine
 	// halb angelegte Tabelle eines abgebrochenen Laufs wird vervollständigt.
-	for _, stmt := range createTableSQL(d, m) {
+	for _, stmt := range tableSQL(d, m, keepFK) {
 		if err := d.execDDL(ctx, q, stmt); err != nil {
 			return fmt.Errorf("%w (%s)", err, strings.Join(strings.Fields(stmt), " "))
 		}
@@ -607,9 +616,14 @@ func (d *DB) restoreIncomingFKs(ctx context.Context, q queryer, m *model) error 
 			if f.ref != m || have[name] {
 				continue
 			}
-			if err := d.execDDL(ctx, q, fmt.Sprintf(
+			err := constraintErr(d.execDDL(ctx, q, fmt.Sprintf(
 				`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
-				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())); err != nil {
+				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())), ErrInvalidReference)
+			switch {
+			case errors.Is(err, ErrInvalidReference):
+				// Ohne Fremdschlüssel setzt ORM++ die Regel selbst durch.
+				slog.Warn("orm: kein Fremdschlüssel, der Bestand hat Verweise ohne Ziel", "tabelle", child.table, "spalte", f.column)
+			case err != nil:
 				return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
 			}
 			have[name] = true // referencedBy kann ein Kind mehrfach führen

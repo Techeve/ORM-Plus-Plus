@@ -63,6 +63,24 @@ func (d *DB) foreignKeyRules(ctx context.Context) (map[foreignKeyRef]onDelete, e
 	return rules, err
 }
 
+// keptForeignKeys nennt für einen Umbau die Spalten, deren Alt-Tabelle schon
+// einen Fremdschlüssel hatte: Die übrigen können verwaiste Verweise enthalten.
+// Ohne Alt-Tabelle ist die Antwort nil (alle).
+func (d *DB) keptForeignKeys(ctx context.Context, q queryer, old string) (func(column string) bool, error) {
+	kind, err := d.dial.tableKind(q, old)
+	if err != nil || kind == 0 {
+		return nil, err
+	}
+	found, err := d.dial.foreignKeys(ctx, q)
+	kept := map[string]bool{}
+	for _, fk := range found {
+		if fk.table == old {
+			kept[fk.column] = true
+		}
+	}
+	return func(column string) bool { return kept[column] }, err
+}
+
 // loadForeignKeys merkt je Verweisfeld, was die Datenbank selbst durchsetzt.
 func (d *DB) loadForeignKeys(ctx context.Context) error {
 	rules, err := d.foreignKeyRules(ctx)
