@@ -1,6 +1,9 @@
 package orm
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 type ctxKey int
 
@@ -67,4 +70,14 @@ func tenantFrom(ctx context.Context) (ID, bool) {
 func geoFrom(ctx context.Context) (geoScope, bool) {
 	g, ok := ctx.Value(ctxGeo).(geoScope)
 	return g, ok
+}
+
+// checkHome lehnt eine Heimatregion ab, die die Topologie nicht kennt: Die
+// Beschneidung fiele sonst still weg.
+func (d *DB) checkHome(ctx context.Context) error {
+	g, ok := geoFrom(ctx)
+	if !ok || len(d.regions) == 0 || d.regions[g.home] {
+		return nil
+	}
+	return fmt.Errorf("%w: %q", ErrRegionNotActive, g.home)
 }

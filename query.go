@@ -127,6 +127,9 @@ func (q *queryBuilder[T]) build() (where string, args []any, tail string, err er
 	if q.r.m == nil {
 		return "", nil, "", fmt.Errorf("orm: Model %T ist nicht registriert", *new(T))
 	}
+	if err := q.r.h.db().checkHome(q.ctx); err != nil {
+		return "", nil, "", err
+	}
 	if q.limit < 0 || q.offset < 0 {
 		return "", nil, "", fmt.Errorf("orm: %s: %w: Limit und Offset dürfen nicht negativ sein", q.r.m.name, ErrInvalidValue)
 	}

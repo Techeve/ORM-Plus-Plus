@@ -33,8 +33,13 @@ type schemaState struct {
 }
 
 func (d *DB) readSchemaState(ctx context.Context) (schemaState, error) {
+	return readSchemaStateFrom(ctx, d.q())
+}
+
+// readSchemaStateFrom liest den Zustand auch in der Transaktion eines Aufrufers.
+func readSchemaStateFrom(ctx context.Context, q queryer) (schemaState, error) {
 	var st schemaState
-	row := d.q().QueryRowContext(ctx,
+	row := q.QueryRowContext(ctx,
 		`SELECT schema_version, target_version, phase, models_checksum FROM ormpp_schema_state WHERE id = 1`)
 	switch err := row.Scan(&st.current, &st.target, &st.phase, &st.checksum); err {
 	case nil:

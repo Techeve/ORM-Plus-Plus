@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
@@ -62,7 +63,12 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	d := pgDialect{advisory: advisoryLocksAvailable(ctx, sdb), conns: int(cfg.MaxConns)}
+	advisory, err := advisoryLocksAvailable(ctx, sdb)
+	if err != nil {
+		_ = sdb.Close()
+		return nil, nil, fmt.Errorf("orm: %s auf Advisory-Sperren prüfen: %w", which, err)
+	}
+	d := pgDialect{advisory: advisory, conns: int(cfg.MaxConns)}
 	if p.yb {
 		d.n = "yugabyte"
 	} else {
@@ -197,14 +203,39 @@ func serversOf(c *pgx.ConnConfig) [][]*pgconn.FallbackConfig {
 // Advisory-Sperren kennt. YugabyteDB bis 2024.2 meldet "advisory locks are
 // not yet implemented" — und zwar als Fehler, der die laufende Transaktion
 // abbricht. Deshalb eine eigene Probe statt eines Rückfalls im Schreibpfad.
-func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) bool {
-	tx, err := sdb.BeginTx(ctx, nil)
-	if err != nil {
-		return false
+func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) (bool, error) {
+	return probeAdvisory(ctx, func(ctx context.Context) error {
+		tx, err := sdb.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		// try: Die Probe wartet nicht, hält gerade jemand die Sperre.
+		_, err = tx.ExecContext(ctx, `SELECT pg_try_advisory_xact_lock(0)`)
+		return err
+	})
+}
+
+// probeAdvisory schaltet die Sperren nur ab, wenn das Backend sie nicht kennt:
+// Nach einer Störung liefen sonst Instanzen mit und ohne Sperren nebeneinander.
+func probeAdvisory(ctx context.Context, probe func(context.Context) error) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		err := probe(ctx)
+		var pgErr *pgconn.PgError
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.As(err, &pgErr) && (pgErr.Code == "0A000" || strings.Contains(pgErr.Message, "advisory locks are not")):
+			return false, nil
+		case attempt >= retryAttempts:
+			return false, err
+		}
+		select {
+		case <-ctx.Done():
+			return false, errors.Join(ctx.Err(), err)
+		case <-time.After(min(retryBackoff<<(attempt-1), retryBackoffMax)):
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
-	_, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(0)`)
-	return err == nil
 }
 
 type pgDialect struct {
@@ -329,8 +360,8 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 	stmts := []string{fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q DEFAULT`,
 		geoPartName(table, geoDefaultRegion), table)}
 	for _, r := range regions {
-		stmts = append(stmts, tablespaceDefault(r.placement)+fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q PARTITION OF %q FOR VALUES IN (%s)%s`,
-			geoPartName(table, r.name), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
+		stmts = append(stmts, tablespaceDefault(r.placement)+fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s PARTITION OF %q FOR VALUES IN (%s)%s`,
+			quoteIdent(geoPartName(table, r.name)), table, sqlLit(r.name), d.tablespaceClause(r.placement)))
 	}
 	return stmts
 }
@@ -344,25 +375,34 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 // offenen Transaktion beim ATTACH nicht und lehnt dann ab. Jede Anweisung
 // ist deshalb für sich wiederholbar — ein Abbruch wird beim nächsten
 // Migrate zu Ende geführt.
-func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) []string {
-	part := geoPartName(table, r.name)
+func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) regionAdoption {
+	part := quoteIdent(geoPartName(table, r.name))
 	def := geoPartName(table, geoDefaultRegion)
 	lit := sqlLit(r.name)
-	ck := "ck_" + part + "_geo"
+	ck := quoteIdent("ck_" + geoPartName(table, r.name) + "_geo")
 	match := make([]string, len(key))
 	for i, k := range key {
 		match[i] = fmt.Sprintf("p.%q = d.%q", k, k)
 	}
-	return []string{
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %q (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
-			part, table, d.tablespaceClause(r.placement)),
-		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
-		fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q CHECK ("geo" = %s)`, part, ck, lit),
-		fmt.Sprintf(`INSERT INTO %q SELECT d.* FROM %q d WHERE d."geo" = %s
-			AND NOT EXISTS (SELECT 1 FROM %q p WHERE %s)`, part, def, lit, part, strings.Join(match, " AND ")),
-		fmt.Sprintf(`DELETE FROM %q WHERE "geo" = %s`, def, lit),
-		tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %q FOR VALUES IN (%s)`, table, part, lit),
-		fmt.Sprintf(`ALTER TABLE %q DROP CONSTRAINT IF EXISTS %q`, part, ck),
+	return regionAdoption{
+		part: geoPartName(table, r.name),
+		prepare: []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
+				part, table, d.tablespaceClause(r.placement)),
+			fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s`, part, ck),
+			fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT %s CHECK ("geo" = %s)`, part, ck, lit),
+		},
+		// Nur in der DEFAULT-Partition wird noch geschrieben: Ihr Stand ersetzt die
+		// Kopie eines abgebrochenen Laufs. Umgehängt wird in einer Anweisung, sonst
+		// verschwände, was zwischen Kopieren und Löschen entsteht.
+		dropStale: fmt.Sprintf(`DELETE FROM %s p WHERE EXISTS (SELECT 1 FROM %q d WHERE d."geo" = %s AND %s)`,
+			part, def, lit, strings.Join(match, " AND ")),
+		move: fmt.Sprintf(`WITH moved AS (DELETE FROM %q WHERE "geo" = %s RETURNING *) INSERT INTO %s SELECT * FROM moved`,
+			def, lit, part),
+		attach: []string{
+			tablespaceDefault(r.placement) + fmt.Sprintf(`ALTER TABLE %q ATTACH PARTITION %s FOR VALUES IN (%s)`, table, part, lit),
+			fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s`, part, ck),
+		},
 	}
 }
 
@@ -534,9 +574,9 @@ func (d pgDialect) tablespaceClause(placement string) string {
 	case placement == "":
 		return ""
 	case d.n == "yugabyte":
-		return fmt.Sprintf(" WITH (COLOCATION = false) TABLESPACE %q", placement)
+		return " WITH (COLOCATION = false) TABLESPACE " + quoteIdent(placement)
 	}
-	return fmt.Sprintf(" TABLESPACE %q", placement)
+	return " TABLESPACE " + quoteIdent(placement)
 }
 
 // tablespaceDefault steht vor jeder Anweisung, die einer Partition Indizes
@@ -557,6 +597,10 @@ func geoPartName(table, region string) string {
 }
 
 func sqlLit(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// quoteIdent schützt Bezeichner aus Namen der Anwendung: %q maskiert Go-Art,
+// die SQL nicht kennt.
+func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
 // Der Trigger bleibt stehen, geänderter Inhalt kommt über die Funktion: So geht
 // keine Änderung verloren, und YugabyteDB braucht kein DDL in Transaktionen.

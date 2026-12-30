@@ -142,7 +142,9 @@ func (sqliteDialect) readSnapshotSQL() string { return "" }
 
 func (sqliteDialect) partitionSQL(string, []regionPlacement) []string { return nil }
 
-func (sqliteDialect) adoptRegionSQL(string, []string, regionPlacement) []string { return nil }
+func (sqliteDialect) adoptRegionSQL(string, []string, regionPlacement) regionAdoption {
+	return regionAdoption{}
+}
 
 // Ohne Partitionen gibt es nichts zu platzieren — die Deklaration bleibt
 // gültig, nur ohne physische Wirkung (Verhaltensgleichheit).

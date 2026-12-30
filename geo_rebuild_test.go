@@ -194,3 +194,52 @@ func TestAsideName(t *testing.T) {
 		seen[got] = true
 	}
 }
+
+// Entsteht während eines unterbrochenen Umbaus derselbe eindeutige Wert neu,
+// nennt Migrate Tabelle und Spalten, die Alt-Tabelle bleibt stehen. Nach dem
+// Bereinigen läuft der Umbau zu Ende.
+func TestUmbauMeldetDoppelteWerte(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	alt, ctx := geoCRUDTestDB(t, store)
+	if alt.dial.partitionClause() == "" {
+		t.Skip("braucht Partitionen: SQLite baut nicht um")
+	}
+	for _, name := range []string{"Erste", "Zweite"} {
+		if err := Repo[GeoFirma](alt).Insert(ctx, &GeoFirma{Name: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alt.Close()
+
+	db := umbauDB(t, store)
+	db.copyBatch = 1
+	db.afterCopyBatch = func() error { return errors.New("Abbruch mitten im Kopieren") }
+	if err := db.Migrate(bg); err == nil {
+		t.Fatal("Vorlauf: Migrate sollte abbrechen")
+	}
+	mustExec(t, db, `INSERT INTO geo_firma (id, name, tenant_id, geo)
+		SELECT 'neu', 'Zweite', tenant_id, geo FROM geo_firma`)
+	db.afterCopyBatch = nil
+
+	err := db.Migrate(bg)
+	if !errors.Is(err, ErrUniqueConflict) {
+		t.Fatalf("Migrate: %v, erwartet ErrUniqueConflict", err)
+	}
+	for _, teil := range []string{"geo_firma_vorgeo", "name", "bereinigen"} {
+		if !strings.Contains(err.Error(), teil) {
+			t.Errorf("Meldung ohne %q: %v", teil, err)
+		}
+	}
+	if strings.Contains(err.Error(), "Zweite") {
+		t.Errorf("Meldung enthält einen Wert: %v", err)
+	}
+	mustExec(t, db, `DELETE FROM geo_firma WHERE id = 'neu'`)
+	if err := db.Migrate(bg); err != nil {
+		t.Fatalf("Migrate nach dem Bereinigen: %v", err)
+	}
+	if n, err := Repo[GeoFirma](db).Query(ctx).Count(); err != nil || n != 2 {
+		t.Errorf("Firmen: %d (%v), erwartet 2", n, err)
+	}
+}

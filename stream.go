@@ -120,7 +120,7 @@ func Stream[T any](ctx context.Context, h Handle, opts ...StreamOption) iter.Seq
 			yield(CloudEvent{}, fmt.Errorf("orm: Stream[%T]: kein registriertes EventSourced-Model", *new(T)))
 			return
 		}
-		tenant, err := esTenant(ctx, m)
+		tenant, err := d.esTenant(ctx, m)
 		if err != nil {
 			yield(CloudEvent{}, err)
 			return
@@ -154,7 +154,7 @@ func Watch[T any](ctx context.Context, h Handle, opts ...StreamOption) <-chan Cl
 		close(out)
 		return out
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		close(out)
 		return out

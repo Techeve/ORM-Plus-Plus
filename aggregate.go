@@ -81,7 +81,10 @@ func WaitFor(pos Position, timeout time.Duration) LoadOption {
 	return func(o *loadOpts) { o.wait, o.pos, o.timeout = true, pos, timeout }
 }
 
-func esTenant(ctx context.Context, m *model) (ID, error) {
+func (d *DB) esTenant(ctx context.Context, m *model) (ID, error) {
+	if err := d.checkHome(ctx); err != nil {
+		return ID{}, err
+	}
 	if !m.tenanted() {
 		return ID{}, nil
 	}
@@ -104,7 +107,7 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +202,13 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 	// die Archiv-Grenze lesen transparent Hot + Archiv.
 	query := fmt.Sprintf(`SELECT aggregate_seq, occurred_at, type_id, data FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
 		esEventsFrom(m, upToSeq > 0 || upToTime != nil))
-	args := []any{agg.id.String(), agg.version}
+	// Ein Snapshot zählt in einer Region nur, wenn dort auch sein Event noch
+	// liegt: Zwischen beiden Abfragen kann ein Umzug festschreiben.
+	after, anchored := agg.version, geo == "" || agg.version == 0
+	if !anchored {
+		after--
+	}
+	args := []any{agg.id.String(), after}
 	if m.tenanted() {
 		query += ` AND tenant_id = ?`
 		args = append(args, tenant.String())
@@ -228,8 +237,13 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		if err := rows.Scan(&seq, &occurred, &typeID, &data); err != nil {
 			return err
 		}
-		if geo != "" && seq != agg.version+1 {
-			return errGeoGap
+		if seq == agg.version {
+			anchored = true // steckt schon im Snapshot
+			continue
+		}
+		if !anchored || seq != agg.version+1 {
+			rows.Close()
+			return d.foldGap(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {
@@ -258,7 +272,22 @@ func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate
 		}
 		agg.version, agg.updatedAt = seq, t
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil || anchored {
+		return err
+	}
+	return errGeoGap
+}
+
+// foldGap: Vor dem gelesenen Ereignis fehlt eines. Aus einer Region folgt der
+// Lauf über alle, aus dem Hot-Log der mit Archiv; gekürzt wird nie gefaltet.
+func (d *DB) foldGap(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	switch {
+	case geo != "":
+		return errGeoGap
+	case upToSeq > 0 || upToTime != nil: // das Archiv war schon dabei
+		return aggregateFault(fmt.Errorf("orm: %s %s: Ereignis %d fehlt", m.name, agg.id, agg.version+1))
+	}
+	return d.foldEvents(ctx, q, m, agg, tenant, geo, math.MaxInt64, nil)
 }
 
 // --- Snapshot-Format ---
@@ -360,7 +389,7 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	if d.esTypes == nil {
 		return Position{}, fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return Position{}, err
 	}
@@ -733,7 +762,7 @@ func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) e
 		if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
 			return err
 		}
-		held, err := d.holdHome(ctx, q, m, a.id.String(), p.top, p.geo)
+		held, err := d.holdHome(ctx, q, m, a.id.String(), p.tenant, p.top, p.geo)
 		if err != nil || held {
 			return err
 		}
@@ -793,7 +822,7 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return err
 	}
@@ -830,7 +859,7 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	}
 	d := a.rt.h.db()
 	m := a.rt.m
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -858,7 +887,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 		}
 		d := a.rt.h.db()
 		m := a.rt.m
-		tenant, err := esTenant(ctx, m)
+		tenant, err := d.esTenant(ctx, m)
 		if err != nil {
 			yield(CloudEvent{}, err)
 			return
