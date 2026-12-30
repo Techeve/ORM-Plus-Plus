@@ -20,6 +20,9 @@ const (
 	retryAttempts   = 10 // Versuche insgesamt, der erste eingerechnet
 	retryBackoff    = 10 * time.Millisecond
 	retryBackoffMax = 160 * time.Millisecond
+	// catalogLagWait: so lange darf ein YugabyteDB-Knoten brauchen, bis er eine
+	// Schemaänderung kennt. Unter Last sind das mehrere Sekunden.
+	catalogLagWait = 15 * time.Second
 )
 
 // isRetryable erkennt Serialisierungs- und Deadlock-Abbrüche am SQLSTATE
@@ -43,22 +46,32 @@ func isRetryable(err error) bool {
 	return false
 }
 
+// isCatalogLag: der Knoten kennt eine Schemaänderung noch nicht.
+func isCatalogLag(err error) bool {
+	var pgErr *pgconn.PgError
+	return isRetryable(err) && errors.As(err, &pgErr) && strings.Contains(pgErr.Message, "MISMATCHED_SCHEMA")
+}
+
 // retryConflicts führt op aus und wiederholt es bei Konfliktabbrüchen mit
 // wachsender Wartezeit samt Jitter (gleichzeitige Verlierer sollen nicht im
 // Gleichschritt erneut kollidieren). Ein beendeter Kontext bricht sofort ab.
 func retryConflicts(ctx context.Context, op func() error) error {
+	start := time.Now()
+	wait := retryBackoff
 	for attempt := 1; ; attempt++ {
 		err := op()
-		if err == nil || !isRetryable(err) || attempt >= retryAttempts {
+		if err == nil || !isRetryable(err) {
 			return err
 		}
-		wait := min(retryBackoff<<(attempt-1), retryBackoffMax)
-		wait = wait/2 + rand.N(wait/2+1)
+		if attempt >= retryAttempts && (!isCatalogLag(err) || time.Since(start) >= catalogLagWait) {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(wait):
+		case <-time.After(wait/2 + rand.N(wait/2+1)):
 		}
+		wait = min(2*wait, retryBackoffMax)
 	}
 }
 

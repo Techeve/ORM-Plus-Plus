@@ -126,4 +126,5 @@ deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
 gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb
 einer Transaktion (`Insert`, `Update`, `Delete`, `UpdateSet`) wiederholt
 ORM++ bei denselben Fehlern ebenso; scheitern alle Versuche, erhält der
-Aufrufer den Datenbankfehler.
+Aufrufer den Datenbankfehler. Kennt ein YugabyteDB-Knoten eine
+Schemaänderung noch nicht, dauert die Wiederholung bis zu 15 Sekunden.

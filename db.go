@@ -439,7 +439,8 @@ func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 // Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
 // zehnmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
 // außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
-// gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab.
+// gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab. Kennt ein
+// YugabyteDB-Knoten eine Schemaänderung noch nicht, dauert es bis zu 15 s.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {
 	return retryConflicts(ctx, func() error { return d.txOnce(ctx, fn) })
 }

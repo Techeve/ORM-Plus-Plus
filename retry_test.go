@@ -72,6 +72,33 @@ func TestTxGibtNachZehnVersuchenAuf(t *testing.T) {
 	}
 }
 
+// Bis ein Knoten eine Schemaänderung kennt, reichen zehn Versuche nicht immer.
+func TestWartetAufDenKatalogDesKnotens(t *testing.T) {
+	t.Parallel()
+	lag := &pgconn.PgError{Code: "40001", Message: "catalog snapshot has been invalidated: MISMATCHED_SCHEMA"}
+	var calls int
+	err := retryConflicts(t.Context(), func() error {
+		if calls++; calls <= 2*retryAttempts {
+			return lag
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("nach %d Aufrufen: %v", calls, err)
+	}
+}
+
+func TestDublettenBeimIndexbauSindEinKonflikt(t *testing.T) {
+	t.Parallel()
+	dublette := &pgconn.PgError{Code: "XX000", Message: `ERROR:  duplicate key value violates unique constraint "ixn_1"`}
+	if err := constraintErr(dublette, ErrInvalidReference); !errors.Is(err, ErrUniqueConflict) {
+		t.Errorf("Dublette: %v, erwartet ErrUniqueConflict", err)
+	}
+	if err := constraintErr(pgFehler("XX000"), ErrInvalidReference); errors.Is(err, ErrUniqueConflict) {
+		t.Errorf("anderer interner Fehler: %v", err)
+	}
+}
+
 func TestTxWiederholtNurSerialisierungsfehler(t *testing.T) {
 	t.Parallel()
 	db, ctx := testDB(t)

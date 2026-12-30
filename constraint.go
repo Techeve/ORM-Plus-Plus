@@ -3,6 +3,7 @@ package orm
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"modernc.org/sqlite"
@@ -18,7 +19,9 @@ func constraintErr(err, fk error) error {
 	var liteErr *sqlite.Error
 	switch {
 	case errors.As(err, &pgErr):
-		unique = pgErr.Code == "23505"
+		// YugabyteDB meldet Dubletten beim Aufbau eines Index ohne eigenen Code.
+		unique = pgErr.Code == "23505" ||
+			pgErr.Code == "XX000" && strings.Contains(pgErr.Message, "duplicate key value violates unique constraint")
 		foreign = pgErr.Code == "23503" || pgErr.Code == "23001"
 	case errors.As(err, &liteErr):
 		code := liteErr.Code()

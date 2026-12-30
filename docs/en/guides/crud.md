@@ -124,4 +124,5 @@ a cancelled context stops immediately. **The callback must therefore be
 idempotent** — mails, external calls or in-memory counters belong after the
 `Tx`, not inside it. Single write statements outside a transaction (`Insert`,
 `Update`, `Delete`, `UpdateSet`) are retried on the same errors; if every
-attempt fails, the caller receives the database error.
+attempt fails, the caller receives the database error. While a YugabyteDB
+node does not know a schema change yet, retrying goes on for up to 15 seconds.
