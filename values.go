@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"time"
 )
@@ -78,6 +79,9 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 		}
 		v = v.Elem()
 	}
+	if err := checkStorable(f.name, v); err != nil {
+		return nil, err
+	}
 	switch f.dk {
 	case dEncrypted:
 		var plain []byte
@@ -120,6 +124,33 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	default:
 		return v.Interface(), nil
 	}
+}
+
+// checkStorable lehnt Werte ab, die eine Spalte nicht unverändert zurückgäbe.
+func checkStorable(field string, v reflect.Value) error {
+	if problem := unstorable(v); problem != "" {
+		return fmt.Errorf("%w: %s: %s", ErrInvalidValue, field, problem)
+	}
+	return nil
+}
+
+// unstorable nennt, warum sich v nicht speichern lässt; "" wenn es geht.
+func unstorable(v reflect.Value) string {
+	switch {
+	case v.CanFloat():
+		if x := v.Float(); math.IsNaN(x) || math.IsInf(x, 0) {
+			return "NaN und ±Inf lassen sich nicht speichern"
+		}
+	case v.CanUint():
+		if v.Uint() > math.MaxInt64 {
+			return "die Zahl ist größer als die größte speicherbare (MaxInt64)"
+		}
+	case v.Kind() == reflect.Struct && v.Type() == timeType:
+		if year := v.Interface().(time.Time).UTC().Year(); year < 0 || year > 9999 {
+			return "das Jahr (UTC) liegt nicht zwischen 0 und 9999"
+		}
+	}
+	return ""
 }
 
 // decodeField schreibt einen Treiberwert zurück in ein Go-Feld.

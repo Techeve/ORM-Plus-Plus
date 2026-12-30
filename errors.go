@@ -23,7 +23,7 @@ var (
 	ErrRequiredField     = errors.New("orm: required-Feld nicht gesetzt")
 	ErrInvalidReference  = errors.New("orm: Referenzziel existiert nicht oder fremder Tenant")
 	ErrReferenceInUse    = errors.New("orm: Datensatz wird noch referenziert")
-	ErrInvalidValue      = errors.New("orm: Wert außerhalb der enum-Wertemenge")
+	ErrInvalidValue      = errors.New("orm: unzulässiger Wert")
 	ErrRequiresTx        = errors.New("orm: Operation nur innerhalb einer Transaktion")
 	ErrTenantNotArchived = errors.New("orm: Purge erfordert archivierten Tenant")
 

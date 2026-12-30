@@ -2,11 +2,16 @@ package orm
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
+
+const geoReplicasColumn = `geo_replicas TEXT NOT NULL DEFAULT '[]'`
 
 // applySchema legt fehlende Tabellen an und ergänzt fehlende Spalten
 // (additiver Diff). Nicht-additive Änderungen sind Sache der
@@ -56,6 +61,12 @@ func (d *DB) applySchema(ctx context.Context) error {
 					return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, rowMACColumn, err)
 				}
 			}
+			if m.kind == kindCRUD && m.opts.geoMode == geoFlexible && !have["geo_replicas"] {
+				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, geoReplicasColumn)
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+					return fmt.Errorf("orm: Spalte %s.geo_replicas ergänzen: %w", m.table, err)
+				}
+			}
 			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
 			// Bestandszeilen füllt EncryptFields bzw. der nächste Schreibzugriff)
 			// additiv nachziehen; den Index legt addMissingIndexes an.
@@ -79,6 +90,40 @@ func (d *DB) applySchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// checkNewEnumColumns: eine neue Pflichtspalte ohne default trüge in den vorhandenen
+// Zeilen "", was ihr CHECK ablehnt. Gemeldet vor der ersten Änderung.
+func (d *DB) checkNewEnumColumns(ctx context.Context) error {
+	for _, m := range d.reg.ordered {
+		for _, f := range m.fields {
+			if !f.notNull || f.hasDefault || len(f.enum) == 0 || slices.Contains(f.enum, "") {
+				continue
+			}
+			missing, err := d.columnMissingWithRows(ctx, m.table, f.column)
+			if err != nil {
+				return fmt.Errorf("orm: Schema von %s lesen: %w", m.table, err)
+			}
+			if missing {
+				return fmt.Errorf("orm: %s.%s: die Tabelle %s hat Zeilen, die neue enum-Spalte aber keinen Wert dafür — "+
+					`default=… setzen, "" in enum aufnehmen oder ein Zeiger-Feld nehmen`, m.name, f.name, m.table)
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DB) columnMissingWithRows(ctx context.Context, table, column string) (bool, error) {
+	cols, err := d.dial.tableColumns(d.q(), table)
+	if err != nil || len(cols) == 0 || slices.Contains(cols, column) {
+		return false, err
+	}
+	var one int
+	err = d.q().QueryRowContext(ctx, fmt.Sprintf("SELECT 1 FROM %q LIMIT 1", table)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // physicallyPartitioned: wie partModel, nur nach der Bestands-Tabelle statt der Deklaration.
@@ -196,7 +241,7 @@ func createTableSQL(d *DB, m *model) []string {
 	if m.opts.geoMode == geoFlexible {
 		// Heimat + lesende Replikat-Regionen pro Datensatz (JSON-Liste;
 		// "*" = ReplicateAll, folgt der Topologie).
-		cols = append(cols, `geo_replicas TEXT NOT NULL DEFAULT '[]'`)
+		cols = append(cols, geoReplicasColumn)
 	}
 	if part {
 		constraints = append(constraints, fmt.Sprintf("PRIMARY KEY (%s)", quoteAll(m.pk.column, "geo")))
@@ -238,22 +283,32 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, m := range d.reg.ordered {
-		part, err := d.physicallyPartitioned(m)
-		if err != nil {
-			return err
+	want, err := d.wantedIndexes()
+	if err != nil {
+		return err
+	}
+	var todo []indexSpec
+	for _, s := range want {
+		if s = s.besides(have); s.unique && !have[s.name].enforces(s) {
+			todo = append(todo, s)
 		}
-		for _, s := range modelIndexes(m, part) {
-			s = s.besides(have)
-			if !s.unique || have[s.name].valid {
-				continue
-			}
-			if err := d.dial.swapIndex(ctx, d, s); err != nil {
-				return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", m.table, constraintErr(err, ErrInvalidReference), s.createSQL(d.dial))
-			}
+	}
+	for _, s := range newNamesFirst(todo, have) {
+		if err := d.addIndex(ctx, s); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (d *DB) addIndex(ctx context.Context, s indexSpec) error {
+	err := constraintErr(d.dial.swapIndex(ctx, d, s), ErrInvalidReference)
+	// Regeln, die sich einen Namen teilen, galten bisher nicht alle: Dubletten in
+	// vorhandenen Daten meldet der Abgleich, statt den Start aufzuhalten.
+	if err == nil || s.contested && errors.Is(err, ErrUniqueConflict) {
+		return nil
+	}
+	return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", s.table, err, s.createSQL(d.dial))
 }
 
 // esReadModelSQL erzeugt das Read-Model eines ES-Models: implizite "id" als

@@ -163,13 +163,25 @@ func (sqliteDialect) tableIndexes(queryer, string) ([]string, error) { return ni
 // Ein Präfix-Schlüssel (NOCASE) zählt wie auf den Servern als Ausdruck.
 func (sqliteDialect) indexes(q queryer) (map[string]indexState, error) {
 	return scanIndexes(q, `
-		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1,
+		SELECT m.name, m.tbl_name, l."unique", 1, 0, 1, l.partial,
 			CASE WHEN x.coll = 'NOCASE' THEN '' ELSE COALESCE(x.name, '') END
 		FROM sqlite_master m
 		JOIN pragma_index_list(m.tbl_name) l ON l.name = m.name
 		JOIN pragma_index_xinfo(m.name) x
 		WHERE m.type = 'index' AND m.sql IS NOT NULL AND x."key" = 1
 		ORDER BY m.name, x.seqno`)
+}
+
+// columnIndexes: SQLite entfernt keine Spalte, auf der noch ein Index liegt.
+func (sqliteDialect) columnIndexes(q queryer, table, column string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `
+		SELECT DISTINCT m.name FROM sqlite_master m JOIN pragma_index_xinfo(m.name) x
+		WHERE m.type = 'index' AND m.sql IS NOT NULL AND m.tbl_name = ? AND x."key" = 1 AND x.name = ?`,
+		[]any{table, column})
+}
+
+func (sqliteDialect) blobColumns(q queryer, table string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `SELECT name FROM pragma_table_info(?) WHERE type = 'BLOB'`, []any{table})
 }
 
 // swapIndex: die Transaktion hält die Eindeutigkeit, ein Zwischenname ist nicht nötig.

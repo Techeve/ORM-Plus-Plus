@@ -128,26 +128,20 @@ func TestSiegelBinaererTenant(t *testing.T) {
 	}
 }
 
-// NULL und NaN sind verschieden, wo die Datenbank NaN speichert.
+// NULL und NaN sind verschieden, wo die Datenbank NaN speichert. ORM++ schreibt
+// NaN nicht, von Hand gesetzt gilt es als Änderung.
 func TestSiegelNaNIstNichtNull(t *testing.T) {
 	t.Parallel()
 	db, ctx := aktenDB(t)
-	nan := math.NaN()
-	mit, ohne := &Akte{Name: "mit", Grenze: &nan}, &Akte{Name: "ohne"}
-	mussEinfuegen(t, db, ctx, mit, ohne)
-	mussLesen[Akte](t, db, ctx, mit.ID)
-	mussLesen[Akte](t, db, ctx, ohne.ID)
+	a := neueAkte(t, db, ctx)
 	ohneFunde(t, db)
-	setzeSpalte(t, db, "akte", "grenze", mit.ID, nil)
-	setzeSpalte(t, db, "akte", "grenze", ohne.ID, nan)
-	for _, id := range []ID{mit.ID, ohne.ID} {
-		_, err := Repo[Akte](db).Get(ctx, id)
-		if db.dial.name() == "sqlite" { // speichert NaN als NULL: nichts geändert
-			mussOk(t, err)
-			continue
-		}
-		mussIntegritaet(t, "Get", err)
+	setzeSpalte(t, db, "akte", "grenze", a.ID, math.NaN())
+	_, err := Repo[Akte](db).Get(ctx, a.ID)
+	if db.dial.name() == "sqlite" { // speichert NaN als NULL: nichts geändert
+		mussOk(t, err)
+		return
 	}
+	mussIntegritaet(t, "Get", err)
 }
 
 func TestSiegelZeitNurInGeschriebenerForm(t *testing.T) {

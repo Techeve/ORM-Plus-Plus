@@ -34,6 +34,8 @@ func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
 				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
 				JOIN pg_class ct ON ct.oid = cx.indrelid
 				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((to_jsonb(x)->>'indnullsnotdistinct')::boolean, false),
 			COALESCE(a.attname, '')
 		FROM pg_index x
 		JOIN pg_class c ON c.oid = x.indexrelid
@@ -42,6 +44,23 @@ func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
 		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
 		WHERE t.relnamespace = current_schema()::regnamespace AND k.ord <= x.indnkeyatts
 		ORDER BY c.relname, k.ord`)
+}
+
+// columnIndexes: auch Ausdrücke zählen. Teile eines Index der partitionierten
+// Tabelle fallen mit diesem.
+func (pgDialect) columnIndexes(q queryer, table, column string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `
+		SELECT DISTINCT c.relname FROM pg_depend d
+		JOIN pg_class c ON c.oid = d.objid AND c.relkind IN ('i', 'I')
+		JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+		WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+			AND d.refobjid = to_regclass(format('%I', ?::text)) AND a.attname = ?
+			AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = c.oid)`, []any{table, column})
+}
+
+func (pgDialect) blobColumns(q queryer, table string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(format('%I', ?::text))
+		AND atttypid = 'bytea'::regtype AND NOT attisdropped`, []any{table})
 }
 
 // swapIndex baut den Ersatz unter einem Zwischennamen und tauscht ihn ein, alles

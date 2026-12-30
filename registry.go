@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -232,7 +233,14 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		if !sf.IsExported() || sf.Anonymous {
+		if sf.Anonymous {
+			if losesFields(sf) {
+				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — Felder direkt ins Model schreiben, "+
+					`als benanntes Feld mit orm:"json" führen oder mit orm:"-" ausschließen`, m.name, sf.Name)
+			}
+			continue
+		}
+		if !sf.IsExported() {
 			continue
 		}
 		tag := sf.Tag.Get("orm")
@@ -276,13 +284,9 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		r.errf("%s: pk-Feld muss orm.ID sein", m.name)
 	}
 
-	for _, set := range append(mo.uniques, mo.indexes...) {
-		for _, fn := range set {
-			if m.fieldByName(fn) == nil {
-				r.errf("%s: Unique/Index nennt unbekanntes Feld %q", m.name, fn)
-			}
-		}
-	}
+	r.checkColumns(m)
+	r.checkRules(m, "Unique", mo.uniques)
+	r.checkRules(m, "Index", mo.indexes)
 
 	if mo.verified {
 		r.checkVerifiable(m)
@@ -349,6 +353,10 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 		}
 		if d.version < 1 {
 			return fmt.Errorf("Event %q: Version muss ≥ 1 sein", d.name)
+		}
+		if path := secretField(d.payload, map[reflect.Type]bool{}); path != "" {
+			return fmt.Errorf("Event %q: %s ist encrypted oder lookup, Payloads stehen aber im Klartext im Event-Log — "+
+				`Geheimnis aus dem Payload nehmen oder mit json:"-" ausschließen`, d.name, path)
 		}
 		if _, dup := es.byName[d.name]; dup {
 			return fmt.Errorf("Event %q doppelt deklariert", d.name)
@@ -853,9 +861,12 @@ func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
 		n, err = strconv.ParseFloat(text, t.Bits())
 		v.SetFloat(n)
 	case reflect.Pointer: // wirkt nur als Spaltendefault, nil bleibt NULL
+		if t.Elem() == timeType {
+			return reflect.Value{}, checkTimeDefault(text)
+		}
 		switch t.Elem().Kind() {
 		case reflect.Struct, reflect.Array, reflect.Slice, reflect.Map:
-			return reflect.Value{}, nil // Zeit, ID, JSON: der Text gilt wie geschrieben
+			return reflect.Value{}, nil // ID, JSON: der Text gilt wie geschrieben
 		}
 		return parseDefault(t.Elem(), text)
 	default:
@@ -864,7 +875,22 @@ func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
 	if err != nil {
 		return v, fmt.Errorf("default %q passt nicht zu %s", text, t)
 	}
+	if problem := unstorable(v); problem != "" {
+		return v, fmt.Errorf("%w: default %q: %s", ErrInvalidValue, text, problem)
+	}
 	return v, nil
+}
+
+// yearOutside: ein Jahr mit Vorzeichen oder mehr als vier Stellen liest niemand zurück.
+var yearOutside = regexp.MustCompile(`^([+-]|\d{5,}-)`)
+
+// checkTimeDefault: der Text eines Zeit-Defaults steht wie geschrieben in der Spalte.
+func checkTimeDefault(text string) error {
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if yearOutside.MatchString(text) || err == nil && unstorable(reflect.ValueOf(at)) != "" {
+		return fmt.Errorf("%w: default %q: das Jahr (UTC) liegt nicht zwischen 0 und 9999", ErrInvalidValue, text)
+	}
+	return nil
 }
 
 func joinErrs(errs []error) error {

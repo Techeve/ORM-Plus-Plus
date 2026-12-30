@@ -521,6 +521,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			plan.BatchSize = 1000
 		}
 	}
+	// Mit 0 gälte jede Datenbank als leer, die Drift-Prüfung liefe nie.
+	if d.schemaVersion < 1 {
+		return fmt.Errorf("orm: SchemaVersion %d — Versionen beginnen bei 1", d.schemaVersion)
+	}
 	if err := d.reg.resolve(); err != nil {
 		return err
 	}
@@ -551,6 +555,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 	// Vor jeder Änderung am Schema der Anwendung.
 	if err := d.checkSealed(ctx); err != nil {
+		return err
+	}
+	if err := d.checkNewEnumColumns(ctx); err != nil {
 		return err
 	}
 	if err := d.awaitBoundReaders(ctx); err != nil {
@@ -601,13 +608,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 
 	switch {
 	case st.current == 0:
-		// Erstinstallation: direkt auf die deklarierte Version, keine Schritte.
-		if err := d.applySchema(ctx); err != nil {
-			return err
-		}
-		if err := d.writeSchemaState(ctx, d.q(), schemaState{
-			current: d.schemaVersion, phase: phaseIdle, checksum: sum,
-		}); err != nil {
+		if err := d.install(ctx, st, sum); err != nil {
 			return err
 		}
 	case d.schemaVersion < st.current:
@@ -664,6 +665,21 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 	d.migrated = true
 	return d.startIndexSync(ctx)
+}
+
+// install bringt eine Datenbank ohne Stand direkt auf die deklarierte Version, ohne Schritte.
+func (d *DB) install(ctx context.Context, st schemaState, sum string) error {
+	if err := d.applySchema(ctx); err != nil {
+		return err
+	}
+	// Eine abgebrochene Installation hat Tabellen ohne ihre Indizes hinterlassen. Steht
+	// schon ein Stand 0 da, ist die Anlage in Betrieb: dort meldet der Abgleich Dubletten.
+	if st.checksum == "" {
+		if err := d.addMissingIndexes(ctx); err != nil {
+			return err
+		}
+	}
+	return d.writeSchemaState(ctx, d.q(), schemaState{current: d.schemaVersion, phase: phaseIdle, checksum: sum})
 }
 
 // execDDL fuehrt eine Schema-Anweisung aus und wiederholt sie bei einem

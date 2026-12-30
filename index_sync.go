@@ -33,11 +33,35 @@ type indexState struct {
 	valid    bool // fertig gebaut
 	attached bool // Teil eines Index der partitionierten Tabelle
 	placed   bool // jeder Partitions-Index liegt im Tablespace seiner Partition
+	special  bool // Teil-Index oder NULLS NOT DISTINCT: nie die deklarierte Form
 }
 
 func (st indexState) fits(s indexSpec) bool {
-	return sameName(st.table, s.table) && st.unique == s.unique && st.valid && st.placed &&
+	return sameName(st.table, s.table) && st.unique == s.unique && st.valid && st.placed && !st.special &&
 		slices.EqualFunc(st.cols, s.catalogCols(), sameName)
+}
+
+// enforces: die Regel von s gilt schon. Wo ein Teil-Index liegt, ändert daran nichts.
+func (st indexState) enforces(s indexSpec) bool {
+	st.placed = true
+	return st.fits(s)
+}
+
+// newNamesFirst stellt Indizes mit freiem Namen vor die, die einen vorhandenen
+// ersetzen: übernimmt eine neue Regel einen Namen, steht die alte dann schon.
+func newNamesFirst(specs []indexSpec, have map[string]indexState) []indexSpec {
+	slices.SortStableFunc(specs, func(a, b indexSpec) int {
+		_, oldA := have[a.name]
+		_, oldB := have[b.name]
+		switch {
+		case oldA == oldB:
+			return 0
+		case oldA:
+			return 1
+		}
+		return -1
+	})
+	return specs
 }
 
 // scanIndexes liest eine Zeile je Index-Spalte, in Spaltenreihenfolge.
@@ -51,7 +75,7 @@ func scanIndexes(q queryer, query string) (map[string]indexState, error) {
 	for rows.Next() {
 		var name, col string
 		var st indexState
-		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &col); err != nil {
+		if err := rows.Scan(&name, &st.table, &st.unique, &st.valid, &st.attached, &st.placed, &st.special, &col); err != nil {
 			return nil, err
 		}
 		st.cols = append(out[name].cols, col)
@@ -151,7 +175,7 @@ func (d *DB) pendingIndexes(q queryer, want []indexSpec) ([]indexSpec, error) {
 			todo = append(todo, s)
 		}
 	}
-	return todo, nil
+	return newNamesFirst(todo, have), nil
 }
 
 // syncIndexes tauscht, was abweicht. Ein Fehlschlag hält die übrigen nicht auf.
