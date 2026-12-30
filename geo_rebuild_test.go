@@ -202,11 +202,11 @@ func TestUmbauMeldetDoppelteWerte(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	store := newTestStore(t)
-	alt, ctx := geoCRUDTestDB(t, store)
-	if alt.dial.partitionClause() == "" {
+	alt, ctx := regionTestDB(t, store)
+	if !partitioniert(alt) {
 		t.Skip("braucht Partitionen: SQLite baut nicht um")
 	}
-	for _, name := range []string{"Erste", "Zweite"} {
+	for _, name := range []string{"Wert-1", "Wert-2", "Wert-3", "Wert-4"} {
 		if err := Repo[GeoFirma](alt).Insert(ctx, &GeoFirma{Name: name}); err != nil {
 			t.Fatal(err)
 		}
@@ -216,11 +216,12 @@ func TestUmbauMeldetDoppelteWerte(t *testing.T) {
 	db := umbauDB(t, store)
 	db.copyBatch = 1
 	db.afterCopyBatch = func() error { return errors.New("Abbruch mitten im Kopieren") }
-	if err := db.Migrate(bg); err == nil {
-		t.Fatal("Vorlauf: Migrate sollte abbrechen")
+	if err := db.Migrate(bg); err == nil || !strings.Contains(err.Error(), "Abbruch mitten") {
+		t.Fatalf("Vorlauf: %v", err)
 	}
 	mustExec(t, db, `INSERT INTO geo_firma (id, name, tenant_id, geo)
-		SELECT 'neu', 'Zweite', tenant_id, geo FROM geo_firma`)
+		SELECT 'neu', name, tenant_id, geo FROM geo_firma_vorgeo
+		WHERE id NOT IN (SELECT id FROM geo_firma) ORDER BY id DESC LIMIT 1`)
 	db.afterCopyBatch = nil
 
 	err := db.Migrate(bg)
@@ -232,14 +233,14 @@ func TestUmbauMeldetDoppelteWerte(t *testing.T) {
 			t.Errorf("Meldung ohne %q: %v", teil, err)
 		}
 	}
-	if strings.Contains(err.Error(), "Zweite") {
+	if strings.Contains(err.Error(), "Wert-") {
 		t.Errorf("Meldung enthält einen Wert: %v", err)
 	}
 	mustExec(t, db, `DELETE FROM geo_firma WHERE id = 'neu'`)
 	if err := db.Migrate(bg); err != nil {
 		t.Fatalf("Migrate nach dem Bereinigen: %v", err)
 	}
-	if n, err := Repo[GeoFirma](db).Query(ctx).Count(); err != nil || n != 2 {
-		t.Errorf("Firmen: %d (%v), erwartet 2", n, err)
+	if n, err := Repo[GeoFirma](db).Query(ctx).Count(); err != nil || n != 4 {
+		t.Errorf("Firmen: %d (%v), erwartet 4", n, err)
 	}
 }
