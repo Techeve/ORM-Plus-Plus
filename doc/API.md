@@ -518,7 +518,7 @@ err = accounts.Update(ctx, acc)           // Versionskonflikt ⇒ ErrVersionConf
 err = accounts.Delete(ctx, acc.ID)
 ```
 
-**`Upsert`:** Legt die Zeile an oder überschreibt die vorhandene mit den übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur beim Anlegen. Was eine vorhandene Zeile behalten soll, bekommt das Tag `immutable` (etwa `CreatedAt`), sonst schreibt ein leer übergebenes Feld den leeren Wert. Ausnahme: Ein `enum`-Feld, dessen Menge `""` nicht enthält, behält bei leerem Wert den gespeicherten. Version, Vorgabe- und `autocreate`-Felder liest `Upsert` aus der gespeicherten Zeile ins Objekt zurück.
+**`Upsert`:** Legt die Zeile an oder überschreibt die vorhandene mit den übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur beim Anlegen. Was eine vorhandene Zeile in jedem Fall behalten soll, bekommt das Tag `immutable`, sonst schreibt ein leer übergebenes Feld den leeren Wert. Zwei Ausnahmen: Leer übergeben behalten `autocreate`-Felder und `enum`-Felder, deren Menge `""` nicht enthält, den gespeicherten Wert. Version, Vorgabe- und `autocreate`-Felder liest `Upsert` aus der gespeicherten Zeile ins Objekt zurück.
 
 **Verweise und Löschen:** `Delete` und die `ondelete`-Regeln sind eine Einheit: alles oder nichts, auch innerhalb einer eigenen `Tx`, die danach nutzbar bleibt.
 

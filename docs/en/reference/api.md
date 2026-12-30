@@ -471,7 +471,7 @@ err = accounts.Update(ctx, acc)           // version conflict ⇒ ErrVersionConf
 err = accounts.Delete(ctx, acc.ID)
 ```
 
-**`Upsert`:** creates the row or overwrites the existing one with the values passed, **empty ones included**. `default` and `autocreate` apply only when the row is created. Tag whatever an existing row should keep as `immutable` (such as `CreatedAt`), otherwise a field passed empty writes the empty value. Exception: an `enum` field whose set lacks `""` keeps the stored value when empty. `Upsert` reads version, default and `autocreate` fields back from the stored row into the object.
+**`Upsert`:** creates the row or overwrites the existing one with the values passed, **empty ones included**. `default` and `autocreate` apply only when the row is created. Tag whatever an existing row must always keep as `immutable`, otherwise a field passed empty writes the empty value. Two exceptions: passed empty, `autocreate` fields and `enum` fields whose set lacks `""` keep the stored value. `Upsert` reads version, default and `autocreate` fields back from the stored row into the object.
 
 **References and deletion:** `Delete` and the `ondelete` rules are one unit: all or nothing, also inside your own `Tx`, which stays usable.
 

@@ -38,9 +38,9 @@ err = accounts.Delete(ctx, acc.ID)
 
 **`Upsert`** creates the row or overwrites the existing one with the values you
 pass, **empty ones included**. `default` and `autocreate` apply only when the row
-is created. Tag whatever an existing row should keep as `immutable` (such as
-`CreatedAt`). Exception: an `enum` field whose set lacks `""` keeps the stored
-value when you pass an empty one. Version, default and `autocreate` fields hold
+is created. Tag whatever an existing row must always keep as `immutable`. Two
+exceptions: `autocreate` fields and `enum` fields whose set lacks `""` keep the
+stored value when you pass an empty one. Version, default and `autocreate` fields hold
 the stored values in the object afterwards. If the ID belongs to another tenant,
 `Upsert` returns `ErrUniqueConflict`.
 

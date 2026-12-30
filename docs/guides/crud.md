@@ -38,9 +38,9 @@ err = accounts.Delete(ctx, acc.ID)
 
 **`Upsert`** legt die Zeile an oder überschreibt die vorhandene mit den
 übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur
-beim Anlegen. Was eine vorhandene Zeile behalten soll, bekommt das Tag
-`immutable` (etwa `CreatedAt`). Ausnahme: Ein `enum`-Feld ohne `""` in der Menge
-behält bei leerem Wert den gespeicherten. Version, Vorgabe- und
+beim Anlegen. Was eine vorhandene Zeile in jedem Fall behalten soll, bekommt das
+Tag `immutable`. Zwei Ausnahmen: `autocreate`-Felder und `enum`-Felder ohne `""`
+in der Menge behalten bei leerem Wert den gespeicherten. Version, Vorgabe- und
 `autocreate`-Felder stehen danach so im Objekt, wie sie gespeichert sind. Gehört
 die ID einem anderen Tenant, meldet `Upsert` `ErrUniqueConflict`.
 
