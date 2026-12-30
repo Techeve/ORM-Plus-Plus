@@ -521,6 +521,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			plan.BatchSize = 1000
 		}
 	}
+	// Mit 0 gälte jede Datenbank als leer, die Drift-Prüfung liefe nie.
+	if d.schemaVersion < 1 {
+		return fmt.Errorf("orm: SchemaVersion %d — Versionen beginnen bei 1", d.schemaVersion)
+	}
 	if err := d.reg.resolve(); err != nil {
 		return err
 	}
@@ -601,7 +605,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 
 	switch {
 	case st.current == 0:
-		if err := d.install(ctx, sum); err != nil {
+		if err := d.install(ctx, st, sum); err != nil {
 			return err
 		}
 	case d.schemaVersion < st.current:
@@ -661,13 +665,16 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 }
 
 // install bringt eine Datenbank ohne Stand direkt auf die deklarierte Version, ohne Schritte.
-func (d *DB) install(ctx context.Context, sum string) error {
+func (d *DB) install(ctx context.Context, st schemaState, sum string) error {
 	if err := d.applySchema(ctx); err != nil {
 		return err
 	}
-	// Eine abgebrochene Installation hat Tabellen ohne ihre Indizes hinterlassen.
-	if err := d.addMissingIndexes(ctx); err != nil {
-		return err
+	// Eine abgebrochene Installation hat Tabellen ohne ihre Indizes hinterlassen. Steht
+	// schon ein Stand 0 da, ist die Anlage in Betrieb: dort meldet der Abgleich Dubletten.
+	if st.checksum == "" {
+		if err := d.addMissingIndexes(ctx); err != nil {
+			return err
+		}
 	}
 	return d.writeSchemaState(ctx, d.q(), schemaState{current: d.schemaVersion, phase: phaseIdle, checksum: sum})
 }
