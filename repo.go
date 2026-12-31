@@ -310,6 +310,9 @@ func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 			vals = append(vals, oldVersion+1)
 			continue
 		}
+		if f.required && fv.IsZero() {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
+		}
 		if err := checkEnum(r.m, f, fv); err != nil {
 			return err
 		}
