@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,4 +72,37 @@ func TestNichtSpeicherbarePayloadsWerdenAbgelehnt(t *testing.T) {
 	}
 	_, err := tk.Append(ctx, TicketOpened{Title: `\u0000 als Text`})
 	mussOk(t, err)
+}
+
+// Text, der schon so in der Datenbank steht, hält weder Änderungen an anderen Feldern noch
+// Sicherungen auf.
+func TestVorhandenerTextBleibtNutzbar(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db, ctx := merkblattDB(t)
+	if !db.dial.keepsAnyText() {
+		t.Skip("die Datenbank nimmt solchen Text gar nicht an")
+	}
+	tenant, _ := tenantFrom(ctx)
+	blatt := &Merkblatt{Text: "alt", Frei: "x", Roh: json.RawMessage(`1`), Geheim: "g"}
+	mussOk(t, Repo[Merkblatt](db).Insert(ctx, blatt))
+	setzeSpalte(t, db, "merkblatt", "text", blatt.ID, "a\x00b")
+	setzeSpalte(t, db, "merkblatt", "roh", blatt.ID, `{"a":1,"a":"\u0000"}`)
+
+	got := mussLesen[Merkblatt](t, db, ctx, blatt.ID)
+	got.Geheim = "neu"
+	mussOk(t, Repo[Merkblatt](db).Update(ctx, got))
+	got.Geheim = "noch neuer"
+	mussOk(t, Repo[Merkblatt](db).Upsert(ctx, got))
+	got.Text = "c\x00d"
+	if err := Repo[Merkblatt](db).Update(ctx, got); !errors.Is(err, ErrInvalidValue) {
+		t.Errorf("neuer unzulässiger Text: %v", err)
+	}
+
+	strom := export(t, db, tenant)
+	mussOk(t, db.Tenants().Archive(bg, tenant))
+	mussOk(t, db.Tenants().Import(bg, tenant, bytes.NewReader(strom)))
+	if zurueck := mussLesen[Merkblatt](t, db, ctx, blatt.ID); zurueck.Text != "a\x00b" || zurueck.Geheim != "noch neuer" {
+		t.Errorf("nach dem Import: %+v", zurueck)
+	}
 }

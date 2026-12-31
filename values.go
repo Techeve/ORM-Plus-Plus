@@ -141,11 +141,22 @@ func encodeJSON(f *field, v reflect.Value, check func(string, []byte) error) (an
 	return string(b), nil
 }
 
-// encodeKept kodiert vorhandenen Bestand neu (Import, Umbau, Projektion):
-// Schon gespeicherte doppelte Schlüssel halten ihn nicht auf.
+// encodeKept kodiert vorhandenen Bestand neu (Import, Umbau, Projektion): Was schon
+// gespeichert sein kann, hält ihn nicht auf. Abgelehnt wird nur, was die Datenbank ablehnt.
 func encodeKept(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
-	if f.dk == dJSON {
-		return encodeJSON(f, v, checkEncodable)
+	switch {
+	case f.dk == dJSON:
+		return encodeJSON(f, v, func(name string, data []byte) error {
+			if d.dial.keepsAnyText() {
+				return nil
+			}
+			return checkAccepted(name, data)
+		})
+	case f.dk == dString && d.dial.keepsAnyText():
+		if v = reflect.Indirect(v); !v.IsValid() {
+			return nil, nil
+		}
+		return v.String(), nil
 	}
 	return encodeField(d, f, cell, v)
 }

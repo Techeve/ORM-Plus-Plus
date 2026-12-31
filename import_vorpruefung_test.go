@@ -108,6 +108,10 @@ func TestImportPrueftAllesVorDemLeeren(t *testing.T) {
 		"Aggregat verweist auf fremde Zeile": {[]satz{prEreignis(db, eins, 1, "angelegt",
 			PrAngelegt{Name: "z", Kunde: &fremd.ID})}, ErrInvalidReference},
 	}
+	if db.dial.keepsAnyText() { // dort kann solcher Text im Bestand stehen und muss zurück
+		delete(faelle, "NUL im Text")
+		delete(faelle, "Stand nicht speicherbar")
+	}
 	for name, f := range faelle {
 		strom := sicherung(t, db, f.saetze...)
 		for art, r := range map[string]io.Reader{

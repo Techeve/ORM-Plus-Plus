@@ -68,6 +68,9 @@ type dialect interface {
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
 	blobColumnSQL(q queryer, table, col string) ([]string, error)
+	// keepsAnyText: Die Datenbank nimmt auch Text mit NUL-Byte oder ungültigem UTF-8 an,
+	// im Bestand kann er also stehen.
+	keepsAnyText() bool
 	// maxIndexEntry ist die Länge in Byte, ab der ein Indexeintrag scheitern kann (0 = keine Grenze).
 	maxIndexEntry() int
 	// inList ist "Spalte unter diesen Werten" mit ihren Parametern.

@@ -142,6 +142,8 @@ func (sqliteDialect) zeroLiteral(k colKind) string {
 
 func (sqliteDialect) autoPK() string { return "INTEGER PRIMARY KEY" }
 
+func (sqliteDialect) keepsAnyText() bool { return true }
+
 func (sqliteDialect) maxIndexEntry() int { return 0 }
 
 func (sqliteDialect) limitAll() string { return "-1" }

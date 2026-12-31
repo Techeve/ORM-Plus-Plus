@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -178,6 +179,30 @@ func (r *repo[T]) checkLimits(ctx context.Context, rv reflect.Value, tenant ID, 
 func limitError(m *model, f *field) error {
 	return fmt.Errorf("%w: %s.%s über der Grenze (indexierter Text je Index höchstens %d Byte, JSON-Zahlen höchstens %d Stellen)",
 		ErrInvalidValue, m.name, f.name, maxIndexedBytes, maxJSONDigits)
+}
+
+// keptValue lässt einen unzulässigen Wert stehen, wenn er in der Zeile schon so gespeichert
+// ist; sonst bleibt es beim Fehler refused.
+func (r *repo[T]) keptValue(ctx context.Context, tenant ID, cell cellRef, f *field, fv reflect.Value, refused error) (any, error) {
+	if !errors.Is(refused, ErrInvalidValue) {
+		return nil, refused
+	}
+	kept, err := encodeKept(r.h.db(), f, cell, fv)
+	if err != nil {
+		return nil, refused
+	}
+	var raw any
+	where, args := r.h.db().pkScope(ctx, r.m, cell.pk, tenant)
+	query := fmt.Sprintf("SELECT %q FROM %q", f.column, r.m.table) + where
+	switch err := readQ(r.h).QueryRowContext(ctx, query, args...).Scan(&raw); {
+	case err == sql.ErrNoRows:
+		return nil, refused
+	case err != nil:
+		return nil, err
+	case !sameStored(f, kept, raw):
+		return nil, refused
+	}
+	return kept, nil
 }
 
 // changedField liefert das erste Feld aus over, das anders gespeichert ist.

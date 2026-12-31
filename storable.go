@@ -87,9 +87,16 @@ func checkMembers(name string, data []byte) error {
 	return fmt.Errorf("%w: %s: ein JSON-Schlüssel kommt doppelt vor", ErrInvalidValue, name)
 }
 
-// checkEncodable prüft, was auch für schon gespeichertes JSON gilt.
 func checkEncodable(name string, data []byte) error {
-	problem := documentProblem(data)
+	if problem := documentProblem(data); problem != "" {
+		return fmt.Errorf("%w: %s: %s", ErrInvalidValue, name, problem)
+	}
+	return checkAccepted(name, data)
+}
+
+// checkAccepted: PostgreSQL nimmt kein NUL-Zeichen und nur gültiges UTF-8 in JSON.
+func checkAccepted(name string, data []byte) error {
+	problem := textProblem(string(data))
 	if problem == "" && escapedNUL(data) {
 		problem = "Text mit NUL-Byte lässt sich nicht speichern"
 	}

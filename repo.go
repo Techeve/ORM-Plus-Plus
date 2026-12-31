@@ -120,7 +120,9 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 
 		v, err := encodeField(d, f, cell, fv)
 		if err != nil {
-			return nil, err
+			if v, err = r.keptValue(ctx, tenant, cell, f, fv, err); err != nil {
+				return nil, err
+			}
 		}
 		if f.version {
 			v = int64(0) // die Engine zählt, eine neue Zeile beginnt bei 0
@@ -344,7 +346,9 @@ func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 		}
 		v, err := encodeField(r.h.db(), f, cell, fv)
 		if err != nil {
-			return err
+			if v, err = r.keptValue(ctx, tenant, cell, f, fv, err); err != nil {
+				return err
+			}
 		}
 		vals = append(vals, v)
 	}
