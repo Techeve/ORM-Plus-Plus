@@ -25,7 +25,10 @@ orm.Topology(db,
   Additiv, kein Sondermodus. `Migrate` gleicht die Partitionen bei **jedem**
   Lauf gegen die Topologie ab, auch ohne neue Schema-Version. Zeilen der neuen
   Region aus der DEFAULT-Partition ziehen mit um, auch nebenher geschriebene;
-  ein abgebrochener Lauf setzt fort.
+  ein abgebrochener Lauf setzt fort. Während dieser Übernahme wartet das
+  Schreiben, auf YugabyteDB fehlen die Zeilen der Region so lange beim Lesen.
+  Ein sehr großes Aggregat zieht in einer Transaktion um. Eine Instanz mit
+  älterer `SchemaVersion` legt keine neuen Regionen an.
 - **Region entfernen** = aus der Deklaration nehmen, ausrollen, dann
   `db.RemoveRegion(ctx, name)`. Der Name muss registriert sein, sonst
   `ErrRegionNotActive`. Hält die Region noch Daten, schlägt der Aufruf mit
@@ -38,11 +41,9 @@ orm.Topology(db,
 Sobald eine Topologie deklariert ist, partitioniert ORM++ auf PG/YB
 **sämtliche** Tabellen eines Nicht-GeoGlobal-Models nach `geo` — CRUD-Tabellen,
 ES-Read-Models, Event-Logs, Archive und Snapshots. Die API ändert sich dadurch
-nicht. Bestehende Installationen mit unpartitionierten
-Tabellen überführt `Migrate` selbsttätig (wiederaufnehmbar; den ersten
-`Migrate` nach dem Upgrade in eine ruhige Phase legen). Verletzen doppelte Werte
-dabei eine Eindeutigkeit, bricht `Migrate` ab und nennt Tabelle und Spalten; die
-Alt-Tabelle bleibt stehen, nach dem Bereinigen setzt der nächste Lauf fort.
+nicht. Bestehende Installationen mit unpartitionierten Tabellen überführt
+`Migrate` selbsttätig. Den ersten `Migrate` nach dem Upgrade in eine ruhige
+Phase legen, denn die Tabellen werden [umgebaut](#umbau-einer-tabelle).
 
 ### Zugriffe bleiben in der Heimatregion
 
@@ -85,15 +86,25 @@ kein natives Pendant haben:
 
 - **Referenzen auf partitionierte Ziele**: Existenz- und Tenant-Prüfung beim
   Schreiben, `restrict` vor dem Löschen, `setnull`/`cascade` als Emulation in
-  der Lösch-Transaktion.
+  der Lösch-Transaktion. Hat die Datenbank noch einen Fremdschlüssel, obwohl
+  ORM++ die Regel durchsetzt, weil `ondelete` nachträglich geändert wurde,
+  prüft `restrict` alle Regionen.
 - **Unique-Constraints**: Eindeutigkeit gilt je Region. In der Heimatregion
   meldet ORM++ einen doppelten Wert mit `orm.ErrUniqueConflict`, derselbe Wert
   in einer anderen Region bleibt unbemerkt. Eine Prüfung über alle Regionen
   würde beim Ausfall einer Region jedes Schreiben aufhalten.
   - Ohne Heimatregion (Liste oben) prüfen `Insert`, `InsertMany`, `Update` und
-    `Upsert` alle Regionen. Zwei zeitgleiche Schreibzugriffe in verschiedenen
-    Regionen können sich dabei verpassen.
-  - `UpdateSet` und `Append` prüfen immer nur die Region der Zeile.
+    `Upsert` alle Regionen. `Insert`, `Update` und `Upsert` sperren die Werte
+    dabei bis zum Ende der Transaktion, sodass sich zeitgleiche Schreibzugriffe
+    nicht verpassen. Keine Sperre nehmen `InsertMany`, `Import` und YugabyteDB
+    bis 2024.2, das keine Advisory-Sperren kennt.
+  - `UpdateSet` und `Append` prüfen nur die Region der Zeile.
+- **Primärschlüssel:** Ohne Heimatregion prüfen `Insert`, `InsertMany` und
+  `Upsert` eine selbst vorgegebene ID über alle Regionen und Tenants
+  (`ErrUniqueConflict`). Zwei gleichzeitige Einfügungen derselben ID in
+  verschiedenen Regionen können sich verpassen; im Heimat-Kontext ist eine ID nur
+  je Region eindeutig. Liegt eine ID in mehreren Regionen, meldet `Get`
+  `ErrIntegrity`, und `Update`/`Delete` ohne Heimatregion treffen beide Zeilen.
   - Muss ein Wert über alle Regionen eindeutig sein, etwa ein Anmeldename,
     gehört er in ein `GeoGlobal`-Modell.
   - SQLite hält alle Regionen in einer Tabelle und lehnt den doppelten Wert
@@ -144,32 +155,52 @@ deklarierten Tablespace, meldet `Migrate` `ErrPlacementMismatch`, statt eine
 Umbindung vorzutäuschen.
 :::
 
+## Umbau einer Tabelle
+
+Muss `Migrate` eine Tabelle neu aufbauen, etwa um sie zu partitionieren oder auf
+`GeoGlobal` umzustellen, baut ORM++ sie unter vorläufigem Namen
+(`<tabelle>_ormppneu`), füllt sie und tauscht erst am Schluss. Unter dem echten
+Namen steht immer der vollständige Stand. Die abgelöste Tabelle
+(`<tabelle>_ormppweg`) wird danach gelöscht.
+
+- **Schreiben wartet** auf PostgreSQL, bis der Umbau fertig ist. Lesen läuft
+  weiter. Scheitert der erste Tausch an laufenden Lesezugriffen, wartet beim
+  nächsten Versuch auch das Lesen.
+- **YugabyteDB** weist Schreibzugriffe während des Umbaus mit SQLSTATE `40001`
+  ab. ORM++ wiederholt sie wie andere Schreibkonflikte; dauert es länger, erhält
+  der Aufrufer den Datenbankfehler. Zwischen den beiden Umbenennungen fehlt die
+  Tabelle für einen Augenblick (`relation does not exist`). Fällt die bauende
+  Instanz aus, endet die Schreibsperre nach 30 s.
+- **Abbruch:** Der alte Stand bleibt in Betrieb, der nächste `Migrate` baut neu.
+- **Dubletten:** Verletzen Zeilen eine Eindeutigkeit, bricht `Migrate` ab und
+  nennt Tabelle und Spalten. In der Tabelle selbst bereinigen (je Wert eine Zeile
+  behalten) und `Migrate` erneut starten.
+- **Sperren:** Auf eine Sperre für die Schemaänderung wartet ORM++ in kurzen
+  Anläufen, höchstens fünf Minuten, und warnt nach einer Minute.
+- **Export:** Wird während eines Exports eine Tabelle umgebaut, endet er mit
+  `ErrMigrationPending`; danach erneut exportieren. Ein laufender Export hält das
+  Aufräumen auf. Nach fünf Minuten scheitert `Migrate`, der nächste Start setzt
+  fort.
+- **Weitere Instanzen** warten in `Migrate`, bis der Umbau fertig ist, und
+  übernehmen, wenn die bauende Instanz ausfällt. Eine Instanz mit älterer
+  `SchemaVersion` ändert am Aufbau nichts.
+
 ## Umstellung eines partitionierten Modells auf GeoGlobal
 
-Wechselt ein bisher geo-partitioniertes CRUD-Modell auf `orm.GeoGlobal()`,
-baut `Migrate` die Tabelle um: Indizes und Tabelle werden beiseite benannt
-(`<tabelle>_vorglobal`), die Tabelle entsteht unpartitioniert in der
-Standardplatzierung, die Zeilen werden kopiert (mit ihrem Geo-Etikett), und die
-Alt-Tabelle fällt weg. Die Fremdschlüssel der Kindtabellen auf das nun
-unpartitionierte Ziel legt `Migrate` an, wo der Bestand sie erfüllt; sonst steht
-eine Warnung im Log, und ORM++ setzt die Löschregel selbst durch. Der Umbau ist
-wiederaufnehmbar; er läuft beim nächsten `Migrate` an der Marke weiter.
+Wechselt ein bisher geo-partitioniertes CRUD-Modell auf `orm.GeoGlobal()`, baut
+`Migrate` die Tabelle [um](#umbau-einer-tabelle): Sie entsteht unpartitioniert in
+der Standardplatzierung, die Zeilen behalten ihr Geo-Etikett. Die Fremdschlüssel
+der Kindtabellen auf das nun unpartitionierte Ziel legt `Migrate` an, wo der
+Bestand sie erfüllt; sonst steht eine Warnung im Log, und ORM++ setzt die
+Löschregel selbst durch.
 
 Die Zeilen werden in Stapeln zu 5000 kopiert (nach Schlüsselbereich, jeder
 Stapel ein eigener kurzer Befehl). Ein `statement_timeout` in der DSN reißt die
-Umstellung deshalb auch bei Millionen Zeilen nicht ab, und ein Abbruch mitten
-im Kopieren verliert nichts: die Alt-Tabelle bleibt, der nächste `Migrate`
-überspringt bereits Kopiertes und macht weiter. Gemessen: 1,5 Mio. Zeilen
-unter `statement_timeout=8000` in rund zwei Minuten (PostgreSQL 16). Schreiben
-auf das Modell während der Umstellung ist nicht vorgesehen — Instanzen vorher
-stoppen oder das Modell in einem Wartungsfenster umstellen. Regionen, die nicht
-mehr deklariert sind, stören nicht: die Zeilen behalten ihr Geo-Etikett.
+Umstellung deshalb auch bei Millionen Zeilen nicht ab. Regionen, die nicht mehr
+deklariert sind, stören nicht.
 
-Eindeutigkeit gilt danach über alle Regionen. Stehen in der Alt-Tabelle
-Dubletten über Regionen hinweg (etwa nach einem Wettlauf zweier Knoten),
-bricht `Migrate` mit dem Namen der verletzten Eindeutigkeit ab. Dubletten in
-`<tabelle>_vorglobal` bereinigen (je Wert eine Zeile behalten), `Migrate`
-erneut starten.
+Eindeutigkeit gilt danach über alle Regionen. Dubletten über Regionen hinweg vor
+der Umstellung bereinigen, sonst bricht `Migrate` ab.
 
 **Event-sourced Modelle** baut ORM++ nicht um: `Migrate` meldet mit Tabellennamen
 und Vorgehen, dass Read-Model, Archiv und Snapshots von Hand als normale
@@ -195,9 +226,12 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
 - Umgezogene Events, auch archivierte, bekommen neue `seq`-Werte am Ende der
   Zielregion (die Geo-Sequenz ist pro Region monoton). Projektionen dort wenden
   sie als Nachzügler erneut an — at-least-once, idempotent.
+- Vor der ersten Änderung prüft `MoveTenant`, dass in der Zielregion keine ID
+  des Mandanten einem anderen Mandanten gehört (`ErrUniqueConflict`).
 - `MoveTenant` läuft stapelweise und ist idempotent: nach einem Abbruch setzt
   ein erneuter Aufruf ihn fort. Ein Stapel nimmt ganze Aggregate samt Archiv und
-  Snapshots mit.
+  Snapshots mit, höchstens 500 Events; ein größeres Aggregat zieht allein um.
+  Gesperrt wird je Stapel.
 - Was während des Umzugs mit der alten Heimat entsteht, holt `MoveTenant` in
   weiteren Durchgängen nach, höchstens fünf. Liegt dann noch etwas außerhalb der
   Zielregion, liefert es `ErrRegionHasData`.

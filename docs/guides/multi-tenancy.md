@@ -73,13 +73,20 @@ err = tenants.Import(orm.WithGeo(ctx, "eu-central"), id, r)
 
 Worauf Verlass ist:
 
-- **Erst prüfen, dann löschen.** Jeder Satz wird geprüft, bevor er
-  geschrieben wird; ein fehlerhafter Strom ergibt `ErrInvalidExport`. Hält der
-  Tenant Daten, prüft der Import den ganzen Strom, bevor er etwas löscht.
-  Dafür liest er ihn zweimal: Ein `io.ReadSeeker` wird zurückgespult, jeder
-  andere Strom landet verschlüsselt in einer Datei in `os.TempDir()`, die danach
-  wieder verschwindet. Ein leerer Tenant wird stapelweise geprüft und
-  geschrieben.
+- **Erst prüfen, dann ändern.** Vor der ersten Änderung prüft der Import den
+  ganzen Strom, auch für einen leeren Tenant. Scheitert etwas, bleibt der Tenant,
+  wie er war. Dafür liest er den Strom zweimal: Ein `io.ReadSeeker` wird
+  zurückgespult, jeder andere Strom landet verschlüsselt in einer Datei in
+  `os.TempDir()`, die danach wieder verschwindet. `required` erzwingt der Import
+  nicht.
+- **Unterschrieben.** Mit `orm.Integrity` oder `orm.Encryption` unterschreibt
+  `Export` den Auszug. Einen veränderten Auszug lehnt der Import immer ab
+  (`ErrInvalidExport`). Einen ohne Unterschrift oder mit unbekanntem Schlüssel,
+  etwa eine Sicherung aus einer älteren Version oder einer anderen Anlage, nimmt
+  er nur mit `orm.AllowUnsigned()`. Eine Anlage ohne Schlüssel unterschreibt und
+  prüft nicht.
+- **Ein Satz höchstens 64 MiB.** Größere Zeilen, Events oder Snapshots lehnt der
+  Import ab.
 - **Einer zur Zeit.** Je Tenant läuft ein Import, `Purge` oder `MoveTenant`,
   sonst `ErrTenantBusy`. Laufen weitere Instanzen, wartet der Import vor dem
   Schreiben rund 16,5 s.
@@ -105,7 +112,8 @@ Worauf Verlass ist:
   nicht die des Exports; bei mehreren Regionen ist `orm.WithGeo` Pflicht.
   Sonst zerstreute jedes Zurückspielen die Daten wieder über die Regionen.
 - **Weiterschreiben geht nahtlos.** Events landen am Ende der Geo-Sequenz
-  der Zielregion; Read-Models werden aus ihnen neu projiziert.
+  der Zielregion; Read-Models werden aus ihnen neu projiziert. Snapshots kommen
+  nicht aus dem Strom, die legt der Worker an.
 - **Fremde Schemastände werden abgelehnt**, nicht still eingespielt
   (`ErrExportSchemaMismatch`) — bewusst zulassen mit
   `orm.AllowSchemaDrift()`.

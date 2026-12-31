@@ -34,8 +34,15 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 
 Die Transformation läuft im Backfill und für jede spätere Änderung der alten
 Generation. Tenant und Region bleiben, ebenso die ID, wenn die Transformation
-keine setzt. `required`, `enum` und Verweise gelten im Tenant der Zeile. Ein
-Fehler im Backfill nennt Tabelle und Primärschlüssel.
+keine setzt. `required`, `enum` und Verweise gelten im Tenant der Zeile.
+
+Lehnt das neue Model eine Zeile ab (Fehler oder Panik der Transformation,
+Pflichtfeld, `enum`, Verweis oder ein anderer Fehler an ihren Daten), wird sie
+[zurückgestellt](#zurückgestellte-änderungen): `Migrate` läuft durch und warnt,
+`FinalizeMigration` endet mit `ErrMigrationPending`, solange welche bleiben.
+Scheitern gleich die ersten zehn Zeilen, bricht `Migrate` ab, ebenso immer, wenn
+ein Schlüssel fehlt. Die Meldung nennt Tabelle und Primärschlüssel; hat das alte
+Model `encrypted`-Felder, nennt sie nur die Art des Fehlers.
 
 Bis `FinalizeMigration` sind Umzüge gesperrt: `MoveTenant` und ein `SetGeo`, das
 etwas verlegen müsste, liefern `ErrMigrationPending`
@@ -45,11 +52,22 @@ Setzt die Transformation eine eigene ID, merkt sich ORM++ die Zuordnung zur
 Alt-Zeile. Spätere Änderungen und Löschungen treffen so dieselbe Zeile. Ein
 `version`-Wert der Transformation gilt nur beim Anlegen.
 
+Liegt unter der ID schon eine Zielzeile, die nicht aus dieser Alt-Zeile stammt,
+ist das `ErrUniqueConflict` und die Zeile wird zurückgestellt. Trägt ein Tenant
+dieselbe ID in zwei Regionen, teilen sich beide Zeilen eine Zuordnung, und eine
+von beiden kann zurückgestellt werden: solche doppelten IDs vorher bereinigen.
+
+Ist die Alt-Tabelle mit [`orm.Verified`](/guides/integrity/) versiegelt, prüft
+der Umbau jede Zeile beim Lesen. Dafür braucht er `orm.Integrity` oder
+`orm.Encryption`.
+
 :::caution
 Steht eine Migration beim Update der Bibliothek schon im Backfill oder
-Dual-Write und vergibt eigene IDs, fehlt die Zuordnung für die schon
-übertragenen Zeilen. Spätere Änderungen der alten Generation erreichen sie
-nicht. Solche Migrationen vor dem Update abschließen.
+Dual-Write, gelten die neuen Prüfungen für die schon übertragenen Zeilen nicht.
+Mit eigenen IDs fehlt deren Zuordnung, spätere Änderungen der alten Generation
+erreichen sie nicht. Eine alte Löschvormerkung ohne Tenant, die sich nicht
+eindeutig zuordnen lässt, hält `FinalizeMigration` auf. Solche Migrationen vor
+dem Update abschließen.
 :::
 
 ## Ausführung
@@ -86,7 +104,8 @@ wachsendem Abstand (bis 10 Minuten) erneut versucht. Nur spätere Änderungen
 derselben Zeile warten, alle anderen laufen weiter. Das Log meldet Tabelle,
 Schlüssel und Fehler, `MigrationStatus` zählt sie in `Deferred`.
 `FinalizeMigration` versucht sie sofort erneut und endet mit
-`ErrMigrationPending`, solange welche bleiben.
+`ErrMigrationPending`, solange welche bleiben. Zeilen, die schon beim
+[Umbau](#umbau-mit-replacemodel) abgelehnt wurden, warten auf demselben Weg.
 
 ## Rollout im Cluster
 

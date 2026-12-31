@@ -42,13 +42,16 @@ then add `orm.SealOnly()` again, switch the key, call `SealExisting` and remove
 |---|---|
 | Field changed, row inserted or copied | yes |
 | Row moved to another tenant | yes |
-| Value stored differently (binary instead of text, time written another way) | yes |
+| Value stored differently (binary instead of text, time written another way, `'null'` instead of `NULL`, `1.0` in an integer field) | yes |
 | Check value deleted or taken from another row | yes |
 | Row copied to another region (only with a topology) | only by `Get`, on writes and with `VerifyIntegrity` |
 | Row deleted | no |
 | Older, genuine state of the same row put back | no |
 | Region changed (`geo`) | no |
 | Change made with knowledge of the key | no |
+
+Equivalent are `NULL` and empty for an unencrypted `*[]byte`, `null` for map,
+slice and interface, and `5` and `5.0` in float and `any` fields.
 
 `Get`, `First`, `All`, `Iter` and the tenant export check every row they read.
 `Count` and `Exists` read no rows and check nothing: never base permissions on
@@ -76,6 +79,10 @@ rows have no check value yet:
 `SealExisting` declares the current content of the table to be genuine. That is
 why ORM++ never calls it by itself. If you skip step 3, the next `Migrate`
 returns an error before anything is changed.
+
+Rows that are not stored the way ORM++ writes them cannot be sealed. All others
+get their check value, `SealExisting` returns `ErrIntegrity` with the count and up
+to 20 rows. Correct those rows and call `SealExisting` again.
 
 ## Adding and removing fields
 
@@ -114,7 +121,7 @@ own key. Then introduce the protection again as described above.
 
 `Insert` and `Get` need no extra query. `Update` and `Upsert` first read the row
 and take longer by that one query. `UpdateSet` reads and checks all
-matching rows and writes them in batches of 100, which takes several times as
+matching rows and writes them in batches of at most 100, which takes several times as
 long for large numbers of rows.
 `Verified` makes sense for tables that permissions depend on, such as users,
 logins and memberships, not for tables with very many writes.

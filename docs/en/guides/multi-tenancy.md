@@ -73,12 +73,18 @@ err = tenants.Import(orm.WithGeo(ctx, "eu-central"), id, r)
 
 What you can rely on:
 
-- **Check first, delete later.** Every record is checked before it is written;
-  a faulty stream yields `ErrInvalidExport`. If the tenant holds data, the import
-  checks the whole stream before it deletes anything. It reads the stream twice
-  for that: an `io.ReadSeeker` is rewound, any other stream goes encrypted into a
-  file in `os.TempDir()` that is removed afterwards. An empty tenant is checked
-  and written batch by batch.
+- **Check first, then change.** Before the first change the import checks the
+  whole stream, for an empty tenant too. If anything fails, the tenant stays as it
+  was. It reads the stream twice for that: an `io.ReadSeeker` is rewound, any
+  other stream goes encrypted into a file in `os.TempDir()` that is removed
+  afterwards. The import does not enforce `required`.
+- **Signed.** With `orm.Integrity` or `orm.Encryption`, `Export` signs the export.
+  The import always refuses an altered export (`ErrInvalidExport`). An export
+  without a signature or with an unknown key, for instance a backup from an older
+  version or from another installation, is accepted only with
+  `orm.AllowUnsigned()`. An installation without keys neither signs nor verifies.
+- **A record is at most 64 MiB.** The import refuses larger rows, events or
+  snapshots.
 - **One at a time.** One import, `Purge` or `MoveTenant` runs per tenant, else
   `ErrTenantBusy`. If other instances are running, the import waits about 16.5 s
   before writing.
@@ -101,7 +107,8 @@ What you can rely on:
   export's; with several regions `orm.WithGeo` is mandatory. Otherwise
   every restore would scatter the data across regions again.
 - **Writing continues seamlessly.** Events land at the end of the target
-  region's geo sequence; read models are re-projected from them.
+  region's geo sequence; read models are re-projected from them. Snapshots are
+  not taken from the stream, the worker creates them.
 - **Foreign schema states are rejected**, never silently applied
   (`ErrExportSchemaMismatch`) — allow deliberately with
   `orm.AllowSchemaDrift()`.

@@ -48,7 +48,8 @@ db.StartWorkers(ctx)        // trivial: one region, one process
 
 **N identical app instances (Postgres/Yugabyte):** identical code — each
 instance calls `Migrate` (only the lease winner works) and `StartWorkers`
-(leases distribute the work). No special case.
+(leases distribute the work). No special case. While a table is being
+[rebuilt](/en/guides/geo/#rebuilding-a-table), the others wait in `Migrate`.
 
 **Dedicated worker processes:** same binary, the instance only serves
 background work:
@@ -70,7 +71,8 @@ db.StartWorkers(ctx)
   takes over at the checkpoint.
 - **`Append`/CRUD during migration:** allowed at any time (online migration);
   the engine handles dual-write.
-- **Broken aggregate** (error or panic in `Apply`/upcaster): the others keep
-  going. The projection skips it, reports it in the log and catches it up later.
+- **Broken aggregate** (error or panic in `Apply`/upcaster, or longer than 10 s):
+  the others keep going. The projection skips it, reports it in the log and
+  catches it up later.
 - **Network split to the DB:** operations return pool errors; workers pause and
   resume at the checkpoint after reconnect.

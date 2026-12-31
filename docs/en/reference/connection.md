@@ -27,6 +27,18 @@ fails.
 Reads outside a transaction also see data of a transaction that is still open and
 may be rolled back. A database file does not have this limitation.
 
+**SQLite file:** a new database file is created with mode `0600`, existing ones
+stay as they are. Deleted content is overwritten (`secure_delete`).
+
+**TLS (Postgres/YugabyteDB):** if neither the DSN (`sslmode`) nor `PGSSLMODE` says
+anything about TLS and the connection to another machine may come up unencrypted,
+`Open` logs a warning. `sslmode=verify-full` is recommended.
+
+**A database of its own:** ORM++ should ideally have a database of its own. If it
+shares one with other roles, those should not have `EXECUTE` on the advisory lock
+functions (`pg_advisory_*`, `pg_try_advisory_*`): a foreign lock under the same
+key holds ORM++ up.
+
 **Connection pool (Postgres/YugabyteDB):** whoever waits first gets a connection
 first. The defaults can be changed in the DSN:
 

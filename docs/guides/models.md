@@ -45,7 +45,7 @@ type ProviderAccount struct {
 | `default=…` | Default, wenn das Feld beim Anlegen den Zero-Value hat |
 | `encrypted` | Feld wird verschlüsselt gespeichert |
 | `immutable` | Write-once: nach dem Insert unveränderlich |
-| `required` | Muss beim Insert gesetzt sein (Zero-Value ⇒ `ErrRequiredField`) |
+| `required` | Muss beim Insert gesetzt sein (Zero-Value ⇒ `ErrRequiredField`) und darf auch später nicht leer werden |
 | `deprecated` | Feld ist zur Entfernung markiert (Expand/Contract) |
 | `-` | Feld wird nicht persistiert |
 
@@ -55,7 +55,15 @@ type ProviderAccount struct {
 in jeder Tabelle vorhanden und werden über den Context gesteuert.
 
 Nicht speichern lassen sich Zeiten mit einem Jahr außerhalb 0–9999 (UTC),
-`NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`).
+`NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`). Das gilt
+auch für Text mit NUL-Byte oder ungültigem UTF-8, für JSON mit `\u0000` oder
+tiefer als 1000 Ebenen und für doppelte Schlüssel in neu geschriebenem JSON.
+
+**Grenzen:** Indexierter Text fasst je Index höchstens 1500 Byte (Felder in
+`index`, `unique`, `prefix` und zusammengesetzten Indizes, `encrypted` zählt
+nicht). JSON-Zahlen müssen in `float64` passen und haben ausgeschrieben höchstens
+400 Stellen. Ein vorhandener Wert darüber darf stehen bleiben, solange er sich
+nicht ändert.
 
 ## Was Migrate ablehnt
 

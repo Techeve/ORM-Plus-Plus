@@ -27,6 +27,19 @@ gedacht. Lesezugriffe außerhalb einer Transaktion sehen dort auch Daten einer n
 offenen Transaktion, die sie womöglich zurückrollt. Eine Datenbankdatei hat diese
 Einschränkung nicht.
 
+**SQLite-Datei:** Eine neue Datenbankdatei entsteht mit den Rechten `0600`,
+vorhandene bleiben, wie sie sind. Gelöschte Inhalte werden überschrieben
+(`secure_delete`).
+
+**TLS (Postgres/YugabyteDB):** Sagt weder die DSN (`sslmode`) noch `PGSSLMODE`
+etwas über TLS und kann die Verbindung zu einem anderen Rechner unverschlüsselt
+zustande kommen, warnt `Open` im Log. Empfohlen ist `sslmode=verify-full`.
+
+**Eigene Datenbank:** Am besten bekommt ORM++ eine eigene Datenbank. Teilt es sie
+mit anderen Rollen, sollten diese kein `EXECUTE` auf die Advisory-Sperren
+(`pg_advisory_*`, `pg_try_advisory_*`) haben: Eine fremde Sperre unter demselben
+Schlüssel hält ORM++ auf.
+
 **Verbindungspool (Postgres/YugabyteDB):** Wer zuerst wartet, bekommt zuerst
 eine Verbindung. Die Vorgaben lassen sich in der DSN ändern:
 

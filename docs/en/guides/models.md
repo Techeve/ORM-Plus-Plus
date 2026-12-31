@@ -45,7 +45,7 @@ type ProviderAccount struct {
 | `default=…` | Default when the field holds the zero value on creation |
 | `encrypted` | Field is stored encrypted |
 | `immutable` | Write-once: unchangeable after insert |
-| `required` | Must be set at insert (zero value ⇒ `ErrRequiredField`) |
+| `required` | Must be set at insert (zero value ⇒ `ErrRequiredField`) and must not become empty later either |
 | `deprecated` | Field is marked for removal (expand/contract) |
 | `-` | Field is not persisted |
 
@@ -55,7 +55,14 @@ pointer fields (`*string`, `*time.Time`) allow `NULL`. You do **not** declare
 and controlled via the context.
 
 Times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above
-`math.MaxInt64` cannot be stored (`ErrInvalidValue`).
+`math.MaxInt64` cannot be stored (`ErrInvalidValue`). The same applies to
+text with a NUL byte or invalid UTF-8, to JSON with `\u0000` or nested deeper
+than 1000 levels, and to duplicate keys in newly written JSON.
+
+**Limits:** indexed text holds at most 1500 bytes per index (fields in `index`,
+`unique`, `prefix` and composite indexes, `encrypted` does not count). JSON
+numbers must fit into `float64` and have at most 400 digits when written out. An
+existing value above that may stay as long as it does not change.
 
 ## What Migrate rejects
 

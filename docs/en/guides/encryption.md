@@ -35,7 +35,10 @@ db, err := orm.Open(orm.Postgres(dsn),
   cannot meaningfully compare ciphertext.
 - **v1 scope:** `encrypted` works on CRUD models. On event-sourced models
   (snapshots and event payloads, also in nested types; `lookup` likewise) it is
-  currently rejected at `Migrate` and follows in a later version.
+  currently rejected at `Migrate` and follows in a later version. It is rejected
+  inside an `orm:"json"` field too, because that is stored in plain text in the
+  database. Declare a secret as a field of its own, or exclude it with
+  `json:"-"`.
 
 ## Values bound to their row
 
@@ -56,7 +59,18 @@ an existing application:
 1. Bring every instance to a version that **reads** bound values.
 2. Bring every instance to a version that **writes** them. `Migrate` then binds
    existing data too. From then on you can only go back as far as step 1.
-3. No earlier than one day later, turn on `orm.RequireBound()`:
+
+After that ORM++ stops accepting unbound values on its own
+(`ErrUnboundCiphertext`): at the earliest one day after the conversion, once no
+older instance is running and no unbound value is left. As long as some remain,
+`Migrate` warns and they stay readable. If an older instance writes again, the
+rejection is suspended for that time. If the same old ciphertext sits in several
+columns or under several tenants, it stays unbound; set the value again through
+the application. Someone who can write to the database can lift this automatic
+rejection; the fixed setting is `orm.RequireBound()`.
+
+`orm.RequireBound()` turns the rejection on for good, no earlier than one day
+after step 2:
 
 ```go
 db, err := orm.Open(orm.Postgres(dsn),
@@ -64,8 +78,7 @@ db, err := orm.Open(orm.Postgres(dsn),
 )
 ```
 
-Only step 3 completes the protection, because the engine then stops accepting
-old values. If anything is left, `Migrate` returns `ErrUnboundCiphertext`.
+If anything is left then, `Migrate` returns `ErrUnboundCiphertext`.
 `orm.EncryptFields` no longer encrypts plain text either; such a step needs
 `RequireBound` removed once.
 
@@ -92,6 +105,15 @@ complete, another run aborts on plain text; set the value again through the
 application. Finish an interrupted step with the version it started under before
 updating ORM++.
 
+While instances with an older `SchemaVersion` are running, the conversion stays
+open. A later start without them encrypts the plain text they have written since.
+`FinalizeMigration` fails on a row that cannot be converted.
+
+ORM++ drops its indexes on the column. On SQLite `VACUUM` runs afterwards so that
+earlier plain text does not stay in the file. If something is reading the database
+at that moment, a warning is logged; then run `VACUUM` once by hand. Backups made
+before still contain the plain text.
+
 ## Search index
 
 The index of a `lookup` field uses a key of its own. It is stored in the table
@@ -107,6 +129,11 @@ The index of a `lookup` field uses a key of its own. It is stored in the table
   start afterwards. **From then on there is no way back to the older version**, it
   would not find the new values. Do not change the master key until everything is
   converted.
+- **Missing index values** are filled in by `Migrate`, for instance for a new
+  `lookup` tag on an existing column or for rows written by older instances.
+- **Duplicate values:** if a `unique` rule over a `lookup` field is new to the
+  data, and two values would be equal ignoring case and surrounding whitespace,
+  `Migrate` aborts before any change and names table and keys.
 - **Limit:** the index key stays the same across a rotation. Someone holding the
   old master key and an old copy of the database could match new index values by
   trial. It does not let them open new encrypted values.

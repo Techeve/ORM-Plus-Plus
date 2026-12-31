@@ -48,7 +48,8 @@ db.StartWorkers(ctx)        // trivial: eine Region, ein Prozess
 
 **N gleichartige App-Instanzen (Postgres/Yugabyte):** identischer Code — jede
 Instanz ruft `Migrate` (nur der Lease-Gewinner arbeitet) und `StartWorkers`
-(Leases verteilen die Arbeit). Kein Sonderfall.
+(Leases verteilen die Arbeit). Kein Sonderfall. Wird gerade eine Tabelle
+[umgebaut](/guides/geo/#umbau-einer-tabelle), warten die übrigen in `Migrate`.
 
 **Dedizierte Worker-Prozesse:** gleiches Binary, die Instanz bedient nur
 Hintergrund-Arbeit:
@@ -70,7 +71,8 @@ db.StartWorkers(ctx)
   am Checkpoint.
 - **`Append`/CRUD während Migration:** jederzeit erlaubt (Online-Migration);
   Dual-Write übernimmt die Engine.
-- **Defektes Aggregat** (Fehler oder Panik in `Apply`/Upcaster): Die übrigen
-  laufen weiter. Die Projektion überspringt es, meldet es im Log und holt es nach.
+- **Defektes Aggregat** (Fehler oder Panik in `Apply`/Upcaster, oder länger als
+  10 s): Die übrigen laufen weiter. Die Projektion überspringt es, meldet es im
+  Log und holt es nach.
 - **Netzsplit zur DB:** Operationen liefern Fehler des Pools; Worker pausieren
   und nehmen nach Reconnect am Checkpoint wieder auf.
