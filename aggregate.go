@@ -985,7 +985,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 		// Konsument arbeitet (SQLite hat eine Verbindung). Historie liest
 		// transparent Hot + Archiv.
 		var after int64
-		for {
+		for limit := eventPage; ; {
 			query := fmt.Sprintf(`SELECT %s FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
 				esEventSelect(m), esEventsFrom(m, true))
 			args := []any{a.id.String(), after}
@@ -994,7 +994,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 				args = append(args, tenant.String())
 			}
 			query, args = d.scopeToHome(ctx, m, query, args)
-			query += ` ORDER BY aggregate_seq LIMIT 500`
+			query += fmt.Sprintf(` ORDER BY aggregate_seq LIMIT %d`, limit)
 			batch, err := fetchEventRows(ctx, readQ(a.rt.h), m, query, args)
 			if err != nil {
 				yield(CloudEvent{}, err)
@@ -1003,6 +1003,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 			if len(batch) == 0 {
 				return
 			}
+			limit = nextPage(limit, batch)
 			for _, r := range batch {
 				ce, err := d.readEvent(ctx, readQ(a.rt.h), m, r)
 				if err != nil {
@@ -1069,7 +1070,24 @@ func isSeqCollision(err error, eventsTable string) bool {
 	return onTable && !primary // neben dem Primärschlüssel ist im Event-Log nur (geo, seq) eindeutig
 }
 
-// fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.
+// eventPage ist die Zeilenzahl einer Seite, solange batchBytes reicht.
+const eventPage = 500
+
+// nextPage verlangt nach einer an batchBytes abgeschnittenen Seite nur noch so
+// viele Zeilen, wie passten: Der Rest käme sonst jedes Mal über die Leitung.
+func nextPage(limit int, batch []eventRow) int {
+	size := 0
+	for _, r := range batch {
+		size += len(r.data)
+	}
+	if size >= batchBytes {
+		return len(batch)
+	}
+	return min(eventPage, limit*2)
+}
+
+// fetchEventRows liest eine Ergebnismenge ein, höchstens bis batchBytes an
+// Daten, und schließt den Cursor.
 func fetchEventRows(ctx context.Context, q queryer, m *model, query string, args []any) ([]eventRow, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1077,12 +1095,12 @@ func fetchEventRows(ctx context.Context, q queryer, m *model, query string, args
 	}
 	defer rows.Close()
 	var out []eventRow
-	for rows.Next() {
+	for size := 0; size < batchBytes && rows.Next(); {
 		r, err := scanEventRow(m, rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out, size = append(out, r), size+len(r.data)
 	}
 	return out, rows.Err()
 }

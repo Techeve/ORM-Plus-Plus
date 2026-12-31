@@ -609,7 +609,7 @@ func (w *regionWorker) processReactor(ctx context.Context, r *reactor) error {
 
 // reactRegion stellt dem Reaktor die neuen Events einer Region zu.
 func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, geo string) error {
-	for {
+	for limit := eventPage; ; {
 		cp, err := d.claimCheckpoint(ctx, m, consumer, geo)
 		if err != nil {
 			return err
@@ -617,12 +617,13 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 		// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
 		// archivierte Events erneut ein.
 		inGeo, args := d.geoIs(geo, nil)
-		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ? ORDER BY seq LIMIT 500`,
-			esEventSelect(m), esEventsFrom(m, true), inGeo)
+		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
+			esEventSelect(m), esEventsFrom(m, true), inGeo, limit)
 		batch, err := fetchEventRows(ctx, d.qr(), m, query, append(args, cp.seq))
 		if err != nil || len(batch) == 0 {
 			return err
 		}
+		limit = nextPage(limit, batch)
 		// Erst nach den Events gelesen: Zu jedem Event eines noch offenen Imports
 		// ist dessen Marke dann sichtbar.
 		imports, err := d.importMarks(ctx)

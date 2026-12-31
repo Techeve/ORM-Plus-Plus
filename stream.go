@@ -77,7 +77,7 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 		}
 	}
 	for _, geo := range geos {
-		for {
+		for limit := eventPage; ; {
 			// Streams lesen transparent Hot + Archiv (alte Positionen).
 			inGeo, args := d.geoIs(geo, nil)
 			query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ?`, esEventSelect(m), esEventsFrom(m, true), inGeo)
@@ -86,7 +86,7 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 				query += ` AND tenant_id = ?`
 				args = append(args, tenant.String())
 			}
-			query += ` ORDER BY seq LIMIT 500`
+			query += fmt.Sprintf(` ORDER BY seq LIMIT %d`, limit)
 			batch, err := fetchEventRows(ctx, q, m, query, args)
 			if err != nil {
 				return err
@@ -94,6 +94,7 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 			if len(batch) == 0 {
 				break
 			}
+			limit = nextPage(limit, batch)
 			for _, r := range batch {
 				ce, err := d.readEvent(ctx, q, m, r)
 				if err != nil {
