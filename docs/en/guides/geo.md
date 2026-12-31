@@ -97,6 +97,12 @@ partitioned tables:
     other. `InsertMany`, `Import` and YugabyteDB up to 2024.2, which has no
     advisory locks, take no lock.
   - `UpdateSet` and `Append` check only the region of the row.
+- **Primary keys:** without a home region, `Insert`, `InsertMany` and `Upsert`
+  check an ID you supply yourself across all regions and tenants
+  (`ErrUniqueConflict`). Two simultaneous inserts of the same ID in different
+  regions can miss each other; in the home context an ID is unique per region
+  only. If an ID exists in several regions, `Get` returns `ErrIntegrity`, and
+  `Update`/`Delete` without a home region hit both rows.
   - A value that must be unique across all regions, such as a login name,
     belongs in a `GeoGlobal` model.
   - SQLite keeps all regions in one table and therefore always rejects the

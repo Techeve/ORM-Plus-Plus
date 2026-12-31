@@ -50,6 +50,12 @@ orm.Yugabyte(dsn string)     // distributed; DSN should include the regionally c
 
 **SQLite in memory:** `orm.SQLite(":memory:")` is meant for tests only. Reads outside a transaction also see data of a transaction that is still open and may be rolled back. A database file does not have this limitation.
 
+**SQLite file:** a new database file is created with mode `0600`, existing ones stay as they are. Deleted content is overwritten (`secure_delete`).
+
+**TLS (Postgres/YugabyteDB):** if neither the DSN (`sslmode`) nor `PGSSLMODE` says anything about TLS and the connection to another machine may come up unencrypted, `Open` logs a warning. `sslmode=verify-full` is recommended.
+
+**A database of its own:** ORM++ should ideally have a database of its own. If it shares one with other roles, those should not have `EXECUTE` on the advisory lock functions (`pg_advisory_*`, `pg_try_advisory_*`): a foreign lock under the same key holds ORM++ up.
+
 **Options:**
 
 | Option | Meaning | Default |
@@ -138,6 +144,8 @@ Because a unique on a partitioned table has to include the partition key, two th
 - **Unique constraints** apply per region, the index contains the geo. In the home context, `Insert`, `InsertMany`, `Update` and `Upsert` also check the home region only; the same value in another region goes unnoticed. A check across all regions would block every write while one region is down. Outside the home context these four calls check all regions. `Insert`, `Update` and `Upsert` lock the values until the end of the transaction (advisory locks), so simultaneous writes cannot miss each other. `InsertMany`, `Import` and YugabyteDB up to 2024.2 without advisory locks take no lock. `UpdateSet` and `Append` check only the region of the row. A value that must be unique across all regions belongs in a `GeoGlobal` model. **SQLite** keeps all regions in one table and therefore always rejects the duplicate.
 
 `Upsert` runs in two steps on geo models: UPDATE by pk, otherwise INSERT. Outside the home context the UPDATE finds the record in any region. In the home context it searches only there: if a `SetGeo` moved the record to another region, `Upsert` creates it a second time in the home region (SQLite: `ErrUniqueConflict`). After a move, write with the new region in the context.
+
+**Primary keys across regions:** outside the home context, `Insert`, `InsertMany` and `Upsert` check an ID you supply yourself on geo models with several regions across all regions and tenants (`ErrUniqueConflict`); generated IDs do not need that. Two simultaneous inserts of the same ID in different regions can miss each other. In the home context an ID is unique per region only. If an ID already exists in several regions, `Get` returns `ErrIntegrity`, and `Update`/`Delete` outside the home region hit both rows.
 
 **Placement — physical residency:**
 
@@ -263,7 +271,7 @@ Importing into a **freshly created** tenant (cloning, staging) works the same wa
 
 **Tenant rules (not switchable off):**
 
-1. **Insert verification:** every write (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Exception: `OnEvent` handlers and `BatchScript`s may write to archived tenants with their context, so that pending events and migrations can finish. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends.
+1. **Insert verification:** every write (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) checks the context tenant ID against the registry — unknown or archived ⇒ `orm.ErrUnknownTenant`. Exception: `OnEvent` handlers and `BatchScript`s may write to archived tenants with their context, so that pending events and migrations can finish. Enforced engine-side (an in-memory cache of the registry, invalidated via the event chain) plus an FK constraint where the DB supports it natively; behaviour is identical across all backends. An instance remembers an unknown ID for one second; a tenant newly created elsewhere is known at the latest after that.
 2. **Write-once:** `tenant_id` is set at insert and immutable afterwards. The engine never includes the field in an `UPDATE`; there is no API to reassign a record to another tenant (tenant merging would be an explicit, audited admin operation, stage 2).
 3. **Scope in every operation — including by ID:** all queries, updates and deletes automatically filter on the context tenant; including `Get`/`Update`/`Delete` by primary key. A record of a foreign tenant addressed by ID behaves exactly as if it didn't exist (`ErrNotFound`). Non-ID filters without a tenant are impossible by construction (fail-closed context).
 
@@ -352,7 +360,7 @@ type ProviderAccount struct {
 | `encrypted` | Field is stored encrypted (Section 5.5) |
 | `lookup` | Blind index for an `encrypted` field: equality queries and `unique` despite encryption (Section 5.5) |
 | `immutable` | Write-once: set at insert, immutable afterwards — the engine never includes the field in an `UPDATE` (same behaviour as `tenant_id`) |
-| `required` | Must be explicitly set at insert: zero value ⇒ `orm.ErrRequiredField` |
+| `required` | Must be explicitly set at insert: zero value ⇒ `orm.ErrRequiredField`. `Update`, `UpdateSet` and `Append` must not empty the field either |
 | `deprecated` | Field is marked for removal (expand/contract, Section 8) |
 | `-` | Field is not persisted |
 
@@ -364,6 +372,8 @@ type ProviderAccount struct {
 - Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: `Update` accepts the row only once it has been cleaned, `Import` rejects it.
 - JSON with `\u0000` or nested deeper than 1000 levels.
 - Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
+
+**Sizes:** indexed text is limited to 1500 bytes per index on all backends (`string`, `[]byte` and `json` fields in `index`, `unique`, `prefix` and composite indexes; `encrypted` does not count). JSON numbers must fit into `float64` and may have at most 400 digits when written out. Otherwise `orm.ErrInvalidValue`. An existing value above the limit may stay on `Update` and `Upsert` as long as it does not change.
 
 You do **not** declare `tenant_id` or the geo columns — they are implicitly present in every table (except `TenantFree` models) and are controlled exclusively via the context.
 
@@ -543,6 +553,8 @@ err = accounts.Delete(ctx, acc.ID)
 
 **`Upsert`:** creates the row or overwrites the existing one with the values passed, **empty ones included**. `default` and `autocreate` apply only when the row is created. Tag whatever an existing row must always keep as `immutable`, otherwise a field passed empty writes the empty value. Two exceptions: passed empty, `autocreate` fields and `enum` fields whose set lacks `""` keep the stored value. `Upsert` reads version, default and `autocreate` fields back from the stored row into the object.
 
+**Required fields and version:** `Update` refuses an empty `required` field (`ErrRequiredField`). A new row (`Insert`, `Upsert`) starts at version 0; a version you pass in is ignored.
+
 **References and deletion:** `Delete` and the `ondelete` rules are one unit: all or nothing, also inside your own `Tx`, which stays usable.
 
 **Example — GeoFlexible record:**
@@ -621,6 +633,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 These conditions behave the same on every backend:
 
 - `And()` without conditions matches every row, `Or()` and `In` without values match none.
+- `In` takes at most 65535 values, `Like` and `Prefix` patterns at most 1000 characters (`ErrInvalidValue`).
 - A negative `Limit` or `Offset` is an error (`ErrInvalidValue`).
 - `Like` is case-insensitive, for non-ASCII letters too. `%` and `_` are wildcards, a preceding `\` takes that away.
 - `Prefix` finds values starting with the search text, case-insensitively, for non-ASCII letters too. `%` and `_` are ordinary characters here, an empty text matches every field that is set. `string` fields without `json` and `encrypted` only. With the `prefix` tag an index carries the search, without it the result is the same. If the search text starts with a non-ASCII character, the index only helps with the tenant. Matches in the middle of a value need `Like`.
@@ -665,7 +678,7 @@ n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 
 **The insert strategy is chosen by the engine, not the caller** (core principle). PostgreSQL and YugabyteDB receive up to 500 rows per statement, SQLite one prepared statement per transaction. Tenant, reference, `enum` and `required` checks apply in every path; references are looked up together per batch. Inside a `Tx`, `InsertMany` belongs to that transaction, even with `orm.Chunked`; if it fails, nothing of it remains and the `Tx` stays usable.
 
-Set-based `UpdateSet`/`Delete` respect tenant/geo scope and trigger `ondelete` rules, all or nothing. `UpdateSet` checks every assignment as an insert does, even if no row matches: the value must fit the field type without loss (else `ErrInvalidValue`), and `required`, `enum` and references apply. `nil` empties a pointer field. `pk` and `immutable` fields cannot be assigned. `UpdateSet` increments the `version` field and sets `autoupdate` fields; the `version` field itself cannot be assigned. `Limit` and `Offset` apply to reads only — with `UpdateSet`/`Delete` they are an error, as are both calls on event-sourced models.
+Set-based `UpdateSet`/`Delete` respect tenant/geo scope and trigger `ondelete` rules, all or nothing. `UpdateSet` checks every assignment as an insert does, even if no row matches: the value must fit the field type without loss (else `ErrInvalidValue`), and `required`, `enum` and references apply. `nil` empties a pointer field. A `json` field takes a Go value or JSON text (`string`, `[]byte`, `json.RawMessage`); the text is read into the field type and checked (`ErrInvalidValue`, also for duplicate keys). `"null"` acts like `nil`: a pointer field becomes `NULL`, a required field gives `ErrRequiredField`. `pk` and `immutable` fields cannot be assigned. `UpdateSet` increments the `version` field and sets `autoupdate` fields; the `version` field itself cannot be assigned. `Limit` and `Offset` apply to reads only — with `UpdateSet`/`Delete` they are an error, as are both calls on event-sourced models.
 
 ### 6.4 Pessimistic locking
 
@@ -899,7 +912,7 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 ```
 
 - **Additive changes** (new column/index/model) need no step — auto-diff when `SchemaVersion` is raised; the tags `index`, `unique` and `prefix` do not even need that (index sync), while `orm.Index` and `orm.Unique` do. A new `unique` on an existing table is built by a migration after the backfill: if duplicates remain, `Migrate` ends with `ErrUniqueConflict` and can be continued once they are cleaned up. Without a new version it is built by the sync, and duplicates show up in `Health().Indexes.Err`.
-- **Index sync:** After `Migrate`, ORM++ brings the indexes into the declared form (columns, order, uniqueness, region), also without a new `SchemaVersion`. Missing ones are created, differing ones of the same name are replaced without stopping writes and without ever lifting uniqueness. Foreign indexes and those whose declaration was removed stay; if another table already uses the name, the index takes one of its own. PostgreSQL/YugabyteDB build in the background, one instance at a time, and only once no instance with an older ORM++ release is alive; failures are retried, first after a minute, then at growing intervals of up to an hour, `Close` aborts and the next start continues. SQLite syncs within `Migrate`. While a newer `SchemaVersion` is migrating, an older instance leaves the indexes alone. State and last error: `Health().Indexes`.
+- **Index sync:** After `Migrate`, ORM++ brings the indexes into the declared form (columns, order, uniqueness, region), also without a new `SchemaVersion`. Missing ones are created, differing ones of the same name are replaced without stopping writes and without ever lifting uniqueness. Foreign indexes and those whose declaration was removed stay; if another table already uses the name, the index takes one of its own. PostgreSQL/YugabyteDB build in the background, one instance at a time, and only once no instance with an older ORM++ release is alive; failures are retried, first after a minute, then at growing intervals of up to an hour, `Close` aborts and the next start continues. SQLite syncs within `Migrate`. While a newer `SchemaVersion` is migrating, an older instance leaves the indexes alone. State and last error: `Health().Indexes`. If on PostgreSQL an existing value does not fit into an index entry, the sync gives up that index for this run instead of retrying forever, and names up to ten row keys in `Health().Indexes.Err`; it does not replace indexes of the same name on that table in that pass. If `Migrate` needs the index (`unique`), it ends with `ErrInvalidValue` and names the rows. Shorten the values, then restart.
 - **Dropped fields** are marked `deprecated`, never deleted automatically. The column is dropped, together with its search column and indexes, by `FinalizeMigration` of the version in which the field was also removed from the struct.
 - **Checked up front:** a `SchemaVersion` below 1, a `MigrationTo` below 1 or a duplicate step makes `Migrate` fail before the first change, and so does a new non-pointer `enum` column without `default` whose set lacks `""` on a table with rows.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum comparison).

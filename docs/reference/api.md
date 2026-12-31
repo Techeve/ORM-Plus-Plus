@@ -50,6 +50,12 @@ orm.Yugabyte(dsn string)     // verteilt; DSN sollte die regional nahen Endpunkt
 
 **SQLite im Arbeitsspeicher:** `orm.SQLite(":memory:")` ist nur für Tests gedacht. Lesezugriffe außerhalb einer Transaktion sehen dort auch Daten einer noch offenen Transaktion, die sie womöglich zurückrollt. Eine Datenbankdatei hat diese Einschränkung nicht.
 
+**SQLite-Datei:** Eine neue Datenbankdatei entsteht mit den Rechten `0600`, vorhandene bleiben, wie sie sind. Gelöschte Inhalte werden überschrieben (`secure_delete`).
+
+**TLS (Postgres/YugabyteDB):** Sagt weder die DSN (`sslmode`) noch `PGSSLMODE` etwas über TLS und kann die Verbindung zu einem anderen Rechner unverschlüsselt zustande kommen, warnt `Open` im Log. Empfohlen ist `sslmode=verify-full`.
+
+**Eigene Datenbank:** Am besten bekommt ORM++ eine eigene Datenbank. Teilt es sie mit anderen Rollen, sollten diese kein `EXECUTE` auf die Advisory-Sperren (`pg_advisory_*`, `pg_try_advisory_*`) haben: Eine fremde Sperre unter demselben Schlüssel hält ORM++ auf.
+
 **Optionen:**
 
 | Option | Bedeutung | Default |
@@ -138,6 +144,8 @@ Weil ein Unique auf einer partitionierten Tabelle den Partitionsschlüssel entha
 - **Unique-Constraints** gelten je Region, der Index enthält das Geo. Im Heimat-Kontext prüfen auch `Insert`, `InsertMany`, `Update` und `Upsert` nur die Heimatregion; derselbe Wert in einer anderen Region bleibt unbemerkt. Eine Prüfung über alle Regionen würde beim Ausfall einer Region jedes Schreiben aufhalten. Außerhalb des Heimat-Kontexts prüfen diese vier Aufrufe alle Regionen. `Insert`, `Update` und `Upsert` sperren die Werte dabei bis zum Ende der Transaktion (Advisory-Sperren), sodass sich zeitgleiche Schreibzugriffe nicht verpassen. Keine Sperre nehmen `InsertMany`, `Import` und YugabyteDB bis 2024.2 ohne Advisory-Sperren. `UpdateSet` und `Append` prüfen nur die Region der Zeile. Muss ein Wert über alle Regionen eindeutig sein, gehört er in ein `GeoGlobal`-Model. **SQLite** hält alle Regionen in einer Tabelle und lehnt den doppelten Wert deshalb immer ab.
 
 `Upsert` läuft auf Geo-Modellen zweistufig: UPDATE nach pk, sonst INSERT. Außerhalb des Heimat-Kontexts findet das UPDATE den Datensatz in jeder Region. Im Heimat-Kontext sucht es nur dort: Liegt der Datensatz nach einem `SetGeo` in einer anderen Region, legt `Upsert` ihn in der Heimatregion ein zweites Mal an (SQLite: `ErrUniqueConflict`). Nach einem Umzug deshalb mit der neuen Region im Context schreiben.
+
+**Primärschlüssel über Regionen:** Außerhalb des Heimat-Kontexts prüfen `Insert`, `InsertMany` und `Upsert` eine selbst vorgegebene ID auf Geo-Modellen mit mehreren Regionen über alle Regionen und Tenants (`ErrUniqueConflict`); selbst erzeugte IDs brauchen das nicht. Zwei gleichzeitige Einfügungen derselben ID in verschiedenen Regionen können sich verpassen. Im Heimat-Kontext ist eine ID nur je Region eindeutig. Liegt eine ID schon in mehreren Regionen, meldet `Get` `ErrIntegrity`, und `Update`/`Delete` außerhalb der Heimat treffen beide Zeilen.
 
 **Placement — physische Residenz:**
 
@@ -263,7 +271,7 @@ Der Import in einen **frisch angelegten** Tenant (Klonen, Staging) funktioniert 
 
 **Tenant-Regeln (nicht abschaltbar):**
 
-1. **Insert-Verifikation:** Jeder Schreibzugriff (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) prüft die Context-Tenant-ID gegen das Register — unbekannt oder archiviert ⇒ `orm.ErrUnknownTenant`. Ausnahme: `OnEvent`-Handler und `BatchScript`s dürfen mit ihrem Context auch in archivierte Tenants schreiben, damit offene Events und Migrationen zu Ende laufen. Durchsetzung engine-seitig (In-Memory-Cache des Registers, Invalidierung über die Event-Kette) plus FK-Constraint, wo die DB das nativ kann; das Verhalten ist auf allen Backends identisch.
+1. **Insert-Verifikation:** Jeder Schreibzugriff (`Insert`, `Update`, `Upsert`, `Delete`, `UpdateSet`, `SetGeo`, `Append`) prüft die Context-Tenant-ID gegen das Register — unbekannt oder archiviert ⇒ `orm.ErrUnknownTenant`. Ausnahme: `OnEvent`-Handler und `BatchScript`s dürfen mit ihrem Context auch in archivierte Tenants schreiben, damit offene Events und Migrationen zu Ende laufen. Durchsetzung engine-seitig (In-Memory-Cache des Registers, Invalidierung über die Event-Kette) plus FK-Constraint, wo die DB das nativ kann; das Verhalten ist auf allen Backends identisch. Eine unbekannte ID merkt sich eine Instanz eine Sekunde lang; ein anderswo neu angelegter Tenant ist spätestens dann bekannt.
 2. **Write-once:** `tenant_id` wird beim Insert gesetzt und ist danach unveränderlich. Die Engine nimmt das Feld in kein `UPDATE` auf; es existiert keine API, einen Datensatz einem anderen Tenant zuzuordnen (Mandanten-Fusion wäre eine explizite, auditierte Verwaltungsoperation, Stufe 2).
 3. **Scope in jeder Operation — auch per ID:** Alle Queries, Updates und Deletes filtern automatisch auf den Context-Tenant; auch `Get`/`Update`/`Delete` per Primärschlüssel. Ein per ID angesprochener Datensatz eines fremden Tenants verhält sich exakt wie nicht existent (`ErrNotFound`). Nicht-ID-Filter ohne Tenant sind konstruktionsbedingt unmöglich (fail-closed Context).
 
@@ -352,7 +360,7 @@ type ProviderAccount struct {
 | `encrypted` | Feld wird verschlüsselt gespeichert (Abschnitt 5.5) |
 | `lookup` | Blind-Index zu einem `encrypted`-Feld: Gleichheits-Queries und `unique` trotz Verschlüsselung (Abschnitt 5.5) |
 | `immutable` | Write-once: wird beim Insert gesetzt, danach unveränderlich — die Engine nimmt das Feld in kein `UPDATE` auf (gleiches Verhalten wie `tenant_id`) |
-| `required` | Muss beim Insert explizit gesetzt sein: Zero-Value ⇒ `orm.ErrRequiredField` |
+| `required` | Muss beim Insert explizit gesetzt sein: Zero-Value ⇒ `orm.ErrRequiredField`. Auch `Update`, `UpdateSet` und `Append` dürfen das Feld nicht leeren |
 | `deprecated` | Feld ist zur Entfernung markiert (Expand/Contract, Abschnitt 8) |
 | `-` | Feld wird nicht persistiert |
 
@@ -364,6 +372,8 @@ type ProviderAccount struct {
 - Text mit NUL-Byte oder ungültigem UTF-8, auch in JSON und Event-Payloads. Ältere SQLite-Bestände können solchen Text enthalten: `Update` nimmt die Zeile erst an, wenn er bereinigt ist, `Import` lehnt ihn ab.
 - JSON mit `\u0000` oder tiefer als 1000 Ebenen.
 - Doppelte Schlüssel in neu geschriebenem JSON (etwa aus `any` oder eigenem `MarshalJSON`). Schon gespeicherte halten Import und Umbau nicht auf.
+
+**Größen:** Indexierter Text ist auf allen Backends auf 1500 Byte je Index begrenzt (`string`-, `[]byte`- und `json`-Felder in `index`, `unique`, `prefix` und zusammengesetzten Indizes; `encrypted` zählt nicht). JSON-Zahlen müssen in `float64` passen und dürfen ausgeschrieben höchstens 400 Stellen haben. Beides sonst `orm.ErrInvalidValue`. Ein vorhandener Wert über der Grenze darf bei `Update` und `Upsert` stehen bleiben, solange er sich nicht ändert.
 
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit in jeder Tabelle vorhanden (außer bei `TenantFree`-Modellen) und werden ausschließlich über den Context gesteuert.
 
@@ -543,6 +553,8 @@ err = accounts.Delete(ctx, acc.ID)
 
 **`Upsert`:** Legt die Zeile an oder überschreibt die vorhandene mit den übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur beim Anlegen. Was eine vorhandene Zeile in jedem Fall behalten soll, bekommt das Tag `immutable`, sonst schreibt ein leer übergebenes Feld den leeren Wert. Zwei Ausnahmen: Leer übergeben behalten `autocreate`-Felder und `enum`-Felder, deren Menge `""` nicht enthält, den gespeicherten Wert. Version, Vorgabe- und `autocreate`-Felder liest `Upsert` aus der gespeicherten Zeile ins Objekt zurück.
 
+**Pflichtfelder und Version:** `Update` lehnt ein leeres `required`-Feld ab (`ErrRequiredField`). Eine neue Zeile (`Insert`, `Upsert`) beginnt mit Version 0; ein mitgegebener Wert wird nicht übernommen.
+
 **Verweise und Löschen:** `Delete` und die `ondelete`-Regeln sind eine Einheit: alles oder nichts, auch innerhalb einer eigenen `Tx`, die danach nutzbar bleibt.
 
 **Beispiel — GeoFlexible-Datensatz:**
@@ -621,6 +633,7 @@ orm.And(conds...)  orm.Or(conds...)    orm.Not(cond)
 Diese Bedingungen verhalten sich auf allen Backends gleich:
 
 - `And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen keine.
+- `In` nimmt höchstens 65535 Werte, `Like`- und `Prefix`-Muster höchstens 1000 Zeichen (`ErrInvalidValue`).
 - Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
 - `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
 - `Prefix` findet Werte, die mit dem Suchtext beginnen, ohne Groß- und Kleinschreibung zu unterscheiden, auch nicht bei Umlauten. `%` und `_` sind hier gewöhnliche Zeichen, ein leerer Text trifft alle belegten Felder. Nur auf `string`-Feldern ohne `json` und `encrypted`. Mit dem Tag `prefix` trägt ein Index die Suche, ohne Tag ist das Ergebnis dasselbe. Beginnt der Suchtext mit einem Nicht-ASCII-Zeichen, hilft der Index nur beim Tenant. Treffer mitten im Wert findet nur `Like`.
@@ -665,7 +678,7 @@ n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 
 **Die Einfüge-Strategie wählt die Engine, nicht der Aufrufer** (Grundprinzip). PostgreSQL und YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement je Transaktion. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad; Verweise schlägt die Engine je Stapel gesammelt nach. Innerhalb einer `Tx` gehört `InsertMany` zu dieser Transaktion, auch mit `orm.Chunked`; scheitert es, bleibt nichts davon zurück und die `Tx` bleibt nutzbar.
 
-Mengenbasierte `UpdateSet`/`Delete` respektieren Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus, alles oder nichts. `UpdateSet` prüft jede Zuweisung wie beim Insert, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten. `nil` leert ein Zeigerfeld. `pk`- und `immutable`-Felder lassen sich nicht zuweisen. `UpdateSet` erhöht das `version`-Feld und setzt `autoupdate`-Felder; das `version`-Feld selbst lässt sich nicht zuweisen. `Limit` und `Offset` gelten nur beim Lesen — mit `UpdateSet`/`Delete` sind sie ein Fehler, ebenso beide Aufrufe auf event-sourced Modellen.
+Mengenbasierte `UpdateSet`/`Delete` respektieren Tenant-/Geo-Scope und lösen `ondelete`-Regeln aus, alles oder nichts. `UpdateSet` prüft jede Zuweisung wie beim Insert, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten. `nil` leert ein Zeigerfeld. Ein `json`-Feld nimmt einen Go-Wert oder JSON-Text (`string`, `[]byte`, `json.RawMessage`); der Text wird in den Feldtyp gelesen und geprüft (`ErrInvalidValue`, auch bei doppelten Schlüsseln). `"null"` wirkt wie `nil`: Ein Zeigerfeld wird `NULL`, ein Pflichtfeld ergibt `ErrRequiredField`. `pk`- und `immutable`-Felder lassen sich nicht zuweisen. `UpdateSet` erhöht das `version`-Feld und setzt `autoupdate`-Felder; das `version`-Feld selbst lässt sich nicht zuweisen. `Limit` und `Offset` gelten nur beim Lesen — mit `UpdateSet`/`Delete` sind sie ein Fehler, ebenso beide Aufrufe auf event-sourced Modellen.
 
 ### 6.4 Pessimistisches Sperren
 
@@ -910,7 +923,7 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 ```
 
 - **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt — Auto-Diff beim Erhöhen der `SchemaVersion`; die Tags `index`, `unique` und `prefix` brauchen auch die nicht (Index-Abgleich), `orm.Index` und `orm.Unique` dagegen schon. Ein neues `unique` auf einer bestehenden Tabelle baut eine Migration nach dem Backfill: stehen dann noch Dubletten darunter, endet `Migrate` mit `ErrUniqueConflict` und lässt sich nach der Bereinigung fortsetzen. Ohne neue Version entsteht es erst im Abgleich, Dubletten stehen dann in `Health().Indexes.Err`.
-- **Index-Abgleich:** Nach `Migrate` bringt ORM++ die Indizes in die deklarierte Form (Spalten, Reihenfolge, Eindeutigkeit, Region), auch ohne neue `SchemaVersion`. Fehlende entstehen, abweichende gleichen Namens werden ersetzt, ohne Schreibzugriffe anzuhalten und ohne die Eindeutigkeit zu lösen. Fremde Indizes und solche, deren Deklaration entfallen ist, bleiben stehen; trägt eine andere Tabelle den Namen schon, weicht der Index auf einen eigenen aus. PostgreSQL/YugabyteDB bauen im Hintergrund, eine Instanz zur selben Zeit, und erst, wenn keine Instanz mit einer älteren ORM++-Ausgabe mehr lebt; Fehlschläge werden wiederholt, zuerst nach einer Minute, dann in wachsenden Abständen bis zu einer Stunde, `Close` bricht ab und der nächste Start setzt fort. SQLite gleicht direkt in `Migrate` ab. Solange eine neuere `SchemaVersion` migriert, lässt eine ältere Instanz die Indizes stehen. Stand und letzter Fehler: `Health().Indexes`.
+- **Index-Abgleich:** Nach `Migrate` bringt ORM++ die Indizes in die deklarierte Form (Spalten, Reihenfolge, Eindeutigkeit, Region), auch ohne neue `SchemaVersion`. Fehlende entstehen, abweichende gleichen Namens werden ersetzt, ohne Schreibzugriffe anzuhalten und ohne die Eindeutigkeit zu lösen. Fremde Indizes und solche, deren Deklaration entfallen ist, bleiben stehen; trägt eine andere Tabelle den Namen schon, weicht der Index auf einen eigenen aus. PostgreSQL/YugabyteDB bauen im Hintergrund, eine Instanz zur selben Zeit, und erst, wenn keine Instanz mit einer älteren ORM++-Ausgabe mehr lebt; Fehlschläge werden wiederholt, zuerst nach einer Minute, dann in wachsenden Abständen bis zu einer Stunde, `Close` bricht ab und der nächste Start setzt fort. SQLite gleicht direkt in `Migrate` ab. Solange eine neuere `SchemaVersion` migriert, lässt eine ältere Instanz die Indizes stehen. Stand und letzter Fehler: `Health().Indexes`. Passt auf PostgreSQL ein vorhandener Wert in keinen Indexeintrag, gibt der Abgleich diesen Index für den Lauf auf, statt ihn endlos zu wiederholen, und nennt in `Health().Indexes.Err` bis zu zehn Zeilenschlüssel; gleichnamige Indizes dieser Tabelle ersetzt er in dem Durchgang nicht. Braucht `Migrate` den Index (`unique`), endet es mit `ErrInvalidValue` und nennt die Zeilen. Die Werte kürzen, dann neu starten.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht. Die Spalte fällt samt Suchspalte und Indizes bei `FinalizeMigration` der Version, in der das Feld auch aus dem Struct entfernt wurde.
 - **Vorab geprüft:** Eine `SchemaVersion` unter 1, ein `MigrationTo` unter 1 oder ein doppelter Schritt lässt `Migrate` vor der ersten Änderung scheitern, ebenso eine neue `enum`-Pflichtspalte (Nicht-Pointer) ohne `default`, deren Menge `""` nicht enthält, auf einer Tabelle mit Zeilen.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum-Vergleich).

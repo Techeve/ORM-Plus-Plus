@@ -99,6 +99,12 @@ kein natives Pendant haben:
     nicht verpassen. Keine Sperre nehmen `InsertMany`, `Import` und YugabyteDB
     bis 2024.2, das keine Advisory-Sperren kennt.
   - `UpdateSet` und `Append` prüfen nur die Region der Zeile.
+- **Primärschlüssel:** Ohne Heimatregion prüfen `Insert`, `InsertMany` und
+  `Upsert` eine selbst vorgegebene ID über alle Regionen und Tenants
+  (`ErrUniqueConflict`). Zwei gleichzeitige Einfügungen derselben ID in
+  verschiedenen Regionen können sich verpassen; im Heimat-Kontext ist eine ID nur
+  je Region eindeutig. Liegt eine ID in mehreren Regionen, meldet `Get`
+  `ErrIntegrity`, und `Update`/`Delete` ohne Heimatregion treffen beide Zeilen.
   - Muss ein Wert über alle Regionen eindeutig sein, etwa ein Anmeldename,
     gehört er in ein `GeoGlobal`-Modell.
   - SQLite hält alle Regionen in einer Tabelle und lehnt den doppelten Wert

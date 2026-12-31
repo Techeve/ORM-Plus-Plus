@@ -44,6 +44,9 @@ in der Menge behalten bei leerem Wert den gespeicherten. Version, Vorgabe- und
 `autocreate`-Felder stehen danach so im Objekt, wie sie gespeichert sind. Gehört
 die ID einem anderen Tenant, meldet `Upsert` `ErrUniqueConflict`.
 
+`Update` verlangt die `required`-Felder wie `Insert`. Eine neue Zeile beginnt mit
+Version 0, ein mitgegebener Wert wird nicht übernommen.
+
 `Delete` und die `ondelete`-Regeln gelten ganz oder gar nicht, auch in einer
 eigenen `Tx`, die danach nutzbar bleibt.
 
@@ -67,6 +70,8 @@ unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit. Der Tenant-Filter
 
 `And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen
 keine. Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
+`In` nimmt höchstens 65535 Werte, `Like`- und `Prefix`-Muster höchstens 1000
+Zeichen.
 
 Für die Suche beim Tippen gibt es `orm.Prefix("Name", text)`: Treffer am
 Wortanfang, ohne Unterscheidung von Groß- und Kleinschreibung. Mit dem Tag
@@ -99,7 +104,8 @@ jedem Pfad.
 `UpdateSet` und `Delete` ändern alles oder nichts. `UpdateSet` prüft jede
 Zuweisung, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den
 Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten
-wie beim Insert. `nil` leert ein Zeigerfeld.
+wie beim Insert. `nil` leert ein Zeigerfeld. Ein `json`-Feld nimmt auch
+JSON-Text, der in den Feldtyp gelesen und geprüft wird; `"null"` wirkt wie `nil`.
 
 ## Pessimistisches Sperren & Transaktionen
 

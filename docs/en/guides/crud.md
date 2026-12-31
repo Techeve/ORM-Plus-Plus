@@ -44,6 +44,9 @@ stored value when you pass an empty one. Version, default and `autocreate` field
 the stored values in the object afterwards. If the ID belongs to another tenant,
 `Upsert` returns `ErrUniqueConflict`.
 
+`Update` requires the `required` fields just like `Insert`. A new row starts at
+version 0, a version you pass in is ignored.
+
 `Delete` and the `ondelete` rules apply completely or not at all, also inside
 your own `Tx`, which stays usable.
 
@@ -67,6 +70,8 @@ filter (and geo scope) is **always** injected automatically.
 
 `And()` without conditions matches every row, `Or()` and `In` without values
 match none. A negative `Limit` or `Offset` is an error (`ErrInvalidValue`).
+`In` takes at most 65535 values, `Like` and `Prefix` patterns at most 1000
+characters.
 
 For search-as-you-type there is `orm.Prefix("Name", text)`: matches at the start
 of a value, case-insensitively. With the `orm:"prefix"` tag an index carries the
@@ -98,7 +103,8 @@ error. Tenant, reference, `enum` and `required` checks apply in every path.
 `UpdateSet` and `Delete` change everything or nothing. `UpdateSet` checks every
 assignment, even if no row matches: the value must fit the field type without
 loss (else `ErrInvalidValue`), and `required`, `enum` and references apply as on
-insert. `nil` empties a pointer field.
+insert. `nil` empties a pointer field. A `json` field also takes JSON text, which
+is read into the field type and checked; `"null"` acts like `nil`.
 
 ## Pessimistic locking & transactions
 
