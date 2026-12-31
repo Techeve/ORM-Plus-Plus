@@ -624,7 +624,7 @@ func (d *DB) rowKey(q queryer, table string, key []string) ([]string, error) {
 // stehen die Zeilen wieder dort, wo sie waren.
 func (d *DB) adoptRegion(ctx context.Context, q queryer, table string, key []string, r regionPlacement) error {
 	a := d.dial.adoptRegionSQL(table, r)
-	return d.withWritesHeld(ctx, q, []string{table}, func(h held) error {
+	return d.withWritesHeld(ctx, q, lockSet{table: table}, func(h held) error {
 		err := d.attachRegion(h, a)
 		if err != nil && !d.transactionalDDL() {
 			return errors.Join(err, d.putBack(h, table, a.part, key))

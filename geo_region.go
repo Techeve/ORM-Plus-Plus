@@ -28,7 +28,7 @@ func (d *DB) recoverStrays(ctx context.Context, q queryer, table string, key []s
 		if err != nil {
 			return err
 		}
-		err = d.withWritesHeld(ctx, q, []string{table}, func(h held) error {
+		err = d.withWritesHeld(ctx, q, lockSet{table: table}, func(h held) error {
 			return d.putBack(h, table, part, rowKey)
 		})
 		if err != nil {
@@ -215,7 +215,7 @@ func (d *DB) dropEmptyPartition(ctx context.Context, region string, t regionTabl
 	}
 	if d.transactionalDDL() {
 		return d.retryLocked(ctx, t.table, func() error {
-			return d.lockedTx(ctx, []string{t.table}, func(h held) error { return drop(h.q, h.run) })
+			return d.lockedTx(ctx, lockSet{table: t.table}.locks(false), func(h held) error { return drop(h.q, h.run) })
 		})
 	}
 	return drop(d.q(), func(stmt string) error { return d.execDDL(ctx, d.q(), stmt) })

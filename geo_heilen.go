@@ -105,7 +105,7 @@ func (d *DB) finishHealed(ctx context.Context, q queryer, spec geoTableSpec) err
 // absorbRecreated nimmt mit, was in die neu angelegte Tabelle geschrieben wurde,
 // und führt den Tausch zu Ende.
 func (d *DB) absorbRecreated(ctx context.Context, q queryer, spec geoTableSpec) error {
-	err := d.withWritesHeld(ctx, q, []string{spec.table}, func(h held) error {
+	err := d.withWritesHeld(ctx, q, lockSet{table: spec.table}, func(h held) error {
 		if err := d.insertMissing(h.ctx, h.q, spec, spec.table, asideName(spec.table, asideNew)); err != nil {
 			return err
 		}
@@ -139,7 +139,7 @@ func (d *DB) mergeLegacy(ctx context.Context, q queryer, spec geoTableSpec, old 
 	if err := d.completeTable(ctx, q, spec, old); err != nil {
 		return err
 	}
-	err := d.withWritesHeld(ctx, q, []string{spec.table}, func(h held) error {
+	err := d.withWritesHeld(ctx, q, lockSet{table: spec.table}, func(h held) error {
 		if err := d.insertMissing(h.ctx, h.q, spec, old, spec.table); err != nil {
 			return err
 		}

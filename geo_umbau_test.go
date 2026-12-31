@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -303,5 +304,50 @@ func TestAbgebrochenerTauschWirdZuEndeGefuehrt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Transaktionen, die erst lesen und dann schreiben, halten den Tausch nicht dauerhaft auf.
+func TestUmbauKommtUnterLesendenSchreibernAnsEnde(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	alt, ctx, firmen := firmenBestand(t, store, 30)
+	if !alt.transactionalDDL() {
+		t.Skip("ohne Tabellensperren gibt es keine Verklemmung")
+	}
+	db := umbauDB(t, store)
+	db.copyBatch, db.lockPatience = 15, 15*time.Second
+	stopp := make(chan struct{})
+	var schreiber sync.WaitGroup
+	for i := range 3 {
+		schreiber.Go(func() {
+			for n := 0; ; n++ {
+				select {
+				case <-stopp:
+					return
+				default:
+				}
+				_ = alt.Tx(ctx, func(tx Tx) error {
+					f, err := Repo[GeoFirma](tx).Get(ctx, firmen[i].ID)
+					if err != nil {
+						return err
+					}
+					f.Name = fmt.Sprintf("Firma %d/%d", i, n)
+					return Repo[GeoFirma](tx).Update(ctx, f)
+				})
+			}
+		})
+	}
+	// Länger als deadlock_timeout (1 s): Dann trifft der Abbruch den Umbau, nicht den Wartenden.
+	db.afterCopyBatch = func() error { time.Sleep(700 * time.Millisecond); return nil }
+
+	err := db.Migrate(bg)
+	close(stopp)
+	schreiber.Wait()
+
+	mussOk(t, err)
+	if n := anzahl(t, db, "geo_firma"); n != 30 {
+		t.Errorf("nach dem Umbau %d Zeilen, erwartet 30", n)
 	}
 }

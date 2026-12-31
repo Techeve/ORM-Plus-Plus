@@ -30,7 +30,11 @@ func (d *DB) transactionalDDL() bool { return d.dial.name() == "postgres" }
 
 // rebuild überführt die Tabelle in ihren Zielaufbau.
 func (d *DB) rebuild(ctx context.Context, q queryer, spec geoTableSpec) error {
-	err := d.withWritesHeld(ctx, q, d.lockOrder(spec), func(h held) error {
+	set, err := d.rebuildLocks(q, spec)
+	if err != nil {
+		return err
+	}
+	err = d.withWritesHeld(ctx, q, set, func(h held) error {
 		if due, err := d.layoutDiffers(h.q, spec); err != nil || !due {
 			return err
 		}
@@ -49,19 +53,23 @@ func (d *DB) rebuild(ctx context.Context, q queryer, spec geoTableSpec) error {
 	return d.execDDL(ctx, q, fmt.Sprintf(`DROP TABLE IF EXISTS %q`, asideName(spec.table, asideOld)))
 }
 
-// lockOrder: die Ziele der neuen Fremdschlüssel vor der Tabelle, in der
-// Reihenfolge, in der auch Schreiber sie anfassen.
-func (d *DB) lockOrder(spec geoTableSpec) []string {
-	var tables []string
+func (d *DB) rebuildLocks(q queryer, spec geoTableSpec) (lockSet, error) {
+	set := lockSet{table: spec.table}
 	if spec.tenantFK() {
-		tables = append(tables, "ormpp_tenants")
+		set.refs = append(set.refs, "ormpp_tenants")
 	}
 	for _, f := range spec.refs(d) {
-		if !slices.Contains(tables, f.ref.table) && f.ref.table != spec.table {
-			tables = append(tables, f.ref.table)
+		if !slices.Contains(set.refs, f.ref.table) && f.ref.table != spec.table {
+			set.refs = append(set.refs, f.ref.table)
 		}
 	}
-	return append(tables, spec.table)
+	fks, err := d.dial.incomingFKs(q, spec.table)
+	for _, fk := range fks {
+		if !slices.Contains(set.children, fk[0]) {
+			set.children = append(set.children, fk[0])
+		}
+	}
+	return set, err
 }
 
 // buildAside legt den Zielaufbau unter vorläufigem Namen an und füllt ihn.

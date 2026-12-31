@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -17,14 +18,29 @@ type held struct {
 	confirm func() error
 }
 
-// withWritesHeld führt fn aus, während Schreibzugriffe auf die letzte Tabelle der
-// Liste warten (PostgreSQL) oder zur Wiederholung abgewiesen werden (YugabyteDB).
-// Lesen geht weiter. Die übrigen Tabellen sperrt nur PostgreSQL, davor.
-func (d *DB) withWritesHeld(ctx context.Context, q queryer, tables []string, fn func(held) error,
+// lockSet nennt, was ein Umbau sperrt. Die übrigen Tabellen sperrt nur PostgreSQL.
+type lockSet struct {
+	table    string
+	refs     []string // Ziele ihrer neuen Fremdschlüssel
+	children []string // verweisen auf sie und verlieren dabei ihren Fremdschlüssel
+}
+
+// withWritesHeld führt fn aus, während Schreibzugriffe auf die Tabelle warten
+// (PostgreSQL) oder zur Wiederholung abgewiesen werden (YugabyteDB). Lesen geht
+// weiter, solange der Tausch nicht an Lesern scheitert.
+func (d *DB) withWritesHeld(ctx context.Context, q queryer, set lockSet, fn func(held) error,
 	before ...func(queryer) error) error {
-	table := tables[len(tables)-1]
+	table := set.table
 	if d.transactionalDDL() {
-		return d.retryLocked(ctx, table, func() error { return d.lockedTx(ctx, tables, fn, before...) })
+		alone := false
+		return d.retryLocked(ctx, table, func() error {
+			return d.lockedTx(ctx, set.locks(alone), func(h held) error {
+				// Wer die Tabelle gelesen hat und nun auf das Schreiben wartet, verklemmt sich
+				// mit dem Tausch, unter Last jedes Mal: Der nächste Versuch hält auch Leser auf.
+				alone = true
+				return fn(h)
+			}, before...)
+		})
 	}
 	lock, ctx, err := d.lockWrites(ctx, q, table)
 	if err != nil {
@@ -45,14 +61,14 @@ func (d *DB) withWritesHeld(ctx context.Context, q queryer, tables []string, fn 
 }
 
 // lockedTx: alles in einer Transaktion, jeder Fehler verwirft alles.
-func (d *DB) lockedTx(ctx context.Context, tables []string, fn func(held) error, before ...func(queryer) error) error {
+func (d *DB) lockedTx(ctx context.Context, locks []string, fn func(held) error, before ...func(queryer) error) error {
 	return d.inSchemaTx(ctx, func(q queryer, run ddlRun) error {
 		for _, first := range before {
 			if err := first(q); err != nil {
 				return err
 			}
 		}
-		for _, lock := range tableLocks(tables) {
+		for _, lock := range locks {
 			if err := run(lock); err != nil {
 				return err
 			}
@@ -61,18 +77,28 @@ func (d *DB) lockedTx(ctx context.Context, tables []string, fn func(held) error,
 	})
 }
 
-// tableLocks: Verwiesene Tabellen dürfen sich nicht ändern, die umzubauende wird
+// locks: Verwiesene Tabellen dürfen sich nicht ändern, die umzubauende wird
 // auch für Lesen mit Zeilensperre (FOR UPDATE) geschlossen. Sonst läse ein
 // Wartender eine umgehängte Zeile als gelöscht, sein Schreiben ginge ins Leere.
-func tableLocks(tables []string) []string {
+// alone nimmt gleich, was der Tausch braucht, und hält damit auch Leser auf.
+func (s lockSet) locks(alone bool) []string {
 	var locks []string
-	for i, t := range tables {
-		mode := "SHARE ROW EXCLUSIVE"
-		if i == len(tables)-1 {
-			mode = "EXCLUSIVE"
-		}
-		locks = append(locks, `LOCK TABLE `+quoteIdent(t)+` IN `+mode+` MODE`)
+	lock := func(table, mode string) {
+		locks = append(locks, `LOCK TABLE `+quoteIdent(table)+` IN `+mode+` MODE`)
 	}
+	for _, t := range s.refs {
+		if !alone || !slices.Contains(s.children, t) {
+			lock(t, "SHARE ROW EXCLUSIVE")
+		}
+	}
+	if !alone {
+		lock(s.table, "EXCLUSIVE")
+		return locks
+	}
+	for _, t := range s.children {
+		lock(t, "ACCESS EXCLUSIVE")
+	}
+	lock(s.table, "ACCESS EXCLUSIVE")
 	return locks
 }
 
