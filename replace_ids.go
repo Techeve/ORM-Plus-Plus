@@ -176,7 +176,7 @@ func oldDigest(m *model, v reflect.Value, raws []any, tenant, geo string) []byte
 		if b, ok := value.([]byte); ok {
 			value = string(b)
 		}
-		fmt.Fprintf(h, "%q=%T:%q;", name, value, fmt.Sprint(value))
+		h.Write(fmt.Appendf(nil, "%q=%T:%q;", name, value, fmt.Sprint(value)))
 	}
 	for i, f := range m.fields {
 		value := raws[i]

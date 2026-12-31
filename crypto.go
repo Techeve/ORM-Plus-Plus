@@ -105,7 +105,7 @@ func encryptValue(p KeyProvider, plain []byte, cell cellRef, column string) ([]b
 }
 
 // errKeyMissing: Der Wert lässt sich gerade nicht lesen, er kann heil sein.
-var errKeyMissing = errors.New("Schlüssel nicht verfügbar")
+var errKeyMissing = errors.New("kein Schlüssel verfügbar")
 
 func sealValue(p KeyProvider, plain []byte, version byte, aad []byte) ([]byte, error) {
 	id, key, err := p.CurrentKey()
