@@ -9,6 +9,9 @@ import (
 // exportKeyInfo trennt den Schlüssel der Unterschrift von allen anderen.
 const exportKeyInfo = "ormpp export v1"
 
+// exportMinKeyLen: Ein eigener KeyProvider darf AES-128 liefern, der Export muss dort weiter gehen.
+const exportMinKeyLen = 16
+
 // exportSeal ist die Unterschrift in der Schlusszeile eines Auszugs: eine Prüfsumme
 // mit Schlüssel über den Tenant und alle Bytes davor.
 type exportSeal struct {
@@ -33,8 +36,8 @@ func (d *DB) exportSigner() (*exportSigner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("orm: Schlüssel für die Unterschrift: %w", err)
 	}
-	if len(master) < macMinKeyLen {
-		return nil, fmt.Errorf("orm: Schlüssel für die Unterschrift hat %d Bytes, braucht %d", len(master), macMinKeyLen)
+	if len(master) < exportMinKeyLen {
+		return nil, fmt.Errorf("orm: Schlüssel für die Unterschrift hat %d Bytes, braucht %d", len(master), exportMinKeyLen)
 	}
 	return &exportSigner{keyID: id, key: deriveKey(master, exportKeyInfo)}, nil
 }

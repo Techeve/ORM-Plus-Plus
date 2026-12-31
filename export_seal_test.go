@@ -133,3 +133,16 @@ func TestImportStromAendertSichNachDerPruefung(t *testing.T) {
 		t.Fatalf("Status %q", info.Status)
 	}
 }
+
+// Ein eigener KeyProvider darf AES-128 liefern, dann geht auch die Unterschrift.
+func TestExportMitKurzemSchluessel(t *testing.T) {
+	t.Parallel()
+	db := mussStarten(t, newTestStore(t), func(db *DB) { Register[Ticket](db, EventSourced(), ticketEvents()) },
+		Encryption(&rotatingKeys{current: "k1", keys: map[string][]byte{"k1": testKey(1)[:16]}}))
+	tenant, ctx := pruefTenant(t, db)
+	_, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "x"})
+	mussOk(t, err)
+	strom := export(t, db, tenant)
+	mussOk(t, db.Tenants().Archive(context.Background(), tenant))
+	mussOk(t, db.Tenants().Import(context.Background(), tenant, bytes.NewReader(strom)))
+}
