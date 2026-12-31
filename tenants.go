@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -410,6 +411,9 @@ func (t *TenantRegistry) Activate(ctx context.Context, id ID) error {
 // gebundenen Modelle, bei ES-Modellen zusätzlich Events (als CloudEvents,
 // inkl. Archiv) und Snapshots. Verschlüsselte Felder werden entschlüsselt
 // (DSGVO-Auskunft). Auch archivierte Tenants sind exportierbar.
+//
+// Die Schlusszeile unterschreibt den Auszug mit dem Schlüssel von Integrity,
+// sonst dem von Encryption; Import prüft das. Ohne Schlüssel bleibt sie leer.
 func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	d := t.d
 	if !d.migrated {
@@ -430,7 +434,12 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if info.Status == "importing" {
 		return fmt.Errorf("%w: %s", ErrImportIncomplete, id)
 	}
-	enc := json.NewEncoder(w)
+	signer, err := d.exportSigner()
+	if err != nil {
+		return err
+	}
+	digest := sha256.New()
+	enc := json.NewEncoder(io.MultiWriter(w, digest))
 	if err := d.writeExportHeader(enc, info); err != nil {
 		return err
 	}
@@ -459,7 +468,7 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	// Schlusszeile: ohne sie ist ein abgeschnittener Strom von einem
 	// vollständigen nicht zu unterscheiden — ein halb geschriebener
 	// Sicherungspunkt sähe beim Zurückspielen aus wie ein ganzer.
-	return enc.Encode(map[string]any{"type": "end"})
+	return enc.Encode(exportEnd{Type: "end", exportSeal: signer.seal(id, digest.Sum(nil))})
 }
 
 // writeExportHeader trägt den Schemastand in die Kopfzeile ein: ohne ihn kann

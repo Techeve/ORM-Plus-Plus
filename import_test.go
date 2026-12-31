@@ -383,7 +383,7 @@ func TestImportFremderSchemastand(t *testing.T) {
 		t.Fatalf("Export ohne Schemaangabe: %v, erwartet ErrExportSchemaMismatch", err)
 	}
 	// Bewusst zugelassen: geht durch.
-	if err := db.Tenants().Import(bg, mandant.ID, strings.NewReader(fremd), AllowSchemaDrift()); err != nil {
+	if err := db.Tenants().Import(bg, mandant.ID, bytes.NewReader(unterschreiben(t, db, []byte(fremd))), AllowSchemaDrift()); err != nil {
 		t.Fatalf("Import mit AllowSchemaDrift: %v", err)
 	}
 }

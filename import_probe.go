@@ -36,6 +36,10 @@ func (j *importJob) checkStream(ctx context.Context, r io.Reader) (err error) {
 	if err := s.batches(func(p *pending) error { return c.batch(ctx, p) }); err != nil {
 		return err
 	}
+	j.digest = s.digest.Sum(nil)
+	if err := j.t.d.checkSeal(s.seal, s.tenant, j.digest, j.cfg.allowUnsigned); err != nil {
+		return err
+	}
 	return c.finish(ctx, s)
 }
 

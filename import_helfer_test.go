@@ -3,6 +3,7 @@ package orm
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 )
@@ -39,7 +40,7 @@ func pruefTenant(t *testing.T, db *DB) (ID, context.Context) {
 
 type satz = map[string]any
 
-// sicherung baut einen Export-Strom des aktuellen Schemastands.
+// sicherung baut einen unterschriebenen Export-Strom des aktuellen Schemastands.
 func sicherung(t *testing.T, db *DB, saetze ...satz) []byte {
 	t.Helper()
 	var b bytes.Buffer
@@ -49,7 +50,21 @@ func sicherung(t *testing.T, db *DB, saetze ...satz) []byte {
 		mussOk(t, enc.Encode(s))
 	}
 	mussOk(t, enc.Encode(satz{"type": "end"}))
-	return b.Bytes()
+	return unterschreiben(t, db, b.Bytes())
+}
+
+// unterschreiben ersetzt die Schlusszeile durch die Unterschrift dieser Anlage.
+func unterschreiben(t *testing.T, db *DB, strom []byte) []byte {
+	t.Helper()
+	davor := ohneSchlusszeile(strom)
+	var kopf struct{ Data TenantInfo }
+	mussOk(t, json.Unmarshal(davor[:bytes.IndexByte(davor, '\n')], &kopf))
+	signer, err := db.exportSigner()
+	mussOk(t, err)
+	digest := sha256.Sum256(davor)
+	ende, err := json.Marshal(exportEnd{Type: "end", exportSeal: signer.seal(kopf.Data.ID, digest[:])})
+	mussOk(t, err)
+	return append(append(bytes.Clone(davor), ende...), '\n')
 }
 
 func ereignisSatz(db *DB, agg ID, seq int, typ string, data any) satz {

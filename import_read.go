@@ -1,9 +1,12 @@
 package orm
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"reflect"
 	"time"
@@ -19,6 +22,7 @@ type importRecord struct {
 
 	// Kopfzeile (seit v1.2.0; ältere Exporte tragen sie nicht).
 	SchemaVersion *int   `json:"schema_version"`
+	exportSeal           // nur in der Schlusszeile
 	Models        string `json:"models"`
 }
 
@@ -85,6 +89,10 @@ type exportStream struct {
 	terminated bool // ab v1.2.0 endet der Strom mit einer Schlusszeile
 	ended      bool
 
+	digest hash.Hash  // über alle Bytes vor der Schlusszeile
+	tenant ID         // der Tenant der Datei, geht in die Unterschrift ein
+	seal   exportSeal // die Unterschrift aus der Schlusszeile
+
 	rows     map[importKey]bool
 	eventIDs map[ID]bool
 	lastSeq  map[importKey]int64 // letztes Ereignis je Aggregat
@@ -93,7 +101,7 @@ type exportStream struct {
 
 func (j *importJob) stream(r io.Reader) *exportStream {
 	src := &recordReader{r: r}
-	return &exportStream{j: j, src: src, dec: json.NewDecoder(src), rows: map[importKey]bool{},
+	return &exportStream{j: j, src: src, dec: json.NewDecoder(src), digest: sha256.New(), rows: map[importKey]bool{},
 		eventIDs: map[ID]bool{}, lastSeq: map[importKey]int64{}, snapSeq: map[importKey]int64{}}
 }
 
@@ -107,7 +115,7 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 		} else if err != nil {
 			return fmt.Errorf("orm: Import: Strom lesen: %w", err)
 		}
-		p.bytes += len(s.src.take(s.dec.InputOffset()))
+		p.bytes += s.consume(rec.Type)
 		if err := s.add(p, rec); err != nil {
 			return err
 		}
@@ -130,6 +138,18 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 	return flush(p)
 }
 
+// consume nimmt die Bytes des Satzes ab und rechnet sie in die Prüfsumme; von der
+// Schlusszeile nur den Umbruch davor.
+func (s *exportStream) consume(typ string) int {
+	segment := s.src.take(s.dec.InputOffset())
+	if typ == "end" {
+		s.digest.Write(segment[:len(segment)-len(bytes.TrimLeft(segment, " \t\r\n"))])
+	} else {
+		s.digest.Write(segment)
+	}
+	return len(segment)
+}
+
 func invalidExport(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidExport}, args...)...)
 }
@@ -140,11 +160,11 @@ func (s *exportStream) add(p *pending, rec importRecord) error {
 		return s.readHeader(rec)
 	case rec.Type == "tenant":
 		return invalidExport("zweite Kopfzeile im Strom")
-	case rec.Type == "end":
-		s.ended = true
-		return nil
 	case s.ended:
 		return invalidExport("Sätze nach der Schlusszeile")
+	case rec.Type == "end":
+		s.ended, s.seal = true, rec.exportSeal
+		return nil
 	}
 	m := s.j.t.d.reg.byName[rec.Model]
 	if m == nil {
@@ -169,6 +189,10 @@ func (s *exportStream) readHeader(rec importRecord) error {
 		return invalidExport("erste Zeile ist %q, erwartet die Kopfzeile \"tenant\"", rec.Type)
 	}
 	s.header, s.terminated = true, rec.SchemaVersion != nil
+	var info struct{ ID ID }
+	if json.Unmarshal(rec.Data, &info) == nil { // ohne lesbare ID passt keine Unterschrift
+		s.tenant = info.ID
+	}
 	return s.j.t.d.checkExportSchema(rec, s.j.cfg)
 }
 

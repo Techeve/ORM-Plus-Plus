@@ -161,7 +161,7 @@ func TestImportWartetAufAlteCaches(t *testing.T) {
 }
 
 func ohneSchlusszeile(strom []byte) []byte {
-	return bytes.TrimSuffix(strom, []byte(`{"type":"end"}`+"\n"))
+	return strom[:bytes.LastIndex(strom, []byte("\n{"))+1]
 }
 
 // Ein fehlerhafter Strom löscht nichts, gleich wo der Fehler steht.

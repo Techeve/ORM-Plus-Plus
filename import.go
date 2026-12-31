@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -98,6 +99,7 @@ type importJob struct {
 	token    string         // kennzeichnet die eigene Marke
 	previous string         // Status vor dem Import
 	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
+	digest   []byte         // Prüfsumme des geprüften Stroms
 	changed  bool           // es wurde schon gelöscht oder geschrieben
 }
 
@@ -215,7 +217,12 @@ func (j *importJob) clear(ctx context.Context) error {
 // ImportOption konfiguriert einen Import.
 type ImportOption func(*importCfg)
 
-type importCfg struct{ allowDrift bool }
+type importCfg struct{ allowDrift, allowUnsigned bool }
+
+// AllowUnsigned lässt einen Auszug zu, der keine Unterschrift trägt (älterer
+// Stand) oder dessen Schlüssel diese Anlage nicht kennt. Eine Unterschrift, die
+// bei bekanntem Schlüssel nicht passt, wird immer abgelehnt.
+func AllowUnsigned() ImportOption { return func(c *importCfg) { c.allowUnsigned = true } }
 
 // AllowSchemaDrift lässt einen Export zu, dessen Schemastand nicht dem
 // aktuellen entspricht. Ohne diese Option lehnt Import ab
@@ -236,7 +243,8 @@ func (j *importJob) load(ctx context.Context, r io.Reader) error {
 	d := j.t.d
 	var links []selfLink
 	esSeen := map[*model]bool{}
-	err := j.stream(r).batches(func(p *pending) error {
+	s := j.stream(r)
+	err := s.batches(func(p *pending) error {
 		var taken []selfLink
 		for _, row := range p.rows {
 			taken = append(taken, row.takeSelfLinks()...)
@@ -249,6 +257,10 @@ func (j *importJob) load(ctx context.Context, r io.Reader) error {
 	})
 	if err != nil {
 		return err
+	}
+	// Der Strom wurde zweimal gelesen: Eingespielt sein darf nur, was geprüft ist.
+	if j.digest != nil && !bytes.Equal(j.digest, s.digest.Sum(nil)) {
+		return invalidExport("der Strom hat sich zwischen Prüfung und Einspielen geändert")
 	}
 	for part := range slices.Chunk(links, importBatch) {
 		var orphans map[string]int
