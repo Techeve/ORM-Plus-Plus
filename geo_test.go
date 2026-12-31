@@ -1217,7 +1217,12 @@ func TestUmzugZwischenLesenUndSchreiben(t *testing.T) {
 		version  int
 		schreibe func(db *DB, ctx context.Context, l *Lieferung) error
 	}{
-		{"Worker", 1, func(db *DB, _ context.Context, _ *Lieferung) error {
+		{"Worker", 1, func(db *DB, _ context.Context, l *Lieferung) error {
+			// Aktuelle Zeilen faltet der Worker nicht: erst veralten lassen.
+			if _, err := db.q().ExecContext(bg,
+				`UPDATE lieferung SET aggregate_seq = 0 WHERE id = ?`, l.ID().String()); err != nil {
+				return err
+			}
 			return db.newRegionWorker("").processProjection(bg, db.reg.byName["Lieferung"])
 		}},
 		{"Append", 2, func(_ *DB, ctx context.Context, l *Lieferung) error {

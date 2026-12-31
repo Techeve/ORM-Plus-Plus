@@ -43,7 +43,7 @@ func TestSnapshotsUndArchivInStapeln(t *testing.T) {
 	erwarte(`SELECT COUNT(*) FROM ticket_events_archive`, maintainBatch)
 	mussOk(t, db.maybeArchive(bg, m, ""))
 	erwarte(`SELECT COUNT(*) FROM ticket_events_archive`, aggregate)
-	jobs, err := db.archiveCandidates(bg, m, "")
+	jobs, err := db.archiveCandidates(bg, m, "", "", "")
 	mussOk(t, err)
 	if len(jobs) != 0 {
 		t.Errorf("%d Aggregate bleiben Kandidaten", len(jobs))

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"runtime/debug"
 
 	"modernc.org/sqlite"
@@ -20,8 +19,7 @@ func (e aggregateError) Unwrap() error { return e.error }
 // aggregateFault kennzeichnet einen Fehler als den eines Aggregats; Kontext- und
 // Netzfehler bleiben, was sie sind.
 func aggregateFault(err error) error {
-	var netErr net.Error
-	if err == nil || errors.Is(err, context.Canceled) || errors.As(err, &netErr) {
+	if err == nil || errors.Is(err, context.Canceled) || isNetworkFault(err) {
 		return err
 	}
 	return aggregateError{err}
@@ -65,19 +63,6 @@ func guarded[T named](item T, fn func(T) error) error {
 		return fmt.Errorf("orm: Aggregat %s: %w", item.aggregateID(), err)
 	}
 	return nil
-}
-
-// keepGoing führt fn je Aggregat aus; ein kaputtes hält die übrigen nicht auf.
-func keepGoing[T named](items []T, fn func(T) error) error {
-	var broken []error
-	for _, item := range items {
-		err := guarded(item, fn)
-		if err != nil && !isAggregateError(err) {
-			return err
-		}
-		broken = append(broken, err)
-	}
-	return errors.Join(broken...)
 }
 
 // eachAggregate führt write je Aggregat in der Transaktion h aus und nimmt nur

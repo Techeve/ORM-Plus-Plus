@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"path"
 	"reflect"
@@ -36,6 +35,37 @@ func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64,
 	return cp.seq, err
 }
 
+// claimCheckpoint liest den Stand eines Konsumenten und legt seine Zeile vor
+// dem ersten Stapel an: Ein Umzug findet sie, auch wenn er ihn nicht kennt.
+func (d *DB) claimCheckpoint(ctx context.Context, m *model, consumer, geo string) (checkpoint, error) {
+	held, err := hasCheckpoint(ctx, d.qr(), consumer, geo)
+	if err != nil {
+		return checkpoint{}, err
+	}
+	if !held {
+		err = d.Tx(ctx, func(tx Tx) error {
+			// Die Sperre der Region ordnet die Zeile vor oder hinter einen Umzug.
+			if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+				return err
+			}
+			_, err := tx.q().ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model)
+				VALUES (?, ?, 0, ?) ON CONFLICT (consumer, geo) DO NOTHING`, consumer, geo, m.table)
+			return err
+		})
+		if err != nil {
+			return checkpoint{}, err
+		}
+	}
+	return readCheckpoint(ctx, d.qr(), consumer, geo)
+}
+
+func hasCheckpoint(ctx context.Context, q queryer, consumer, geo string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&n)
+	return n > 0, err
+}
+
 // errCheckpointMoved: ein anderer Worker war schneller; die Tx mit den
 // Wirkungen des Stapels rollt zurück, der Lauf liest den Stand neu.
 var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschrieben")
@@ -43,17 +73,11 @@ var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschr
 // advanceCheckpoint setzt den Checkpoint eines Konsumenten von from auf to,
 // aber nur, wenn er noch auf from steht. Eine Lease kann mitten in der Arbeit
 // ablaufen; erst diese Bedingung verhindert, dass zwei Worker dieselben
-// Events verarbeiten.
+// Events verarbeiten. Die Zeile legt claimCheckpoint an.
 func advanceCheckpoint(ctx context.Context, q queryer, m *model, consumer, geo string, from checkpoint, to int64) error {
-	query, args := `UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
-		[]any{to, m.table, consumer, geo, from.seq, from.epoch}
-	if from == (checkpoint{}) {
-		query, args = `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model) VALUES (?, ?, ?, ?)
-			ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq, model = excluded.model
-			WHERE ormpp_checkpoints.seq = 0 AND ormpp_checkpoints.epoch = 0`,
-			[]any{consumer, geo, to, m.table}
-	}
-	res, err := q.ExecContext(ctx, query, args...)
+	res, err := q.ExecContext(ctx,
+		`UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
+		to, m.table, consumer, geo, from.seq, from.epoch)
 	if err != nil {
 		return err
 	}
@@ -229,76 +253,6 @@ func (w *regionWorker) processProjection(ctx context.Context, m *model) error {
 // Speicher und in einer einzigen Transaktion.
 const projectBatch = 1000
 
-// projectRegion bringt das Read-Model einer Region auf den Stand des Logs,
-// in Stapeln von projectBatch Events.
-func (w *regionWorker) projectRegion(ctx context.Context, m *model, consumer, geo string) error {
-	for {
-		done, err := w.projectRegionBatch(ctx, m, consumer, geo)
-		if errors.Is(err, errCheckpointMoved) {
-			continue
-		}
-		if err != nil || done {
-			return err
-		}
-	}
-}
-
-func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
-	cp, err := readCheckpoint(ctx, w.qr(), consumer, geo)
-	if err != nil {
-		return false, err
-	}
-	var order []aggRef
-	seen := map[aggRef]bool{}
-	var last int64
-	inGeo, args := w.geoIs(geo, nil)
-	query := fmt.Sprintf(`SELECT %s, seq FROM %q WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
-		aggColumns(m, ""), esEventsTable(m), inGeo, projectBatch)
-	rows, err := w.qr().QueryContext(ctx, query, append(args, cp.seq)...)
-	if err != nil {
-		return false, err
-	}
-	var events int
-	for rows.Next() {
-		var seq int64
-		t, err := scanAggRef(m, rows, &seq)
-		if err != nil {
-			rows.Close()
-			return false, err
-		}
-		if !seen[t] {
-			seen[t] = true
-			order = append(order, t)
-		}
-		last = seq
-		events++
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	if events == 0 {
-		return true, nil
-	}
-	w.projected[m] = true
-	var broken []error
-	err = w.Tx(ctx, func(tx Tx) (err error) {
-		broken, err = eachAggregate(ctx, tx, order, func(t aggRef) error {
-			return w.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo)
-		})
-		if err != nil {
-			return err
-		}
-		return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, last)
-	})
-	if err == nil && len(broken) > 0 {
-		slog.Error("orm: Aggregate nicht projiziert, sie werden nachgeholt",
-			"model", m.name, "anzahl", len(broken), "fehler", errors.Join(broken...))
-		w.reconciled[m] = false
-	}
-	return events < projectBatch, err
-}
-
 // projectAggregate faltet ein Aggregat der Region geo und schreibt es ins Read-Model.
 func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	id, err := ParseID(aggID)
@@ -321,17 +275,32 @@ func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID st
 	return d.upsertReadModel(ctx, q, m, aggID, tenant, geo, inst.Elem(), agg.version)
 }
 
-// rebuildAggregate faltet ein Aggregat ab dem ersten Event, ohne Snapshot,
-// und ersetzt Read-Model-Zeile und Snapshots: beide können noch den Zustand
-// einer früheren Fassung von Apply tragen.
-func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggKey) error {
+// rebuilt ist ein vom ersten Event an gefaltetes Aggregat.
+type rebuilt struct {
+	aggKey
+	agg *Aggregate
+}
+
+// foldAll faltet ein Aggregat ab dem ersten Event, ohne Snapshot.
+func (d *DB) foldAll(ctx context.Context, q queryer, m *model, key aggKey) (rebuilt, error) {
 	id, err := ParseID(key.id)
 	if err != nil {
-		return aggregateFault(err)
+		return rebuilt{}, aggregateFault(err)
 	}
-	inst := reflect.New(m.goType)
-	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil); err != nil {
+	agg := wireAggregate(m, reflect.New(m.goType).Interface(), d, id)
+	err = d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil)
+	return rebuilt{key, agg}, err
+}
+
+// replaceState ersetzt Read-Model-Zeile und Snapshots: Beide können noch den
+// Zustand einer früheren Fassung von Apply tragen.
+func (d *DB) replaceState(ctx context.Context, q queryer, m *model, r rebuilt) (err error) {
+	key, version := r.aggKey, r.agg.version
+	key.geo, err = d.holdRegion(ctx, q, m, key, version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // inzwischen gelöscht
+	}
+	if err != nil {
 		return err
 	}
 	owned, args := ownedBy(m, key.tenant, []any{key.id})
@@ -339,35 +308,81 @@ func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggK
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		if err := d.saveSnapshot(ctx, q, m, agg, key.tenant, key.geo); err != nil {
+	if n, _ := res.RowsAffected(); n > 0 && m.snapshots() {
+		if err := d.saveSnapshot(ctx, q, m, r.agg, key.tenant, key.geo); err != nil {
 			return err
 		}
 	}
 	// Die Zeile hat meist schon diese Version; ohne das Zurücksetzen bliebe
 	// sie stehen. Ein gleichzeitiger Append gewinnt über seine höhere Version.
-	owned, args = ownedBy(m, key.tenant, []any{key.id, agg.version})
+	owned, args = ownedBy(m, key.tenant, []any{key.id, version})
 	if _, err := q.ExecContext(ctx, fmt.Sprintf(
 		`UPDATE %q SET "aggregate_seq" = 0 WHERE "id" = ? AND "aggregate_seq" <= ?%s`, m.table, owned), args...); err != nil {
 		return err
 	}
-	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, inst.Elem(), agg.version)
+	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, reflect.ValueOf(r.agg.self).Elem(), version)
+}
+
+// rebuildChunk faltet außerhalb der Schreibtransaktion und ersetzt dann.
+func (d *DB) rebuildChunk(ctx context.Context, h Handle, m *model, keys []aggKey) (broken []error, err error) {
+	var ready []rebuilt
+	for _, k := range keys {
+		err := guarded(k, func(k aggKey) error {
+			r, err := d.foldAll(ctx, readQ(h), m, k)
+			if err == nil {
+				ready = append(ready, r)
+			}
+			return err
+		})
+		switch {
+		case isAggregateError(err):
+			broken = append(broken, err)
+		case err != nil:
+			return nil, err
+		}
+	}
+	var failed []error
+	err = inTransaction(ctx, h, func(h Handle) (err error) {
+		failed, err = eachAggregate(ctx, h, ready, func(r rebuilt) error { return d.replaceState(ctx, h.q(), m, r) })
+		return err
+	})
+	return append(broken, failed...), err
+}
+
+// holdRegion hält die Region fest, in der das Aggregat jetzt liegt: Seit dem
+// Lesen der Schlüssel kann ein Umzug es verlegt haben.
+func (d *DB) holdRegion(ctx context.Context, q queryer, m *model, key aggKey, version int64) (string, error) {
+	owned, args := ownedBy(m, key.tenant, []any{key.id})
+	now := fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ?%s ORDER BY aggregate_seq DESC LIMIT 1`,
+		esEventsTable(m), owned)
+	for range appendRetries {
+		held, err := d.holdEvent(ctx, q, m, key.id, key.tenant, version, key.geo)
+		if err != nil || held {
+			return key.geo, err
+		}
+		if err := q.QueryRowContext(ctx, now, args...).Scan(&key.geo); err != nil {
+			return "", err
+		}
+	}
+	return "", errHomeMoved
 }
 
 type aggKey struct {
 	aggRef
-	geo string
+	geo     string
+	version int64  // höchste Aggregat-Sequenz im Hot-Log
+	oldest  string // Zeit des ältesten Events dort
 }
 
 // aggregateKeys liest die Aggregate der nächsten rebuildBatch IDs nach after,
-// bei gleicher ID eines je Mandant. Die Grenze kommt aus dem Primärschlüssel,
+// bei gleicher ID eines je Mandant, auf Wunsch nur aus einer Region. Die Grenze kommt aus dem Primärschlüssel,
 // sonst sortierte jeder Stapel den ganzen Rest.
-func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after string) ([]aggKey, error) {
+func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after, region string) ([]aggKey, error) {
 	ev := esEventsTable(m)
-	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo) FROM %[2]q
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo), MAX(aggregate_seq), MIN(occurred_at) FROM %[2]q
 		WHERE aggregate_id > ? AND aggregate_id <= (SELECT MAX(n.aggregate_id) FROM
-			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ? ORDER BY aggregate_id LIMIT %[3]d) n)
-		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch), after, after)
+			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ?%[4]s ORDER BY aggregate_id LIMIT %[3]d) n)%[4]s
+		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch, andRegion("geo", region)), after, after)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +390,7 @@ func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after strin
 	var out []aggKey
 	for rows.Next() {
 		var k aggKey
-		if k.aggRef, err = scanAggRef(m, rows, &k.geo); err != nil {
+		if k.aggRef, err = scanAggRef(m, rows, &k.geo, &k.version, &k.oldest); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
@@ -456,37 +471,39 @@ func (d *DB) readModelConflict(m *model, cols []string) string {
 // Durchlauf es nach, statt es dauerhaft zu verlieren. Er läuft einmal je
 // Instanz, Model und Region, sobald sie die Projektions-Lease hält.
 func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) error {
-	group := aggColumns(m, "e.") + `, r."aggregate_seq"`
-	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"%s%s
-		WHERE 1 = 1%s GROUP BY %s HAVING r."aggregate_seq" IS NULL OR r."aggregate_seq" < MAX(e."aggregate_seq")`,
-		aggColumns(m, "e."), esEventsTable(m), m.table, sameOwner(m, "r", "e"), andRegion("r.geo", region),
-		andRegion("e.geo", region), group)
-	var todo []aggRef
-	rows, err := d.qr().QueryContext(ctx, query)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		b, err := scanAggRef(m, rows)
-		if err != nil {
-			rows.Close()
-			return err
-		}
-		todo = append(todo, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	return keepGoing(todo, func(b aggRef) error {
-		geo, err := d.aggregateGeo(ctx, m, b.id, b.tenant, region)
+	key := workKey{"reconcile", m.table, region}
+	var broken []error
+	for after := d.work.cursor(key); ; {
+		keys, err := d.aggregateKeys(ctx, d.qr(), m, after, region)
 		if err != nil {
 			return err
 		}
-		return d.Tx(ctx, func(tx Tx) error {
-			return d.projectAggregate(ctx, tx.q(), m, b.id, b.tenant, geo)
+		if len(keys) == 0 {
+			break
+		}
+		refs, top := make([]aggRef, len(keys)), map[aggRef]int64{}
+		for i, k := range keys {
+			refs[i], top[k.aggRef] = k.aggRef, k.version
+		}
+		behind, err := d.behind(ctx, m, region, refs, top)
+		if err != nil {
+			return err
+		}
+		failed, err := d.projectRefs(ctx, m, region, behind, func(done int) {
+			// Die Merkposition ist eine ID: erst hinter dem letzten Mandanten darin.
+			if last := behind[done-1].id; done == len(behind) || behind[done].id != last {
+				d.work.setCursor(key, last)
+			}
 		})
-	})
+		if err != nil {
+			return err
+		}
+		broken = append(broken, failed...)
+		after = keys[len(keys)-1].id
+		d.work.setCursor(key, after)
+	}
+	d.work.setCursor(key, "")
+	return errors.Join(broken...)
 }
 
 // --- Reaktoren (OnEvent) ---
@@ -561,77 +578,13 @@ func (w *regionWorker) processReactor(ctx context.Context, r *reactor) error {
 	})
 }
 
-// reactRegion stellt dem Reaktor die neuen Events einer Region zu.
-func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, geo string) error {
-	for {
-		cp, err := readCheckpoint(ctx, d.qr(), consumer, geo)
-		if err != nil {
-			return err
-		}
-		// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
-		// archivierte Events erneut ein.
-		inGeo, args := d.geoIs(geo, nil)
-		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ? ORDER BY seq LIMIT 500`,
-			esEventSelect(m), esEventsFrom(m, true), inGeo)
-		batch, err := fetchEventRows(ctx, d.qr(), m, query, append(args, cp.seq))
-		if err != nil || len(batch) == 0 {
-			return err
-		}
-		// Erst nach den Events gelesen: Zu jedem Event eines noch offenen Imports
-		// ist dessen Marke dann sichtbar.
-		imports, err := d.importMarks(ctx)
-		if err != nil {
-			return err
-		}
-		for _, row := range batch {
-			unfinished, importing := imports[row.tenant.String()]
-			if importing && unfinished.running {
-				return nil // der Checkpoint wartet, bis der Import fertig ist
-			}
-			ce, err := d.readEvent(ctx, d.qr(), m, row)
-			if err != nil {
-				return err // Checkpoint bleibt stehen
-			}
-			name, _, ok := m.es.parseType(ce.Type)
-			matched, err := r.matches(name)
-			if err != nil {
-				return err
-			}
-			matched = matched && ok && !importing
-			err = d.Tx(ctx, func(tx Tx) error {
-				if importing {
-					// Der nächste Versuch ersetzt diese Events, sie gelten nicht.
-					if same, err := closeImport(ctx, tx.q(), row.tenant, unfinished); err != nil {
-						return err
-					} else if !same {
-						return errCheckpointMoved
-					}
-				}
-				if matched {
-					if err := withoutPanic(func() error { return r.fn(finishing(ctx), ce, tx) }); err != nil {
-						return err
-					}
-				}
-				return advanceCheckpoint(ctx, tx.q(), m, consumer, geo, cp, row.seq)
-			})
-			if errors.Is(err, errCheckpointMoved) {
-				break
-			}
-			if err != nil {
-				return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
-			}
-			cp.seq = row.seq
-		}
-	}
-}
-
 // --- Snapshots ---
 
 // maybeSnapshot erzeugt Snapshots nach der Model-Politik: alle n Events pro
 // Aggregat oder spätestens nach SnapshotMaxAge; Aufbewahrung KeepLast.
 // Läuft asynchron im Worker — nie im Schreibpfad.
 func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
-	if m.opts.snapshotDisabled {
+	if !m.snapshots() {
 		return nil
 	}
 	every := m.opts.snapshotEvery
@@ -642,95 +595,76 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
 	if every <= 0 && maxAge <= 0 {
 		return nil
 	}
-	ev, sn := esEventsTable(m), esSnapsTable(m)
+	key := workKey{"snapshot", m.table, region}
+	return maintain(ctx, d, key, func(after string) ([]aggRef, string, error) {
+		return d.dueSnapshots(ctx, m, region, after, every, maxAge)
+	}, func(ctx context.Context, ref aggRef) error {
+		return d.snapshotAggregate(ctx, m, ref.id, ref.tenant, region)
+	})
+}
 
-	type candidate struct {
-		aggRef
-		cur    int64
-		oldest time.Time // ältestes Event (Basis für MaxAge ohne Snapshot)
+// dueSnapshots liefert aus der nächsten Seite die Aggregate, die einen Snapshot
+// brauchen, und die letzte gelesene ID.
+func (d *DB) dueSnapshots(ctx context.Context, m *model, region, after string,
+	every int, maxAge time.Duration) ([]aggRef, string, error) {
+	keys, err := d.aggregateKeys(ctx, d.qr(), m, after, region)
+	if err != nil || len(keys) == 0 {
+		return nil, "", err
 	}
-	var cands []candidate
-	{
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
-			`SELECT %[1]s, MAX("aggregate_seq"), MIN("occurred_at") FROM %[2]q WHERE 1 = 1%[3]s GROUP BY %[1]s`,
-			aggColumns(m, ""), ev, andRegion("geo", region)))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var c candidate
-			var oldest string
-			var err error
-			if c.aggRef, err = scanAggRef(m, rows, &c.cur, &oldest); err != nil {
-				rows.Close()
-				return err
-			}
-			if t, err := time.Parse(time.RFC3339Nano, oldest); err == nil {
-				c.oldest = t
-			}
-			cands = append(cands, c)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	last := keys[len(keys)-1].id
+	snaps, err := d.latestSnapshots(ctx, m, region, after, last)
+	if err != nil {
+		return nil, "", err
 	}
-
-	type snapState struct {
-		seq   int64
-		taken time.Time
-	}
-	snaps := map[aggRef]snapState{}
-	{
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
-			`SELECT %[1]s, MAX("aggregate_seq"), MAX("taken_at") FROM %[2]q WHERE 1 = 1%[3]s GROUP BY %[1]s`,
-			aggColumns(m, ""), sn, andRegion("geo", region)))
-		if err != nil {
-			return err
+	now := nowUTC()
+	var due []aggRef
+	for _, k := range keys {
+		st := snaps[k.aggRef]
+		if k.version <= st.seq {
+			continue
 		}
-		for rows.Next() {
-			var taken string
-			var seq int64
-			ref, err := scanAggRef(m, rows, &seq, &taken)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			st := snapState{seq: seq}
-			if t, err := time.Parse(time.RFC3339Nano, taken); err == nil {
-				st.taken = t
-			}
-			snaps[ref] = st
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-	}
-
-	now, taken := nowUTC(), 0
-	return keepGoing(cands, func(c candidate) error {
-		st := snaps[c.aggRef]
-		if taken == maintainBatch || c.cur <= st.seq {
-			return nil
-		}
-		need := every > 0 && c.cur-st.seq >= int64(every)
+		need := every > 0 && k.version-st.seq >= int64(every)
 		if !need && maxAge > 0 {
 			ref := st.taken
-			if ref.IsZero() {
-				ref = c.oldest
+			if ref.IsZero() { // ohne Snapshot zählt das älteste Event
+				ref, _ = time.Parse(time.RFC3339Nano, k.oldest)
 			}
 			need = !ref.IsZero() && now.Sub(ref) >= maxAge
 		}
-		if !need {
-			return nil
+		if need {
+			due = append(due, k.aggRef)
 		}
-		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant, region); err != nil {
-			return err
+	}
+	return due, last, nil
+}
+
+type snapStand struct {
+	seq   int64
+	taken time.Time
+}
+
+// latestSnapshots sind die jüngsten Stände der Aggregate mit after < ID <= upTo.
+func (d *DB) latestSnapshots(ctx context.Context, m *model, region, after, upTo string) (map[aggRef]snapStand, error) {
+	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
+		`SELECT %[1]s, MAX("aggregate_seq"), MAX("taken_at") FROM %[2]q
+		WHERE aggregate_id > ? AND aggregate_id <= ?%[3]s GROUP BY %[1]s`,
+		aggColumns(m, ""), esSnapsTable(m), andRegion("geo", region)), after, upTo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	snaps := map[aggRef]snapStand{}
+	for rows.Next() {
+		var taken string
+		var st snapStand
+		ref, err := scanAggRef(m, rows, &st.seq, &taken)
+		if err != nil {
+			return nil, err
 		}
-		taken++
-		return nil
-	})
+		st.taken, _ = time.Parse(time.RFC3339Nano, taken)
+		snaps[ref] = st
+	}
+	return snaps, rows.Err()
 }
 
 func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID, region string) error {
@@ -738,23 +672,11 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	if err != nil {
 		return aggregateFault(err)
 	}
-	inst := reflect.New(m.goType)
-	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, region, 0, nil); err != nil {
+	agg := wireAggregate(m, reflect.New(m.goType).Interface(), d, id)
+	if err := d.foldStepwise(ctx, m, agg, tenant, region); err != nil || agg.version == 0 {
 		return err
 	}
-	if agg.version == 0 {
-		return nil
-	}
-	// Der Snapshot residiert wie sein Aggregat: das Geo kommt aus dem
-	// Event-Log (Hot, sonst Archiv) — gepinnt seit dem ersten Event.
-	geo, err := d.aggregateGeo(ctx, m, aggID, tenant, region)
-	if err != nil {
-		return err
-	}
-	return d.Tx(ctx, func(tx Tx) error {
-		return d.saveSnapshot(ctx, tx.q(), m, agg, tenant, geo)
-	})
+	return d.keepSnapshot(ctx, m, agg, tenant, region)
 }
 
 // holdEvent sperrt das Event (aggID, seq) bis zum Ende der Tx: Weder ein Umzug
@@ -828,47 +750,74 @@ func (d *DB) pruneSnapshots(ctx context.Context, q queryer, m *model, aggID stri
 // Laden bleibt korrekt: Der Normalpfad faltet Snapshot + Hot-Events;
 // Historie/Zeitreisen/Rebuilds lesen transparent Hot + Archiv.
 func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
-	if m.opts.snapshotDisabled {
+	if !m.snapshots() {
 		return nil // ohne Snapshots keine sichere Archiv-Grenze
 	}
-	jobs, err := d.archiveCandidates(ctx, m, region)
-	if err != nil {
-		return err
-	}
-	return keepGoing(jobs, func(j archiveJob) error {
+	key := workKey{"archive", m.table, region}
+	return maintain(ctx, d, key, func(after string) ([]archiveJob, string, error) {
+		last, err := d.nextSnapshotID(ctx, m, region, after)
+		if err != nil || last == "" {
+			return nil, "", err
+		}
+		jobs, err := d.archiveCandidates(ctx, m, region, after, last)
+		return jobs, last, err
+	}, func(ctx context.Context, j archiveJob) error {
+		return d.archiveSlices(ctx, m, j)
+	})
+}
+
+// nextSnapshotID ist die letzte ID der nächsten Seite von Snapshots, "" am Ende.
+func (d *DB) nextSnapshotID(ctx context.Context, m *model, region, after string) (last string, err error) {
+	err = d.qr().QueryRowContext(ctx, fmt.Sprintf(`SELECT COALESCE(MAX(n.aggregate_id), '') FROM
+		(SELECT DISTINCT aggregate_id FROM %q WHERE aggregate_id > ?%s ORDER BY aggregate_id LIMIT %d) n`,
+		esSnapsTable(m), andRegion("geo", region), rebuildBatch), after).Scan(&last)
+	return last, err
+}
+
+// archiveSlices verschiebt die Events eines Aggregats in Scheiben, die ältesten
+// zuerst: Jede bleibt, auch wenn die Frist vor der letzten abläuft.
+func (d *DB) archiveSlices(ctx context.Context, m *model, j archiveJob) error {
+	bound := j.bound
+	for from := j.first; from <= bound; from += d.archiveSlice {
+		j.bound = min(bound, from+d.archiveSlice-1)
 		err := d.Tx(ctx, func(tx Tx) error { return d.archiveAggregate(ctx, tx.q(), m, j) })
 		if err != nil {
 			return fmt.Errorf("orm: Archivierung %s: %w", m.name, err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
-// archiveJob: die Events eines Aggregats bis bound, soweit die Projektion der
-// Region geo sie gelesen hat.
+// archiveJob: die Events eines Aggregats von first bis bound, soweit die
+// Projektion der Region geo sie gelesen hat.
 type archiveJob struct {
 	aggRef
-	geo               string
-	bound, checkpoint int64
+	geo                      string
+	first, bound, checkpoint int64
 }
 
-// archiveCandidates liefert die Aggregate, deren ältestes Event im Hot-Log
-// unter der Archiv-Grenze liegt: der zweitjüngste Snapshot.
-func (d *DB) archiveCandidates(ctx context.Context, m *model, region string) ([]archiveJob, error) {
+// archiveCandidates liefert die Aggregate mit after < ID <= upTo ("" = ohne
+// Ende), deren ältestes Event im Hot-Log unter der Archiv-Grenze liegt: der
+// zweitjüngste Snapshot.
+func (d *DB) archiveCandidates(ctx context.Context, m *model, region, after, upTo string) ([]archiveJob, error) {
 	ev, sn := esEventsTable(m), esSnapsTable(m)
+	page, args := ` AND s.aggregate_id > ?`, []any{after}
+	if upTo != "" {
+		page, args = page+` AND s.aggregate_id <= ?`, append(args, upTo)
+	}
 	bounds := fmt.Sprintf(`SELECT %[1]s, MAX(s.aggregate_seq) AS bound FROM %[2]q s
 		WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %[2]q s2
-			WHERE s2.aggregate_id = s.aggregate_id%[3]s%[4]s)%[5]s
+			WHERE s2.aggregate_id = s.aggregate_id%[3]s%[4]s)%[5]s%[6]s
 		GROUP BY %[1]s`,
-		aggColumns(m, "s."), sn, sameOwner(m, "s2", "s"), andRegion("s2.geo", region), andRegion("s.geo", region))
-	query := fmt.Sprintf(`SELECT %[1]s, b.bound, e.geo, c.seq FROM (%[2]s) b
+		aggColumns(m, "s."), sn, sameOwner(m, "s2", "s"), andRegion("s2.geo", region), andRegion("s.geo", region), page)
+	query := fmt.Sprintf(`SELECT %[1]s, b.bound, e.geo, c.seq, e.aggregate_seq FROM (%[2]s) b
 		JOIN %[3]q e ON e.aggregate_id = b.aggregate_id%[4]s AND e.aggregate_seq =
 			(SELECT MIN(f.aggregate_seq) FROM %[3]q f WHERE f.aggregate_id = b.aggregate_id%[5]s%[6]s)
 		JOIN ormpp_checkpoints c ON c.consumer = ? AND c.geo = e.geo
-		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s LIMIT %[8]d`,
+		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s ORDER BY b.aggregate_id`,
 		aggColumns(m, "b."), bounds, ev, sameOwner(m, "e", "b"), sameOwner(m, "f", "b"),
-		andRegion("f.geo", region), andRegion("e.geo", region), maintainBatch)
-	rows, err := d.qr().QueryContext(ctx, query, "projection:"+m.table)
+		andRegion("f.geo", region), andRegion("e.geo", region))
+	rows, err := d.qr().QueryContext(ctx, query, append(args, "projection:"+m.table)...)
 	if err != nil {
 		return nil, err
 	}
@@ -876,7 +825,7 @@ func (d *DB) archiveCandidates(ctx context.Context, m *model, region string) ([]
 	var jobs []archiveJob
 	for rows.Next() {
 		var j archiveJob
-		if j.aggRef, err = scanAggRef(m, rows, &j.bound, &j.geo, &j.checkpoint); err != nil {
+		if j.aggRef, err = scanAggRef(m, rows, &j.bound, &j.geo, &j.checkpoint, &j.first); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, j)
@@ -959,24 +908,20 @@ func RebuildProjection[T any](ctx context.Context, h Handle) error {
 	}
 	var broken []error
 	for after := ""; ; {
-		keys, err := d.aggregateKeys(ctx, readQ(h), m, after)
+		keys, err := d.aggregateKeys(ctx, readQ(h), m, after, "")
 		if err != nil {
 			return err
 		}
 		if len(keys) == 0 {
 			break
 		}
-		var failed []error
-		err = inTransaction(ctx, h, func(h Handle) (err error) {
-			failed, err = eachAggregate(ctx, h, keys, func(k aggKey) error {
-				return d.rebuildAggregate(ctx, h.q(), m, k)
-			})
-			return err
-		})
-		if err != nil {
-			return err
+		for chunk := range slices.Chunk(keys, d.foldChunk) {
+			failed, err := d.rebuildChunk(ctx, h, m, chunk)
+			if err != nil {
+				return err
+			}
+			broken = append(broken, failed...)
 		}
-		broken = append(broken, failed...)
 		after = keys[len(keys)-1].id
 	}
 	return errors.Join(append(broken, d.deleteOrphanedRows(ctx, h.q(), m))...)

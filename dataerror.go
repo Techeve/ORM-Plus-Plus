@@ -39,22 +39,23 @@ func isDataError(ctx context.Context, err error) bool {
 		hasDBCode(err, []string{"22", "23", "54", "P0"}, []int{18, 19, 20})
 }
 
+// isNetworkFault: die Verbindung ist gescheitert. Nicht jeder net.Error ist
+// einer, etwa *net.ParseError aus einem Upcaster.
+func isNetworkFault(err error) bool {
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	var netErr net.Error
+	return errors.As(err, &opErr) || errors.As(err, &dnsErr) || errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // isUnavailable: Verbindung, Konflikt oder Betrieb der Datenbank.
 func isUnavailable(err error) bool {
 	var connectErr *pgconn.ConnectError
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
-		isNetworkError(err) || errors.As(err, &connectErr) ||
+		isNetworkFault(err) || errors.As(err, &connectErr) ||
 		// auf SQLite BUSY, LOCKED, IOERR, FULL, CANTOPEN
 		hasDBCode(err, []string{"08", "40", "53", "57", "58"}, []int{5, 6, 10, 13, 14})
-}
-
-// isNetworkError: auch reine Parse-Fehler erfüllen net.Error, etwa von url.Parse.
-func isNetworkError(err error) bool {
-	var opErr *net.OpError
-	var dnsErr *net.DNSError
-	var netErr net.Error
-	return errors.As(err, &opErr) || errors.As(err, &dnsErr) || errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // hasDBCode vergleicht die SQLSTATE-Klasse bzw. den SQLite-Grundcode.

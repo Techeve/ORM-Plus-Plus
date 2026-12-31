@@ -86,6 +86,14 @@ type DB struct {
 	regionTimeout  time.Duration // Frist je Region und Aufgabe
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
+	appendWait     time.Duration // Frist je Zeilensperre im gemeinsamen Schreiber
+
+	// Schrittweiten der Hintergrundarbeit, siehe worker_state.go.
+	aggregateTimeout time.Duration // Frist je Aggregat innerhalb eines Laufs
+	foldStep         int64         // Events je Abschnitt eines langen Aggregats
+	foldChunk        int           // Aggregate je Schreibtransaktion
+	archiveSlice     int64         // Events je Archiv-Transaktion
+	work             workState
 
 	afterBackfillBatch func() // Testhaken: nach jedem Stapel eines ReplaceModel
 
@@ -192,27 +200,32 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 	}
 	host, _ := os.Hostname()
 	d := &DB{
-		sql:           sdb,
-		sqlRead:       rdb,
-		sqlReg:        regDB,
-		dial:          dial,
-		opts:          o,
-		reg:           newRegistry(),
-		schemaVersion: 1,
-		regions:       map[string]bool{},
-		upcasters:     map[string]map[int]upcaster{},
-		watchers:      map[*watcher]struct{}{},
-		appends:       map[appendKey]*appendQueue{},
-		instanceID:    NewID(),
-		hostname:      host,
-		migrations:    map[int][]MigrationStep{},
-		leaseUntil:    map[string]time.Time{},
-		leaseRetry:    map[string]time.Time{},
-		workSlots:     make(chan struct{}, max(dial.maxConns()/2, 1)),
-		regionTimeout: workerTaskTimeout,
-		regionPause:   workerTaskPause,
-		beatEvery:     heartbeatEvery,
-		indexRetry:    indexRetryIn,
+		sql:              sdb,
+		sqlRead:          rdb,
+		sqlReg:           regDB,
+		dial:             dial,
+		opts:             o,
+		reg:              newRegistry(),
+		schemaVersion:    1,
+		regions:          map[string]bool{},
+		upcasters:        map[string]map[int]upcaster{},
+		watchers:         map[*watcher]struct{}{},
+		appends:          map[appendKey]*appendQueue{},
+		instanceID:       NewID(),
+		hostname:         host,
+		migrations:       map[int][]MigrationStep{},
+		leaseUntil:       map[string]time.Time{},
+		leaseRetry:       map[string]time.Time{},
+		workSlots:        make(chan struct{}, max(dial.maxConns()/2, 1)),
+		regionTimeout:    workerTaskTimeout,
+		regionPause:      workerTaskPause,
+		beatEvery:        heartbeatEvery,
+		appendWait:       appendLockWait,
+		aggregateTimeout: aggregateTaskTimeout,
+		foldStep:         foldStepEvents,
+		foldChunk:        foldChunkAggregates,
+		archiveSlice:     archiveSliceEvents,
+		indexRetry:       indexRetryIn,
 	}
 	d.format.Store(int32(currentFormat))
 	d.tenants = newTenantRegistry(d)

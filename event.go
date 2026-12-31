@@ -115,6 +115,9 @@ type esInfo struct {
 	sqlLastSeq string // letzte Geo-Sequenz, die Region folgt
 	sqlInsert  string // ein Event: logColumns, dann seq
 	rows       insertPlan
+
+	stateOnce sync.Once
+	lossy     bool // der Standard-Snapshot verlöre Felder, siehe snapshots
 }
 
 func (es *esInfo) fullType(name string, v int) string {

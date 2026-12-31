@@ -182,8 +182,8 @@ const workerLeaseTTL = 15 * time.Second
 // Lease hält; jeder Versuch ist ein Schreibzugriff.
 const leaseRetryEvery = time.Second
 
-// Snapshots und Archiv lesen den ganzen Log: nach neuen Events höchstens
-// jede Sekunde, sonst (SnapshotMaxAge) alle zehn.
+// Snapshots und Archiv gehen den Log seitenweise durch: nach neuen Events
+// höchstens jede Sekunde, sonst (SnapshotMaxAge) alle zehn.
 const (
 	maintainBusy = time.Second
 	maintainIdle = 10 * time.Second
@@ -272,20 +272,35 @@ func (w *regionWorker) processModel(ctx context.Context, m *model) {
 		// ein Fehler (Netz, Sperre) wird im nächsten Durchlauf erneut versucht.
 		task := "reconcile:" + m.table
 		err := w.bounded(ctx, task, w.region, func(ctx context.Context) error {
-			return w.reconcileProjection(ctx, m, w.region)
+			return tolerateBroken("reconcile", m, w.reconcileProjection(ctx, m, w.region))
 		})
 		w.reconciled[m] = err == nil && !w.paused(taskKey(task, w.region))
 	}
 	_ = w.processProjection(ctx, m)
+	if due := w.work.due("project", m.table, w.region); len(due) > 0 {
+		_ = w.bounded(ctx, "retry:"+m.table, w.region, func(ctx context.Context) error {
+			return w.retryDeferred(ctx, m, due)
+		})
+	}
 	if !w.maintenanceDue(m) {
 		return
 	}
 	_ = w.bounded(ctx, "snapshot:"+m.table, w.region, func(ctx context.Context) error {
-		return w.maybeSnapshot(ctx, m, w.region)
+		return tolerateBroken("snapshot", m, w.maybeSnapshot(ctx, m, w.region))
 	})
 	_ = w.bounded(ctx, "archive:"+m.table, w.region, func(ctx context.Context) error {
-		return w.maybeArchive(ctx, m, w.region)
+		return tolerateBroken("archive", m, w.maybeArchive(ctx, m, w.region))
 	})
+}
+
+// tolerateBroken: Einzelne Aggregate sind vorgemerkt und halten die Aufgabe
+// nicht an.
+func tolerateBroken(task string, m *model, err error) error {
+	if !isAggregateError(err) {
+		return err
+	}
+	slog.Error("orm: Aggregate übergangen, sie werden nachgeholt", "aufgabe", task, "model", m.name, "fehler", err)
+	return nil
 }
 
 // processDualWrite zieht Schreibvorgänge von Alt-Instanzen nach. Die Queue kennt
