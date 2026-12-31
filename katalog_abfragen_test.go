@@ -75,6 +75,9 @@ func TestKatalogabfragenNehmenNurEingebauteFunktionen(t *testing.T) {
 		db = syncDB(t, store, regions, models...)
 		waitIndexes(t, db)
 		ctx := WithTenant(context.Background(), SingleTenant)
+		if regions != nil {
+			ctx = WithGeo(ctx, "eu-central")
+		}
 		if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "x"}); err != nil {
 			t.Fatalf("Append: %v", err)
 		}

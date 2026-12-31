@@ -57,7 +57,7 @@ func TestUpdateSetPruefstJsonWerte(t *testing.T) {
 	if fmt.Sprint(got.Meta, got.Tags) != "map[c:3] [d]" {
 		t.Fatalf("aus Werten: %v %v", got.Meta, got.Tags)
 	}
-	mussOk(t, setze("Meta", nil))
+	mussOk(t, setze("Meta", "null"))
 	if got = mussLesen[JsonAkte](t, db, ctx, a.ID); got.Meta != nil {
 		t.Fatalf("geleert: %v", got.Meta)
 	}
