@@ -37,6 +37,9 @@ db, err := orm.Open(orm.Postgres(dsn),
 - **v1-Umfang:** `encrypted` wirkt auf CRUD-Modellen. Auf EventSourced-Modellen
   (Snapshots und Event-Payloads, auch in verschachtelten Typen; ebenso `lookup`)
   wird es aktuell bei `Migrate` abgelehnt und folgt in einer späteren Version.
+  Abgelehnt wird es auch in einem `orm:"json"`-Feld, denn das steht im Klartext
+  in der Datenbank. Ein Geheimnis deshalb als eigenes Feld ins Model schreiben
+  oder mit `json:"-"` ausschließen.
 
 ## Werte an ihre Zeile gebunden
 
@@ -58,7 +61,17 @@ eine bestehende Anwendung um:
 1. Alle Instanzen auf eine Version bringen, die gebundene Werte **liest**.
 2. Alle Instanzen auf eine Version bringen, die sie **schreibt**. `Migrate`
    bindet dann auch den Bestand. Zurück geht es danach nur noch bis Schritt 1.
-3. Frühestens einen Tag später `orm.RequireBound()` einschalten:
+
+Danach nimmt ORM++ ungebundene Werte von selbst nicht mehr an
+(`ErrUnboundCiphertext`): frühestens einen Tag nach der Umstellung, wenn keine
+ältere Instanz mehr läuft und kein ungebundener Wert mehr da ist. Solange welche
+bleiben, warnt `Migrate`, und sie bleiben lesbar. Schreibt wieder eine ältere
+Instanz, gilt die Ablehnung so lange nicht. Steht derselbe alte Ciphertext in
+mehreren Spalten oder bei mehreren Tenants, bleibt er ungebunden; den Wert dann
+über die Anwendung neu setzen.
+
+`orm.RequireBound()` schaltet die Ablehnung fest ein, frühestens einen Tag nach
+Schritt 2:
 
 ```go
 db, err := orm.Open(orm.Postgres(dsn),
@@ -66,10 +79,9 @@ db, err := orm.Open(orm.Postgres(dsn),
 )
 ```
 
-Erst Schritt 3 macht den Schutz vollständig, weil die Engine dann keine alten
-Werte mehr annimmt. Ist noch etwas übrig, meldet `Migrate`
-`ErrUnboundCiphertext`. Auch `orm.EncryptFields` verschlüsselt damit keinen
-Klartext mehr; für einen solchen Schritt muss `RequireBound` einmal weg.
+Ist dann noch etwas übrig, meldet `Migrate` `ErrUnboundCiphertext`. Auch
+`orm.EncryptFields` verschlüsselt damit keinen Klartext mehr; für einen solchen
+Schritt muss `RequireBound` einmal weg.
 
 Kommt eine `encrypted`-Pflichtspalte nachträglich dazu, sind ihre Zellen zuerst
 leer. `Migrate` füllt sie mit einem verschlüsselten Leerwert. Mit `RequireBound`
@@ -94,6 +106,16 @@ sie abgeschlossen, bricht ein erneuter Lauf an Klartext ab; den Wert dann über 
 Anwendung neu setzen. Einen unterbrochenen Schritt vor einem Update von ORM++ mit
 der bisherigen Version zu Ende bringen.
 
+Laufen noch Instanzen mit älterer `SchemaVersion`, bleibt die Umstellung offen.
+Ein späterer Start ohne sie verschlüsselt den Klartext, den sie nachgeschrieben
+haben. `FinalizeMigration` scheitert an einer Zeile, die sich nicht umstellen
+lässt.
+
+ORM++ entfernt dabei seine Indizes auf der Spalte. Auf SQLite läuft danach
+`VACUUM`, damit früherer Klartext nicht in der Datei stehen bleibt. Liest gerade
+jemand die Datenbank, steht eine Warnung im Log; dann `VACUUM` einmal von Hand
+ausführen. Sicherungen von vorher enthalten den Klartext weiterhin.
+
 ## Suchindex
 
 Der Index eines `lookup`-Felds entsteht mit einem eigenen Schlüssel. Er liegt in
@@ -110,6 +132,12 @@ der Tabelle `ormpp_lookup_key`, verpackt mit dem Hauptschlüssel.
   ist das der nächste Start danach. **Zurück auf die ältere Version geht es dann
   nicht mehr**, sie fände die neuen Werte nicht. Bis alles umgestellt ist, den
   Hauptschlüssel nicht wechseln.
+- **Fehlende Suchwerte** trägt `Migrate` nach, etwa für ein neues `lookup`-Tag
+  auf einer bestehenden Spalte oder für Zeilen älterer Instanzen.
+- **Doppelte Werte:** Kommt eine `unique`-Regel über ein `lookup`-Feld neu auf
+  den Bestand, und wären zwei Werte ohne Groß- und Kleinschreibung und
+  Randleerraum gleich, bricht `Migrate` vor jeder Änderung ab und nennt Tabelle
+  und Schlüssel.
 - **Grenze:** Der Indexschlüssel bleibt bei einem Wechsel derselbe. Wer den alten
   Hauptschlüssel und eine alte Kopie der Datenbank hat, könnte auch neue
   Suchwerte durch Ausprobieren zuordnen. Neue verschlüsselte Werte öffnet er

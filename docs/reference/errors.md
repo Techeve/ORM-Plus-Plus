@@ -34,6 +34,6 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte.
 | `orm.ErrWaitTimeout` | WaitFor-Frist abgelaufen, Projektion hing hinterher |
 | `orm.ErrSchemaDrift` | Modelle geändert ohne SchemaVersion-Erhöhung |
 | `orm.ErrMigrationPending` | Operation erfordert abgeschlossene Migration, auch `FinalizeMigration` mit offenen Änderungen und ein Umzug während eines `ReplaceModel` |
-| `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung oder leere Zelle, obwohl `orm.RequireBound()` gesetzt ist |
+| `orm.ErrUnboundCiphertext` | Verschlüsselter Wert ohne Bindung, wo nur noch [gebundene gelten](/guides/encryption/#werte-an-ihre-zeile-gebunden), oder leere Zelle unter `orm.RequireBound()` |
 | `orm.ErrIntegrity` | Zeile eines `Verified`-Models wurde außerhalb von ORM++ verändert oder trägt keinen gültigen Prüfwert |
 | `orm.ErrReadOnlyReplica` | Veraltet: wird nie geliefert, es gibt keine lesenden Kopien |
