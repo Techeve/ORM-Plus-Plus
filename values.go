@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// batchBytes ist das Ziel für Stapel beim Lesen und Schreiben; eine Zeile kommt immer durch.
+const batchBytes = 8 << 20
+
 // decKind ist die beim Registrieren kompilierte Kodierungsart eines Feldes.
 // Der Hot Path (encode/decode pro Zeile) macht damit nur noch einen
 // Integer-Switch — kein Interface-Boxing, um den Typ zu erraten.

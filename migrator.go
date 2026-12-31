@@ -293,6 +293,7 @@ type oldRow struct {
 	tenant string
 	geo    string
 	digest []byte // Stand der Zeile, für die Herkunft
+	size   int    // Bytes ihrer gelesenen Werte
 }
 
 // rawScopedCell liefert die Stelle einer Zeile, wenn tenant_id hinter den
@@ -312,8 +313,10 @@ func (m *model) rawScopedCell(raws []any) (cellRef, error) {
 	return c, nil
 }
 
-// queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert).
-func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any, limit int, lock string) ([]oldRow, error) {
+// queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert), höchstens
+// limit Stück und ab maxBytes keine weitere; 0 heißt ohne Grenze.
+func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string, args []any,
+	limit, maxBytes int, lock string) ([]oldRow, error) {
 	sel := m.readColumns()
 	if m.tenanted() {
 		sel = append(sel, "tenant_id")
@@ -327,7 +330,7 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 	defer rows.Close()
 
 	var out []oldRow
-	for rows.Next() {
+	for total := 0; (maxBytes == 0 || total < maxBytes) && rows.Next(); {
 		raws := make([]any, len(sel))
 		ptrs := make([]any, len(sel))
 		for i := range raws {
@@ -362,94 +365,24 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		}
 		r.geo, _ = rawString(raws[i])
 		r.digest = oldDigest(m, rv, raws, r.tenant, r.geo)
+		r.size = rawSize(raws)
+		total += r.size
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-// backfillReplace kopiert/transformiert die Alt-Tabelle in Batches —
-// checkpointed (wiederaufnehmbar) und drosselbar.
-func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledReplace, plan MigrationPlan) error {
-	p, err := d.readProgress(ctx, version, cr.name)
-	if err != nil {
-		return err
-	}
-	if p.state == "done" {
-		return nil
-	}
-	if err := d.markOrigins(ctx, cr, p); err != nil {
-		return err
-	}
-	complete, err := d.keepsOrigins(ctx, cr)
-	if err != nil {
-		return err
-	}
-	last, done := p.lastKey, p.rowsDone
-	var after *rowKey
-	if last != "" {
-		// Gespeichert ist nur der Primärschlüssel: seine Zeilen noch einmal lesen.
-		after = &rowKey{pk: last, geo: ""}
-	}
-	for {
-		cond, args := cr.oldM.pageWhere("", nil, after)
-		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, plan.BatchSize, "")
-		if err != nil {
-			return err
-		}
-		if len(batch) == 0 {
-			break
-		}
-		started := time.Now()
-		err = d.Tx(ctx, func(tx Tx) error {
-			if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
-				return err
-			}
-			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
-		})
-		if err != nil {
-			return fmt.Errorf("orm: Backfill %s: %w", cr.name, err)
-		}
-		done += int64(len(batch))
-		end := batch[len(batch)-1]
-		last, after = end.pk, &rowKey{pk: end.pk, geo: end.geo}
-		throttleBatch(plan.Throttle, len(batch), started)
-	}
-	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
-}
-
-// backfillRows rechnet den Stapel um, prüft die Verweise und schreibt dann.
-func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch []oldRow, complete bool) error {
-	ids := make([]string, len(batch))
-	for i, r := range batch {
-		ids[i] = r.pk
-	}
-	origins, err := loadOrigins(ctx, tx.q(), cr.oldM.table, ids)
-	if err != nil {
-		return err
-	}
-	rows := make([]*newRow, len(batch))
-	for i, r := range batch {
-		if rows[i], err = d.convertKnown(ctx, cr, r, origins, complete); err != nil {
-			return rowError(cr.oldM, r.pk, err)
+func rawSize(raws []any) int {
+	n := 0
+	for _, raw := range raws {
+		switch v := raw.(type) {
+		case string:
+			n += len(v)
+		case []byte:
+			n += len(v)
 		}
 	}
-	if complete {
-		if err := d.checkTaken(ctx, tx.q(), cr, rows, origins); err != nil {
-			return err
-		}
-	}
-	if bad, err := d.checkRefs(ctx, tx, cr.newM, rows); err != nil {
-		if bad != nil {
-			return rowError(cr.oldM, bad.source.pk, err)
-		}
-		return err
-	}
-	for _, n := range rows {
-		if err := d.writeRow(ctx, tx.q(), cr, n, nil); err != nil {
-			return rowError(cr.oldM, n.source.pk, err)
-		}
-	}
-	return nil
+	return n
 }
 
 // runBatchScript führt ein Skript aus; den Checkpoint verwaltet das Skript

@@ -76,7 +76,7 @@ func rowFilter(pkColumn, pk, tenant string) (string, []any) {
 func (d *DB) sourceRows(ctx context.Context, tx Tx, m *model, e queueEntry) ([]oldRow, error) {
 	where, args := rowFilter(m.pk.column, e.pk, e.tenant)
 	return inRegionFirst(d, e.geo, where, args, func(where string, args []any) ([]oldRow, error) {
-		return d.queryOldRows(ctx, tx.q(), m, where, args, idChunk, d.dial.forUpdate())
+		return d.queryOldRows(ctx, tx.q(), m, where, args, idChunk, 0, d.dial.forUpdate())
 	})
 }
 

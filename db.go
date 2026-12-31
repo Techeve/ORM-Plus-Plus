@@ -84,6 +84,8 @@ type DB struct {
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
 
+	afterBackfillBatch func() // Testhaken: nach jedem Stapel eines ReplaceModel
+
 	beatCancel   context.CancelFunc
 	beatWG       sync.WaitGroup
 	workerCancel context.CancelFunc
