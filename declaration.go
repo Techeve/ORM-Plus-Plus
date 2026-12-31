@@ -42,8 +42,24 @@ func isStructOrPointer(t reflect.Type) bool {
 	return t.Kind() == reflect.Struct || t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct
 }
 
+// embeddedHint sagt, wohin die Felder eines eingebetteten Structs gehören.
+func embeddedHint(sf reflect.StructField) string {
+	if path := secretField(sf.Type, map[reflect.Type]bool{}); path != "" {
+		return fmt.Sprintf("Felder direkt ins Model schreiben: %s.%s ist encrypted oder lookup, das wirkt nur dort", sf.Name, path)
+	}
+	return `Felder direkt ins Model schreiben, als benanntes Feld mit orm:"json" führen oder mit orm:"-" ausschließen`
+}
+
+// checkJSONSecrets: ein json-Feld wird als Ganzes geschrieben, ein Geheimnis darin stünde im Klartext.
+func (r *registry) checkJSONSecrets(m *model, sf reflect.StructField) {
+	if path := secretField(sf.Type, map[reflect.Type]bool{}); path != "" {
+		r.errf("%s.%s.%s ist encrypted oder lookup, ein json-Feld steht aber im Klartext in der Datenbank — "+
+			`Geheimnis als eigenes Feld ins Model schreiben oder mit json:"-" ausschließen`, m.name, sf.Name, path)
+	}
+}
+
 // secretField nennt das erste Feld unter t, das verschlüsselt werden soll, aber
-// mit dem Payload im Klartext in den Event-Log ginge; "" wenn es keines gibt.
+// als JSON im Klartext gespeichert würde; "" wenn es keines gibt.
 func secretField(t reflect.Type, seen map[reflect.Type]bool) string {
 	if seen[t] {
 		return ""
@@ -66,7 +82,7 @@ func secretField(t reflect.Type, seen map[reflect.Type]bool) string {
 func secretStructField(t reflect.Type, seen map[reflect.Type]bool) string {
 	for i := range t.NumField() {
 		sf := t.Field(i)
-		// Nur was encoding/json schreibt, landet im Log.
+		// Nur was encoding/json schreibt, wird gespeichert.
 		if !sf.IsExported() && !sf.Anonymous || sf.Tag.Get("json") == "-" {
 			continue
 		}
