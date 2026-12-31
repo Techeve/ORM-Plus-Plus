@@ -168,6 +168,7 @@ Snapshots entstehen automatisch nach der Model-Politik (`SnapshotEvery`),
 asynchron, nie im Schreibpfad. `Load` faltet Snapshot + Restevents transparent.
 Fehlt dabei ein Event auch im Archiv, liefert `Load` einen Fehler statt eines
 gekürzten Stands.
+
 Felder des Models mit `json:"-"` bleiben in Snapshot und Export erhalten; mit
 eigenem `SnapshotMarshal` ist die App dafür zuständig. Ginge im
 Standard-Snapshot Zustand verloren (nicht exportierte Felder oder `json:"-"` in

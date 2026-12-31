@@ -711,6 +711,16 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 
 Rollback on error return or panic. There is no nested `Tx`: a `db.Tx` inside the callback opens a second, independent transaction and waits in vain for the write connection on SQLite. The same goes for any write through `db` instead of `tx`. Event appends (Section 7) may sit in the same transaction as CRUD writes.
 
+**Conflicts are retried:** if the database aborts a transaction because of a write
+conflict or deadlock (SQLSTATE `40001`/`40P01`, also on commit), `Tx` runs the
+callback again up to ten times with growing waits and jitter; a finished context
+stops at once. **The callback therefore has to be idempotent** — mails, external
+calls or counters in memory belong after the `Tx`, not inside it. ORM++ retries
+single write statements outside a transaction (`Insert`, `Update`, `Delete`,
+`UpdateSet`) on the same errors too; if all attempts fail, the caller gets the
+database error. If a YugabyteDB node does not know a schema change yet, retrying
+takes up to 15 seconds.
+
 ---
 
 ## 7. Event-sourcing models
