@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -31,6 +32,8 @@ func kinder(t *testing.T, db *DB, ctx context.Context, n int) (*Abteilung, []*Mi
 		out = append(out, &Mitarbeiter{Name: "m", Abteilung: &abteilung.ID})
 	}
 	mussOk(t, Repo[Mitarbeiter](db).InsertMany(ctx, out))
+	// Nach dem Schlüssel wie beim Lesen: IDs derselben Millisekunde folgen einander nicht.
+	slices.SortFunc(out, func(a, b *Mitarbeiter) int { return strings.Compare(a.ID.String(), b.ID.String()) })
 	return abteilung, out
 }
 
