@@ -107,6 +107,44 @@ func (d *DB) markSealed(ctx context.Context, m *model) error {
 	return d.writeProgress(ctx, d.q(), 0, sealedMark+m.table, "", 0, "done")
 }
 
+// checkSources: Eine versiegelte Alt-Tabelle wird beim Lesen geprüft, auch wenn das Ziel
+// nur versiegelt. Sonst bekäme ein veränderter Wert dort einen gültigen Hash.
+func (d *DB) checkSources(ctx context.Context, pending []versionSteps) error {
+	for _, vs := range pending {
+		for _, cr := range vs.replaces {
+			mark, err := d.readProgress(ctx, 0, sealedMark+cr.oldM.table)
+			if err != nil {
+				return err
+			}
+			if mark.state != "done" {
+				continue
+			}
+			if p, _ := d.integrityProvider(); p == nil {
+				return fmt.Errorf("%w: %s ist versiegelt — ReplaceModel braucht orm.Integrity oder orm.Encryption",
+					ErrIntegrity, cr.oldM.table)
+			}
+			cr.oldM.opts.verified = true
+		}
+	}
+	return nil
+}
+
+// unsealTargets: Aus einer unversiegelten Quelle entsteht keine versiegelte Tabelle.
+func (d *DB) unsealTargets(ctx context.Context, pending []versionSteps) error {
+	for _, vs := range pending {
+		for _, cr := range vs.replaces {
+			if !cr.newM.opts.verified || cr.oldM.opts.verified {
+				continue
+			}
+			if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_migration_progress
+				WHERE version = 0 AND step = ?`, sealedMark+cr.newM.table); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // dropSealedMarks: ein Model ohne Verified schreibt ohne Hash, seine Marke gilt
 // dann nicht mehr. Nur eine neuere Generation ändert das; eine Alt-Instanz
 // während einer Migration oder ein verweigerter Start löscht nichts.

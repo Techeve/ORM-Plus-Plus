@@ -148,6 +148,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 	if err != nil {
 		return err
 	}
+	if err := d.checkSources(ctx, pending); err != nil {
+		return err
+	}
 	d.setActiveReplaces(pending)
 
 	// Leader-Lease: genau eine Instanz führt aus, die anderen warten.
@@ -185,6 +188,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 	// expanding — idempotent, läuft auch bei Wiederaufnahme:
 	// additive DDL, Deprecated-Markierung, Dual-Write-Trigger auf Alt-Tabellen.
 	if err := d.applySchema(ctx); err != nil {
+		return err
+	}
+	if err := d.unsealTargets(ctx, pending); err != nil {
 		return err
 	}
 	if err := d.loadForeignKeys(ctx); err != nil { // BatchScripts löschen schon
