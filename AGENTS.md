@@ -68,7 +68,7 @@ DB-Details.
 | `values.go` | Typ-Konversionen, `scanModelRows[T]` (inkl. Aggregat-Verdrahtung bei ES) |
 | `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Activate/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |
-| `import_read.go`, `import_check.go`, `import_spool.go` | Export-Strom lesen und jeden Satz prüfen, Vorprüfung vor dem Löschen, verschlüsselte Zwischendatei |
+| `import_read.go`, `import_check.go`, `import_spool.go` | Export-Strom lesen und jeden Satz prüfen, Vorprüfung vor der ersten Änderung, verschlüsselte Zwischendatei |
 | `import_claim.go` | Ein Import, Purge, `MoveTenant` oder `Activate` je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
 | `retry.go` | Wiederholung bei Schreibkonflikt und Deadlock (`40001`/`40P01`), Katalogabfragen vollständig lesen (`readCatalog`) |
 | `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen, `MoveTenant`, `RemoveRegion` |
@@ -78,7 +78,7 @@ DB-Details.
 | `crypto.go` | `encrypted`-Felder: AES-256-GCM, `KeyProvider`/`StaticKey`, Key-ID im Ciphertext (Rotation), Prüfsumme über Tabelle/Spalte/Tenant/PK |
 | `encrypt.go`, `encrypt_open.go`, `lookup.go` | `EncryptFields` (Klartext nur, solange die Umstellung der Spalte läuft); Blind-Index der `lookup`-Felder |
 | `lookup_key.go`, `lookup_convert.go` | Indexschlüssel der `lookup`-Felder (`ormpp_lookup_key`, verpackt mit dem Hauptschlüssel), Format im Instanzregister, Umstellung alter Suchwerte |
-| `unique.go` | Eindeutigkeit, die die Engine selbst prüft: über Regionen und während der Umstellung der Suchwerte |
+| `unique.go` | Eindeutigkeit, die die Engine selbst prüft: über Regionen (mit Sperre auf den Werten) und während der Umstellung der Suchwerte |
 | `bind.go`, `reformat.go`, `timeformat.go` | Umstellung gespeicherter Werte auf neue Formate, unabhängig von der Schema-Version |
 | `fill_empty.go` | Leere Zellen nachträglich ergänzter `encrypted`-Spalten füllen; mit `RequireBound` danach ablehnen |
 | `rowkey.go` | Stelle einer Zeile (PK, Geo, Tenant) für Umstellungen, Blättern |
@@ -101,6 +101,29 @@ DB-Details.
 | `replace_rows.go`, `replace_ids.go`, `replace_refs.go` | Zeilen eines `ReplaceModel` umrechnen und schreiben, ID-Zuordnung alt→neu, Verweisprüfung |
 | `dataerror.go` | Fehler, die an den Daten einer Zeile liegen, von Verbindungsfehlern unterscheiden |
 | `instances.go` | Instanzregister (`ormpp_instances`, Heartbeat/TTL) + Leases mit Fencing (`ormpp_leases`) |
+| `geo_umbau.go` | Tabelle unter vorläufigem Namen neu bauen und am Schluss tauschen |
+| `geo_schreibsperre.go` | Schreibzugriffe während eines Umbaus anhalten (PostgreSQL-Sperre, auf YugabyteDB per Trigger) |
+| `geo_heilen.go` | Abgebrochene Tausche und Übernahmen zu Ende führen |
+| `geo_region.go` | Zeilen aus einer nicht angeschlossenen Partition zurückholen, bekannte Regionen |
+| `ddl_sperre.go` | Schemaänderungen warten nur kurz auf ihre Sperre und versuchen es mit Pausen erneut |
+| `primary_key.go` | Primärschlüssel außerhalb des Heimat-Kontexts über alle Regionen und Tenants prüfen |
+| `limits.go` | Grenzen für indexierten Text und JSON-Zahlen |
+| `storable.go` | Text und JSON ablehnen, die nicht jedes Backend speichert; doppelte JSON-Schlüssel |
+| `index_rules.go` | Was der Indexaufbau über die Daten und frühere Ausgaben wissen muss (deklarierte Unique-Regeln) |
+| `replace_backfill.go` | Bestand eines `ReplaceModel` in Stapeln übertragen, abgelehnte Zeilen zurückstellen |
+| `batch_bytes.go` | Stapel zusätzlich nach Datenmenge begrenzen |
+| `encrypt_close.go` | Umstellung einer Spalte abschließen, nachgeschriebenen Klartext umrechnen |
+| `enforce.go`, `marks.go` | Wo leere oder ungebundene Werte abgelehnt werden; die mit dem Schlüssel beglaubigten Vermerke dazu |
+| `bind_copies.go` | Ungebundenen Ciphertext erkennen, der an mehreren Stellen steht |
+| `lookup_fill.go` | Fehlende Suchwerte nachtragen |
+| `unique_precheck.go` | Vor einem neuen Unique über Suchfelder nach Dubletten suchen |
+| `integrity_written.go` | `Verified`: nur Speicherformen gelten lassen, die ORM++ selbst schreibt |
+| `export_seal.go` | Unterschrift in der Schlusszeile eines Auszugs |
+| `import_limit.go`, `import_probe.go` | Größengrenze je Satz; Probelauf über den ganzen Strom vor dem Schreiben |
+| `projection_batch.go` | Projektion in Stapeln: außerhalb der Schreibtransaktion falten |
+| `reactor_batch.go` | Mehrere Events je Reaktor-Transaktion, jeder Handler mit Sicherungspunkt |
+| `worker_state.go` | Merkpositionen, Stapelgrößen, Frist und Zurückstellen je Aggregat |
+| `snapshot_zustand.go` | Modelle ohne Snapshots, deren Zustand der Standard-Snapshot verlöre |
 
 Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Phase 3), `crypto_test.go`/`observe_test.go` (Phase 5), `geo_test.go` (Phase 6), `import_test.go` (Phase 7) — laufen **unverändert** gegen alle drei Backends. Backend-Wahl über `ORMPP_TEST_BACKEND` (sqlite|postgres|yugabyte) + `ORMPP_TEST_DSN` (`backend_test.go`: Schema-pro-Test-Isolation). Lokal: `docker compose up -d` (PG auf 5433, YB-YSQL auf 5434), siehe README.
 
@@ -115,10 +138,10 @@ Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Ph
 | `ormpp_geo_regions`-Lebenszyklus (bootstrapping/draining) | Regionen sofort active; Entfernen explizit über `RemoveRegion` | Stufe 2 |
 | Umbinden bestehender Partitionen an ein anderes Placement | `Migrate` meldet `ErrPlacementMismatch` (kein `ALTER SET TABLESPACE` — das bewegt auf YB keine Tablets) | Betriebsaktion |
 | Unique über Regionen | Im Heimat-Kontext gilt Eindeutigkeit nur in der Heimatregion, sonst hinge das Schreiben am Ausfall einer fremden Region. SQLite lehnt Dubletten immer ab | bewusst so |
-| Cross-Geo-Unique/Referenz unter echter Nebenläufigkeit (außerhalb des Heimat-Kontexts) | Engine-Prüfung vor dem Schreiben (`ErrUniqueConflict`, `checkRef`); das Wettlauf-Restrisiko ist über Partitionsgrenzen nicht constraint-durchsetzbar (bekannte Partitionierungs-Grenze, wie beim ES-Geo-Pinning) | dokumentiert |
+| Cross-Geo-Prüfungen unter Nebenläufigkeit (außerhalb des Heimat-Kontexts) | `Insert`/`Update`/`Upsert` sperren die Unique-Werte (Advisory-Sperren); `InsertMany`, Import und YugabyteDB bis 2024.2 nicht. Die Primärschlüssel-Prüfung läuft ohne Sperre: zwei gleichzeitige Einfügungen in verschiedenen Regionen können sich verpassen | dokumentiert |
 | Cross-Geo-Unique-Vorprüfung bei Bulk-`UpdateSet` | Query-Builder-Massenupdates laufen ohne die Engine-Unique-Vorprüfung (physischer Index fängt Konflikte nur pro Geo) | später |
 
-**Geo-Partitionierung ist Kernfähigkeit:** Sobald eine Topologie deklariert ist, sind auf PG/YB **alle** Tabellen eines Nicht-GeoGlobal-Models nach `geo` partitioniert — CRUD, ES-Read-Model, Event-Log, Archiv und Snapshots. `Migrate` überführt unpartitionierte Bestands-Tabellen selbsttätig (stepwise, wiederaufnehmbar, lease-koordiniert; Suffix `_vorgeo` während des Umbaus). FKs auf partitionierte Ziele sind nicht darstellbar (PG verlangt Unique inkl. Partitionsschlüssel) — dort prüft die Engine: `checkRef` beim Schreiben, restrict-Vorprüfung, setnull/cascade-Emulation beim Löschen, Cross-Geo-Unique-Vorprüfung (`ErrUniqueConflict`), zweistufiger Upsert. Diese Engine-Semantik hängt an der **Topologie**, nicht am Backend — SQLite verhält sich identisch (Verhaltensgleichheit).
+**Geo-Partitionierung ist Kernfähigkeit:** Sobald eine Topologie deklariert ist, sind auf PG/YB **alle** Tabellen eines Nicht-GeoGlobal-Models nach `geo` partitioniert — CRUD, ES-Read-Model, Event-Log, Archiv und Snapshots. `Migrate` überführt unpartitionierte Bestands-Tabellen selbsttätig (lease-koordiniert; Aufbau als `<tabelle>_ormppneu`, Tausch am Schluss, die abgelöste `_ormppweg` fällt weg). FKs auf partitionierte Ziele sind nicht darstellbar (PG verlangt Unique inkl. Partitionsschlüssel) — dort prüft die Engine: `checkRef` beim Schreiben, restrict-Vorprüfung, setnull/cascade-Emulation beim Löschen, Cross-Geo-Unique-Vorprüfung (`ErrUniqueConflict`), zweistufiger Upsert. Diese Engine-Semantik hängt an der **Topologie**, nicht am Backend — SQLite verhält sich identisch (Verhaltensgleichheit).
 | Snapshot-/Archiv-Kompression (zstd) | unkomprimiert (SQL-abfragbar) | später |
 | Archiv per Partition-Detach (statt Kopie) | Nebentabellen-Kopie auf allen Backends | Optimierung |
 | Dual-Write-Rückrichtung (neu→alt) | einseitig alt→neu via Trigger-Nachlauf | `ReplaceModel`-Option, später |
