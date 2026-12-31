@@ -5,8 +5,10 @@ import (
 	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
 	"modernc.org/sqlite" // CGO-freier SQLite-Treiber
@@ -47,9 +49,23 @@ func (d sqliteDriver) dsn(params string) string {
 	return "file:" + url.PathEscape(d.path) + "?" + params
 }
 
+// createPrivate legt eine neue Datei nur für den Eigentümer lesbar an, SQLite
+// übernimmt die Rechte für -wal und -shm. Vorhandene bleiben, wie sie sind.
+func (d sqliteDriver) createPrivate() {
+	if d.memory {
+		return
+	}
+	// Scheitert das Anlegen, meldet es das Öffnen danach.
+	if f, err := os.OpenFile(d.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+		_ = f.Close()
+	}
+}
+
 func (d sqliteDriver) connect() (*sql.DB, dialect, error) {
-	sdb, err := sql.Open("sqlite", d.dsn(
-		"_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"))
+	d.createPrivate()
+	// secure_delete überschreibt Gelöschtes, statt es in freien Seiten zu lassen.
+	sdb, err := sql.Open("sqlite", d.dsn("_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"+
+		"&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("orm: SQLite öffnen: %w", err)
 	}
@@ -73,6 +89,22 @@ func (d sqliteDriver) connectRead() (*sql.DB, error) {
 type sqliteDialect struct{}
 
 func (sqliteDialect) name() string { return "sqlite" }
+
+// scrub schreibt die Datei neu, damit kein früherer Stand in freien Seiten oder
+// im WAL stehen bleibt.
+func (sqliteDialect) scrub(ctx ctxType, d *DB) error {
+	if _, err := d.sql.ExecContext(ctx, "VACUUM"); err != nil {
+		return err
+	}
+	var busy, pages, moved int
+	if err := d.sql.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("orm: WAL nicht geleert, ein Leser ist noch offen")
+	}
+	return nil
+}
 
 func (sqliteDialect) maxConns() int { return 1 }
 

@@ -42,6 +42,8 @@ const (
 // alles Verhaltens-Relevante lebt in der Engine.
 type dialect interface {
 	name() string
+	// scrub entfernt frühere Stände aus den Dateien, soweit die Anlage das kann.
+	scrub(ctx ctxType, d *DB) error
 	// maxConns ist die Größe des Verbindungspools.
 	maxConns() int
 	// tableColumns liefert die existierenden Spalten einer Tabelle
