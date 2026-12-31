@@ -759,10 +759,12 @@ zone, err := orm.Load[DNSZone](ctx, db, zoneID)
 pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 ```
 
-- `Append` appends one or more events **atomically** (one call = one transaction) and implicitly expects the loaded aggregate version — if someone came in between: `orm.ErrVersionConflict`. Then: `Refresh` + decide + append again.
+- `Append` appends one or more events **atomically** (one call = one transaction) and implicitly expects the loaded aggregate version — if someone came in between: `orm.ErrVersionConflict`. Then: `Refresh` + decide + append again. The same applies if the log is now shorter or empty, or the last applied event is no longer the same.
 - On writing, `Apply` receives the stored payload, the same as later on reading: fields with `json:"-"` and unexported fields are empty.
 - If an `Append` sets or changes a `ref` field, the target must exist in the same tenant, else `ErrInvalidReference` and nothing is written. The target stays locked until the write: whoever deletes it at the same time waits and gets `ErrReferenceInUse`. `RebuildProjection` does not check the reference. `ondelete` affects such fields in the read model only, not the event log (Section 5.4).
 - A `unique` value already taken is `ErrUniqueConflict`, as with CRUD.
+- `required` applies on the first `Append` and when an `Append` empties the field, `enum` to changed values; values from old events stay as they are.
+- Appends without a `Tx` of their own share transactions. If the shared one waits more than one second for a lock (or aborts on a timeout or lack of resources), ORM++ writes the affected append on its own; it waits as long as the context allows.
 - If an `Append` fails inside a `Tx` (for example in `Apply`), nothing of it remains and the `Tx` stays usable.
 - If the surrounding `Tx` rolls back, its events do not count either: `Watch` never reports them, `Version()` returns to the old value, and the next `Append` restores the state. Until then the object's fields still carry the discarded events.
 - An aggregate belongs to the tenant it was loaded under; `Append` under another tenant ⇒ `orm.ErrNotFound`.
@@ -836,6 +838,8 @@ Handlers must be **idempotent** (at-least-once) and safe for concurrent calls: w
 
 A panic in the handler becomes an error: the checkpoint stays, the process keeps running. Matching reactors also receive event types this instance does not declare (from a newer release, for example); the payload is in `ce.Data`.
 
+A reactor gets several events in one transaction (up to 64 handler calls or about 500 ms), each call with a savepoint of its own. If one fails, the events before it stay delivered and the checkpoint stops before it. Handlers therefore read and write through the `tx` passed to them: otherwise they do not see what earlier events of the same group have written.
+
 **`Watch` — the fast path.** Ephemeral live notification to connected clients (SSE/WebSocket); whoever isn't listening misses nothing permanent. `Watch` reports only events written by **this instance**, and not necessarily in sequence order. It filters tenant and home region before the buffer; a receiver that reads too slowly loses events:
 
 ```go
@@ -887,7 +891,9 @@ func (z *DNSZone) SnapshotMarshal() ([]byte, error)
 func (z *DNSZone) SnapshotUnmarshal(b []byte) error
 ```
 
-The default snapshot and `tenants.Export` also keep fields with `json:"-"`. With your own `SnapshotMarshal` the app is responsible for them.
+The default snapshot and `tenants.Export` also keep the model's fields with `json:"-"`. With your own `SnapshotMarshal` the app is responsible for them. If the default snapshot would lose state (unexported fields, or `json:"-"` in nested types) and the pair `SnapshotMarshal`/`SnapshotUnmarshal` is missing, no snapshots are taken for the model; a warning names the fields, and it is loaded from log and archive.
+
+**Steps:** a snapshot or archive run takes at most 200 aggregates and continues at the remembered position. The archive moves in slices of 1000 events, oldest first; very long aggregates are folded with intermediate snapshots every 1000 events.
 
 **Archiving:** events below the second-newest snapshot automatically move into archive tables (a worker, lease-coordinated, never ahead of the projection state). Snapshot and archive runs work in batches, the next run continues. This is invisible to the API: `Load` folds snapshot + hot log; `History`, `AtVersion`/`AtTime`, `Stream` and rebuilds transparently read hot **and** archive.
 
@@ -999,6 +1005,7 @@ App instances then set `MigrationRole(MigrationNone)` and optionally skip `Start
 - `Append`/CRUD during migration: allowed at any time (online migration); the engine handles dual-write.
 - Network split to the DB: operations return pool errors; workers pause and resume at the checkpoint after reconnect.
 - A broken aggregate (error or panic in `Apply`/upcaster) does not hold up the others: the projection skips it, reports it in the log and catches it up later.
+- Projection, snapshot and archive have a deadline of 10 s per aggregate (not configurable). If it expires, this counts as an error of that aggregate: skipped, reported in the log, retried at growing intervals of up to one hour. The others and the checkpoint move on. Only the instance remembers deferred aggregates; the next worker start catches up with them by reconciliation.
 
 ---
 

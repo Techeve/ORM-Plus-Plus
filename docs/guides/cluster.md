@@ -71,7 +71,8 @@ db.StartWorkers(ctx)
   am Checkpoint.
 - **`Append`/CRUD während Migration:** jederzeit erlaubt (Online-Migration);
   Dual-Write übernimmt die Engine.
-- **Defektes Aggregat** (Fehler oder Panik in `Apply`/Upcaster): Die übrigen
-  laufen weiter. Die Projektion überspringt es, meldet es im Log und holt es nach.
+- **Defektes Aggregat** (Fehler oder Panik in `Apply`/Upcaster, oder länger als
+  10 s): Die übrigen laufen weiter. Die Projektion überspringt es, meldet es im
+  Log und holt es nach.
 - **Netzsplit zur DB:** Operationen liefern Fehler des Pools; Worker pausieren
   und nehmen nach Reconnect am Checkpoint wieder auf.

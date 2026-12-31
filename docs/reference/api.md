@@ -770,10 +770,12 @@ zone, err := orm.Load[DNSZone](ctx, db, zoneID)
 pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 ```
 
-- `Append` hängt ein oder mehrere Events **atomar** an (ein Aufruf = eine Transaktion) und erwartet implizit die geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen: `orm.ErrVersionConflict`. Dann: `Refresh` + Entscheidung + erneut anhängen.
+- `Append` hängt ein oder mehrere Events **atomar** an (ein Aufruf = eine Transaktion) und erwartet implizit die geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen: `orm.ErrVersionConflict`. Dann: `Refresh` + Entscheidung + erneut anhängen. Dasselbe gilt, wenn das Log inzwischen kürzer oder leer ist oder das zuletzt angewandte Event nicht mehr dasselbe ist.
 - `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie später beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
 - Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant existieren, sonst `ErrInvalidReference` und nichts wird geschrieben. Bis zum Schreiben bleibt das Ziel gesperrt: Wer es gleichzeitig löscht, wartet und bekommt `ErrReferenceInUse`. `RebuildProjection` prüft den Verweis nicht. `ondelete` wirkt auf solche Felder nur im Read-Model, nicht im Event-Log (Abschnitt 5.4).
 - Ein vergebener `unique`-Wert ist `ErrUniqueConflict`, wie bei CRUD.
+- `required` gilt beim ersten `Append` und wenn ein `Append` das Feld leert, `enum` für geänderte Werte; Werte aus alten Events bleiben, wie sie sind.
+- Appends ohne eigene `Tx` teilen sich Transaktionen. Wartet die gemeinsame länger als eine Sekunde auf eine Sperre (oder bricht an Zeitlimit oder Ressourcenmangel ab), schreibt ORM++ den betroffenen Append allein; er wartet, solange der Context es erlaubt.
 - Scheitert ein `Append` in einer `Tx` (etwa an `Apply`), bleibt von ihm nichts zurück und die `Tx` bleibt nutzbar.
 - Rollt die umgebende `Tx` zurück, gelten auch ihre Events nicht: `Watch` meldet sie nie, `Version()` steht wieder auf dem alten Wert, und der nächste `Append` stellt den Zustand her. Bis dahin tragen die Felder des Objekts die verworfenen Events.
 - Ein Aggregat gehört dem Tenant, unter dem es geladen wurde; `Append` unter einem anderen Tenant ⇒ `orm.ErrNotFound`.
@@ -847,6 +849,8 @@ Handler müssen **idempotent** sein (at-least-once) und gleichzeitige Aufrufe ve
 
 Eine Panik im Handler wird zum Fehler: Der Checkpoint bleibt stehen, der Prozess läuft weiter. Passende Reaktoren bekommen auch Ereignistypen, die diese Instanz nicht deklariert (etwa von einer neueren Ausgabe); der Payload steht in `ce.Data`.
 
+Ein Reaktor bekommt mehrere Events in einer Transaktion (bis zu 64 Handler-Aufrufe oder etwa 500 ms), jeden Aufruf mit eigenem Sicherungspunkt. Scheitert einer, bleiben die Events davor zugestellt, und der Checkpoint bleibt vor ihm stehen. Handler lesen und schreiben deshalb über das übergebene `tx`: Sonst sehen sie nicht, was frühere Events derselben Gruppe geschrieben haben.
+
 **`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an verbundene Clients (SSE/WebSocket); wer nicht zuhört, verpasst nichts Dauerhaftes. `Watch` meldet nur Events, die **diese Instanz** geschrieben hat, und nicht unbedingt in der Reihenfolge ihrer Sequenz. Tenant und Heimatregion filtert es vor dem Puffer; liest ein Empfänger zu langsam, verliert er Events:
 
 ```go
@@ -898,7 +902,9 @@ func (z *DNSZone) SnapshotMarshal() ([]byte, error)
 func (z *DNSZone) SnapshotUnmarshal(b []byte) error
 ```
 
-Der Standard-Snapshot und `tenants.Export` behalten auch Felder mit `json:"-"`. Mit eigenem `SnapshotMarshal` ist die App dafür zuständig.
+Der Standard-Snapshot und `tenants.Export` behalten auch Felder des Models mit `json:"-"`. Mit eigenem `SnapshotMarshal` ist die App dafür zuständig. Ginge im Standard-Snapshot Zustand verloren (nicht exportierte Felder oder `json:"-"` in verschachtelten Typen) und fehlt das Paar `SnapshotMarshal`/`SnapshotUnmarshal`, entstehen für das Model keine Snapshots; eine Warnung nennt die Felder, geladen wird aus Log und Archiv.
+
+**Schritte:** Ein Snapshot- oder Archivlauf nimmt höchstens 200 Aggregate und setzt an der gemerkten Stelle fort. Das Archiv zieht in Scheiben von 1000 Events, die ältesten zuerst; sehr lange Aggregate werden mit Zwischen-Snapshots alle 1000 Events gefaltet.
 
 **Archivierung:** Events unterhalb des zweitjüngsten Snapshots wandern automatisch in Archiv-Tabellen (Worker, lease-koordiniert, nie über den Projektionsstand hinaus). Snapshot- und Archivlauf arbeiten in Stapeln, der nächste Lauf setzt fort. Für die API ist das unsichtbar: `Load` faltet Snapshot + Hot-Log; `History`, `AtVersion`/`AtTime`, `Stream` und Rebuilds lesen transparent Hot **und** Archiv.
 
@@ -1010,6 +1016,7 @@ App-Instanzen setzen dann `MigrationRole(MigrationNone)` und verzichten optional
 - `Append`/CRUD während Migration: jederzeit erlaubt (Online-Migration); Dual-Write übernimmt die Engine.
 - Netzsplit zur DB: Operationen liefern Fehler des Pools; Worker pausieren und nehmen nach Reconnect am Checkpoint wieder auf.
 - Ein defektes Aggregat (Fehler oder Panik in `Apply`/Upcaster) hält die übrigen nicht auf: Die Projektion überspringt es, meldet es im Log und holt es nach.
+- Projektion, Snapshot und Archiv haben je Aggregat eine Frist von 10 s (nicht einstellbar). Läuft sie ab, gilt das wie ein Fehler dieses Aggregats: übersprungen, im Log gemeldet, in wachsenden Abständen bis zu einer Stunde erneut versucht. Die anderen und der Checkpoint laufen weiter. Zurückgestellte Aggregate merkt sich nur die Instanz; der nächste Worker-Start holt sie über den Abgleich nach.
 
 ---
 
