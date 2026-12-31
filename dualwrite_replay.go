@@ -153,11 +153,20 @@ func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueE
 	case len(targets) != 1 && !e.creates(st):
 		return nil
 	}
+	var emptied []*newRow
+	if len(targets) == 0 {
+		if emptied, err = d.emptySelfRefs(ctx, tx.q(), m, []*newRow{n}); err != nil {
+			return err
+		}
+	}
 	if err := d.checkReplayed(ctx, tx, m, n); err != nil {
 		return err
 	}
 	if len(targets) != 1 {
-		return d.writeRow(ctx, tx.q(), cr, n, nil)
+		if err := d.writeRow(ctx, tx.q(), cr, n, nil); err != nil {
+			return err
+		}
+		return requeue(ctx, tx.q(), cr.oldM.table, emptied)
 	}
 	return d.overwriteRow(ctx, tx, cr, e, n, targets[0])
 }

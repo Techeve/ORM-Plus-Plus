@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -103,7 +104,11 @@ func (b blockedRows) add(e queueEntry) {
 // drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
 // retryAll versucht Zurückgestelltes sofort erneut.
 func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) error {
-	active := d.replaces()
+	return d.drainSteps(ctx, d.replaces(), keep, retryAll)
+}
+
+// drainSteps arbeitet die Einträge der genannten Alt-Tabellen ab.
+func (d *DB) drainSteps(ctx context.Context, active map[string]*compiledReplace, keep func() bool, retryAll bool) error {
 	if len(active) == 0 {
 		return nil
 	}
@@ -288,24 +293,64 @@ func (d *DB) catchUp(ctx context.Context) error {
 			}
 		}
 	}
-	if err := d.drainQueue(ctx, func() bool { return true }, true); err != nil {
+	if err := d.settle(ctx, active); err != nil {
 		return err
 	}
 	return d.pendingEntries(ctx, active)
+}
+
+func always() bool { return true }
+
+// settle arbeitet ab, solange es weniger wird: Ein Eintrag kann auf einen späteren warten.
+// Der Aufrufer hält drainMu.
+func (d *DB) settle(ctx context.Context, active map[string]*compiledReplace) error {
+	for last := math.MaxInt; len(active) > 0; {
+		if err := d.drainSteps(ctx, active, always, true); err != nil {
+			return err
+		}
+		n, err := d.pendingCount(ctx, active)
+		if err != nil || n == 0 || n >= last {
+			return err
+		}
+		last = n
+	}
+	return nil
+}
+
+// applyQueued wendet an, was zu übertragenen Tabellen wartet: Ein folgender Schritt kann
+// darauf verweisen.
+func (d *DB) applyQueued(ctx context.Context, filled map[string]*compiledReplace) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.settle(ctx, filled)
+}
+
+// applyDue ist applyQueued ohne das Zurückgestellte.
+func (d *DB) applyDue(ctx context.Context, filled map[string]*compiledReplace) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.drainSteps(ctx, filled, always, false)
+}
+
+func (d *DB) pendingCount(ctx context.Context, active map[string]*compiledReplace) (int, error) {
+	marks, args := queueTables(active)
+	var n int
+	err := d.q().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_dualwrite_queue WHERE tbl IN (`+marks+`)`, args...).Scan(&n)
+	return n, err
 }
 
 func (d *DB) pendingEntries(ctx context.Context, active map[string]*compiledReplace) error {
 	if len(active) == 0 {
 		return nil
 	}
-	marks, args := queueTables(active)
-	var n int
-	if err := d.q().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM ormpp_dualwrite_queue WHERE tbl IN (`+marks+`)`, args...).Scan(&n); err != nil || n == 0 {
+	n, err := d.pendingCount(ctx, active)
+	if err != nil || n == 0 {
 		return err
 	}
+	marks, args := queueTables(active)
 	var tbl, pk, msg string
-	err := d.q().QueryRowContext(ctx, `SELECT tbl, pk, last_error FROM ormpp_dualwrite_queue
+	err = d.q().QueryRowContext(ctx, `SELECT tbl, pk, last_error FROM ormpp_dualwrite_queue
 		WHERE tbl IN (`+marks+`) ORDER BY attempts DESC, id LIMIT 1`, args...).Scan(&tbl, &pk, &msg)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

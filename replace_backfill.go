@@ -33,7 +33,8 @@ func nextLimit(batch []oldRow, most int) int {
 
 // backfillReplace kopiert/transformiert die Alt-Tabelle in Batches —
 // checkpointed (wiederaufnehmbar) und drosselbar.
-func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledReplace, plan MigrationPlan) error {
+func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledReplace, plan MigrationPlan,
+	filled map[string]*compiledReplace) error {
 	p, err := d.readProgress(ctx, version, cr.name)
 	if err != nil {
 		return err
@@ -70,7 +71,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		started := time.Now()
 		done += int64(len(batch))
-		if err := d.backfillBatch(ctx, cr, batch, complete, done); err != nil {
+		if err := d.backfillBatch(ctx, cr, batch, complete, done, filled); err != nil {
 			return fmt.Errorf("orm: Backfill %s: %w", cr.name, err)
 		}
 		tail := batch[len(batch)-1]
@@ -86,16 +87,26 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 
 // backfillBatch überträgt einen Stapel und merkt, wie weit der Umbau ist. Scheitert er
 // an den Daten, geht er Zeile für Zeile.
-func (d *DB) backfillBatch(ctx context.Context, cr *compiledReplace, batch []oldRow, complete bool, done int64) error {
+func (d *DB) backfillBatch(ctx context.Context, cr *compiledReplace, batch []oldRow, complete bool, done int64,
+	filled map[string]*compiledReplace) error {
 	mark := func(q queryer) error {
 		return d.writeProgress(ctx, q, cr.version, cr.name, batch[len(batch)-1].pk, done, "running")
 	}
-	err := d.Tx(ctx, func(tx Tx) error {
-		if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
-			return err
+	copyAll := func() error {
+		return d.Tx(ctx, func(tx Tx) error {
+			if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
+				return err
+			}
+			return mark(tx.q())
+		})
+	}
+	err := copyAll()
+	// Das Ziel kann seit dem Umbau seiner Tabelle in der Warteschlange stehen.
+	if errors.Is(err, ErrInvalidReference) {
+		if err = d.applyDue(ctx, filled); err == nil {
+			err = copyAll()
 		}
-		return mark(tx.q())
-	})
+	}
 	if !queueable(ctx, err) {
 		return err
 	}
@@ -148,6 +159,10 @@ func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch
 			return err
 		}
 	}
+	emptied, err := d.emptySelfRefs(ctx, tx.q(), cr.newM, rows)
+	if err != nil {
+		return err
+	}
 	if bad, err := d.checkRefs(ctx, tx, cr.newM, rows); err != nil {
 		if bad != nil {
 			return rowError(cr.oldM, bad.source.pk, err)
@@ -159,7 +174,7 @@ func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch
 			return rowError(cr.oldM, n.source.pk, err)
 		}
 	}
-	return nil
+	return requeue(ctx, tx.q(), cr.oldM.table, emptied)
 }
 
 // warnQueued nennt je Tabelle, wie viele Zeilen auf den Nachlauf warten.

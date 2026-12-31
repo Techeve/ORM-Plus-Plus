@@ -227,11 +227,16 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 
 	// backfill — checkpointed und drosselbar; erledigte Schritte werden übersprungen.
 	if st.phase == phaseBackfill {
+		filled := map[string]*compiledReplace{}
 		for _, vs := range pending {
 			for _, cr := range vs.replaces {
-				if err := d.backfillReplace(ctx, vs.version, cr, plan); err != nil {
+				if err := d.applyQueued(ctx, filled); err != nil {
 					return err
 				}
+				if err := d.backfillReplace(ctx, vs.version, cr, plan, filled); err != nil {
+					return err
+				}
+				filled[cr.oldM.table] = cr
 			}
 			for _, ce := range vs.encrypts {
 				if err := d.backfillEncrypt(ctx, vs.version, ce, plan); err != nil {
@@ -245,6 +250,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 			}
 		}
 		if err := d.addMissingIndexes(ctx); err != nil {
+			return err
+		}
+		if err := d.applyQueued(ctx, filled); err != nil {
 			return err
 		}
 		if err := d.warnQueued(ctx, pending); err != nil {
