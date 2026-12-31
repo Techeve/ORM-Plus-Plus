@@ -139,7 +139,7 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 		geo = "" // eine Region: nichts zu beschneiden
 	}
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
-	if upToTime == nil && !m.opts.snapshotDisabled {
+	if upToTime == nil && m.snapshots() {
 		switch err := d.loadSnapshot(ctx, q, m, agg, tenant, geo, upToSeq); {
 		case errors.Is(err, errSnapshotIncomplete):
 			upToSeq = cmp.Or(upToSeq, math.MaxInt64) // ohne Stand auch aus dem Archiv falten

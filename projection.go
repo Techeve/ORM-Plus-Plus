@@ -339,7 +339,7 @@ func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggK
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	if n, _ := res.RowsAffected(); n > 0 && m.snapshots() {
 		if err := d.saveSnapshot(ctx, q, m, agg, key.tenant, key.geo); err != nil {
 			return err
 		}
@@ -631,7 +631,7 @@ func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, ge
 // Aggregat oder spätestens nach SnapshotMaxAge; Aufbewahrung KeepLast.
 // Läuft asynchron im Worker — nie im Schreibpfad.
 func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
-	if m.opts.snapshotDisabled {
+	if !m.snapshots() {
 		return nil
 	}
 	every := m.opts.snapshotEvery
@@ -828,7 +828,7 @@ func (d *DB) pruneSnapshots(ctx context.Context, q queryer, m *model, aggID stri
 // Laden bleibt korrekt: Der Normalpfad faltet Snapshot + Hot-Events;
 // Historie/Zeitreisen/Rebuilds lesen transparent Hot + Archiv.
 func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
-	if m.opts.snapshotDisabled {
+	if !m.snapshots() {
 		return nil // ohne Snapshots keine sichere Archiv-Grenze
 	}
 	jobs, err := d.archiveCandidates(ctx, m, region)
