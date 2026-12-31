@@ -68,7 +68,7 @@ type eingebettet struct{ Frei string }
 type vollstaendig struct {
 	Aggregate
 	eingebettet
-	mu    sync.Mutex
+	mu    sync.Mutex //nolint:unused // zählt nicht zum Stand
 	_     struct{}
 	ID2   ID
 	Zeit  *time.Time
@@ -80,7 +80,7 @@ type lueckig struct {
 	Aggregate
 	Liste []struct{ geheim int }
 	Karte map[string]*fachInhalt
-	eigen int
+	eigen int //nolint:unused // geht im Snapshot verloren
 }
 
 func TestSnapshotNenntVerloreneFelder(t *testing.T) {
