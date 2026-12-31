@@ -47,7 +47,7 @@ func (d *DB) applySchema(ctx context.Context) error {
 				if !have[f.column] {
 					if f.encrypted {
 						// Vor dem ALTER: nach einem Abbruch gälte die Tabelle sonst als gefüllt.
-						if err := d.reopenFill(ctx, m); err != nil {
+						if err := d.reopenFill(ctx, m, f); err != nil {
 							return err
 						}
 					}

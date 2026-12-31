@@ -132,6 +132,7 @@ func TestSchrittLiestGefuellteSpalteStreng(t *testing.T) {
 	store := newTestStore(t)
 	db, ids := strengeKarteien(t, store, strengerSchluessel)
 	leeren(t, db, "geheim", ids[0])
+	mussOk(t, db.Close())
 	var gelesen error
 	mussStarten(t, store, func(db *DB) {
 		Register[Kartei](db, CRUD())

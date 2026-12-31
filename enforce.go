@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 )
 
 // Ist eine Spalte nachweislich gefüllt oder eine Tabelle nachweislich ganz gebunden, weist jede
@@ -70,23 +72,69 @@ func (d *DB) loadEnforcement(ctx context.Context) error {
 	return nil
 }
 
-// markFilled vermerkt die Spalten, deren Auffüllen beendet ist, auch von einem früheren Stand.
+// markFilled vermerkt die Spalten, deren Auffüllen beendet ist, auch von einem früheren Stand. Lebt
+// eine Instanz mit älterem Schemastand, können wieder leere Zellen entstehen: dann gilt keiner.
 func (d *DB) markFilled(ctx context.Context) error {
 	states, err := d.reformatStates(ctx, d.fillReformat())
 	if err != nil {
 		return err
 	}
+	old, err := d.instancesBelow(ctx, "schema_version", d.schemaVersion)
+	if err != nil {
+		return err
+	}
 	for _, m := range d.encryptedModels() {
-		if !states[m.table].done {
-			continue
+		switch {
+		case old:
+			err = d.dropFilled(ctx, m)
+		case states[m.table].done:
+			err = d.markColumns(ctx, m)
 		}
-		for _, f := range m.encryptedFields() {
-			if err := d.markOnce(ctx, columnMark(filledMark, m.table, f.column)); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (d *DB) dropFilled(ctx context.Context, m *model) error {
+	for _, f := range m.encryptedFields() {
+		if err := d.dropMark(ctx, columnMark(filledMark, m.table, f.column)); err != nil {
+			return err
+		}
+	}
+	d.forgetFilled(m, m.encryptedFields())
+	return nil
+}
+
+// markColumns: nur Spalten, die es schon gibt — eine neue ist noch nicht gefüllt.
+func (d *DB) markColumns(ctx context.Context, m *model) error {
+	cols, err := d.dial.tableColumns(d.q(), m.table)
+	if err != nil {
+		return err
+	}
+	for _, f := range m.encryptedFields() {
+		if !slices.Contains(cols, f.column) {
+			continue
+		}
+		if err := d.markOnce(ctx, columnMark(filledMark, m.table, f.column)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// forgetFilled: was diese Instanz schon geladen hat, gilt für diese Spalten nicht mehr.
+func (d *DB) forgetFilled(m *model, fields []*field) {
+	e := d.enforced.Load()
+	if e == nil {
+		return
+	}
+	filled := maps.Clone(e.filled)
+	for _, f := range fields {
+		delete(filled, m.table+"."+f.column)
+	}
+	d.enforced.Store(&enforcement{filled: filled, bound: e.bound})
 }
 
 func (d *DB) markOnce(ctx context.Context, name string) error {

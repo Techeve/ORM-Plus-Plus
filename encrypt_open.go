@@ -61,47 +61,29 @@ func (d *DB) openEncrypt(ctx context.Context, version int, ce *compiledEncrypt, 
 		return err
 	}
 	for _, f := range ce.fields {
-		if err := d.openColumn(ctx, version, ce, f, p.state != "", batch); err != nil {
+		if err := d.openColumn(ctx, version, ce.m, f, batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// openColumn gibt die Spalte frei, wenn ihre Umstellung nachweislich noch nicht begonnen hat.
-// started: der Schritt hat schon einen Fortschritt.
-func (d *DB) openColumn(ctx context.Context, version int, ce *compiledEncrypt, f *field, started bool, batch int) error {
-	closed, err := d.releaseClosed(ctx, ce.m, f)
+// openColumn gibt die Spalte frei, wenn ihre Umstellung nachweislich noch nicht begonnen hat und nie
+// beendet war.
+func (d *DB) openColumn(ctx context.Context, version int, m *model, f *field, batch int) error {
+	closed, err := d.releaseClosed(ctx, m, f)
 	if err != nil || closed {
 		return err
 	}
-	released, err := d.released(ctx, version, ce.m, f)
-	if err != nil || released && started {
+	released, err := d.released(ctx, version, m, f)
+	if err != nil || released {
 		return err
 	}
-	plain, err := d.stillPlain(ctx, ce.m, f, batch)
-	switch {
-	case err != nil:
-		return err
-	case released && !plain:
-		// Eine Freigabe ohne Fortschritt neben Ciphertext stammt nicht aus diesem Lauf.
-		return fmt.Errorf("%w: %s.%s trägt eine Freigabe, aber keinen Fortschritt", errPlaintextClosed, ce.m.table, f.column)
-	case plain && !released:
-		if err := d.release(ctx, version, ce.m, f); err != nil {
-			return err
-		}
-	}
-	return d.markStarted(ctx, version, ce)
-}
-
-// markStarted: mit dem Fortschritt neben der Freigabe lässt sich ein Abbruch von einer
-// eingespielten Zeile unterscheiden.
-func (d *DB) markStarted(ctx context.Context, version int, ce *compiledEncrypt) error {
-	p, err := d.readProgress(ctx, version, ce.name)
-	if err != nil || p.state != "" {
+	plain, err := d.stillPlain(ctx, m, f, batch)
+	if err != nil || !plain {
 		return err
 	}
-	return d.writeProgress(ctx, d.q(), version, ce.name, "", 0, "running")
+	return d.release(ctx, version, m, f)
 }
 
 // released: eine beglaubigte Freigabe gilt, solange kein Vermerk die Spalte geschlossen hat.
@@ -123,7 +105,7 @@ func (d *DB) release(ctx context.Context, version int, m *model, f *field) error
 	if err != nil {
 		return err
 	}
-	if err := d.reopenFill(ctx, m); err != nil {
+	if err := d.reopenFill(ctx, m, f); err != nil {
 		return err
 	}
 	return d.writeProgress(ctx, d.q(), version, step, base64.StdEncoding.EncodeToString(blob), 0, "open")

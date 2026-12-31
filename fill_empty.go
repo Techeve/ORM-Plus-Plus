@@ -32,13 +32,18 @@ func (d *DB) olderSchema(ctx context.Context) (bool, error) {
 	return d.instancesBelow(ctx, "schema_version", d.schemaVersion)
 }
 
-// reopenFill lässt eine Tabelle von vorn beginnen: sie kann wieder leere Zellen haben.
-func (d *DB) reopenFill(ctx context.Context, m *model) error {
-	for _, f := range m.encryptedFields() {
+// reopenFill lässt eine Tabelle von vorn beginnen: sie kann wieder leere Zellen haben, in den
+// genannten Spalten oder ohne Angabe in allen.
+func (d *DB) reopenFill(ctx context.Context, m *model, fields ...*field) error {
+	if len(fields) == 0 {
+		fields = m.encryptedFields()
+	}
+	for _, f := range fields {
 		if err := d.dropMark(ctx, columnMark(filledMark, m.table, f.column)); err != nil {
 			return err
 		}
 	}
+	d.forgetFilled(m, fields)
 	return d.dropMark(ctx, d.fillReformat().step(m))
 }
 
