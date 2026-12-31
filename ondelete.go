@@ -116,9 +116,14 @@ func (d *DB) checkRestrict(ctx context.Context, h Handle, m *model, ids []string
 
 func (d *DB) restrictedBy(ctx context.Context, h Handle, by *model, f *field, ids []string, tenant ID) error {
 	for in, args := range inIDs(ids) {
-		query, args := d.childScope(ctx, by, f.restrictSQL+in, args, tenant)
+		where := f.restrictSQL + in
+		query, scoped := d.childScope(ctx, by, where, args, tenant)
+		if f.hasFK && f.byEngine() {
+			// Der vorhandene Fremdschlüssel wirkt in jeder Region und nähme die Zeile mit.
+			query, scoped = d.refScope(ctx, by, f, where, args, tenant)
+		}
 		var one int
-		err := h.q().QueryRowContext(ctx, query+" LIMIT 1", args...).Scan(&one)
+		err := h.q().QueryRowContext(ctx, query+" LIMIT 1", scoped...).Scan(&one)
 		if err == nil {
 			return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
 		}
