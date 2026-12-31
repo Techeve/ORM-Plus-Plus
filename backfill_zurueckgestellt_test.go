@@ -62,3 +62,33 @@ func TestBackfillOhneSchluesselBrichtAb(t *testing.T) {
 		t.Fatalf("zurückgestellt statt abgebrochen:\n%s", wartend)
 	}
 }
+
+// Scheitert jede Zeile, ist die Transformation falsch: Die alte Generation bleibt in Betrieb.
+func TestBackfillBrichtBeiFalscherTransformationAb(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	alt := mussStarten(t, store, kundenGen1())
+	for range brokenStepRows + 2 {
+		mussEinfuegen(t, alt, einzeln, &Customer{Name: "gut"})
+	}
+	var falsch atomic.Bool
+	falsch.Store(true)
+	gen2 := nlGen2(func(_ context.Context, old CustomerV1) (Account, error) {
+		if falsch.Load() {
+			return Account{}, errors.New("unbekanntes Format")
+		}
+		return Account{Name: old.Name}, nil
+	})
+
+	if _, err := startDB(t, store, gen2); err == nil || !strings.Contains(err.Error(), "unbekanntes Format") {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	falsch.Store(false)
+	neu := mussStarten(t, store, gen2)
+	if n, err := Query[Account](neu, einzeln).Count(); err != nil || n != brokenStepRows+2 {
+		t.Fatalf("%d Konten (%v), erwartet %d", n, err, brokenStepRows+2)
+	}
+	mussOk(t, alt.Close())
+	mussOk(t, neu.FinalizeMigration(context.Background(), 2))
+}

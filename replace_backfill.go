@@ -155,23 +155,35 @@ func (d *DB) backfillBatch(ctx context.Context, cr *compiledReplace, batch []old
 	if !queueable(ctx, err) {
 		return err
 	}
-	for _, r := range batch {
-		if err := d.backfillSingle(ctx, cr, r, complete); err != nil {
+	queued := 0
+	for i, r := range batch {
+		cause, err := d.backfillSingle(ctx, cr, r, complete)
+		if err != nil {
 			return err
+		}
+		if cause != nil {
+			queued++
+		}
+		if done == int64(len(batch)) && queued == brokenStepRows && i+1 == queued {
+			return fmt.Errorf("keine der ersten %d Zeilen lässt sich übertragen: %w", queued, cause)
 		}
 	}
 	return mark(d.q())
 }
 
-// backfillSingle legt eine Zeile, die scheitert, dem Nachlauf vor.
-func (d *DB) backfillSingle(ctx context.Context, cr *compiledReplace, r oldRow, complete bool) error {
-	err := d.Tx(ctx, func(tx Tx) error {
+// brokenStepRows: Scheitern gleich zu Beginn so viele Zeilen, und keine gelingt, liegt es am
+// Schritt und nicht an ihnen. Die neue Generation soll dann nicht mit leerer Tabelle starten.
+const brokenStepRows = 10
+
+// backfillSingle legt eine Zeile, die an cause scheitert, dem Nachlauf vor.
+func (d *DB) backfillSingle(ctx context.Context, cr *compiledReplace, r oldRow, complete bool) (cause, err error) {
+	err = d.Tx(ctx, func(tx Tx) error {
 		return d.backfillRows(ctx, tx, cr, []oldRow{r}, complete)
 	})
 	if !queueable(ctx, err) {
-		return err
+		return nil, err
 	}
-	return d.queueRow(ctx, cr, r, err)
+	return err, d.queueRow(ctx, cr, r, err)
 }
 
 // queueable: Liegt es an dieser Zeile, wartet sie. Ohne Schlüssel träfe es jede.
