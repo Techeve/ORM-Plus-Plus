@@ -41,13 +41,20 @@ func isDataError(ctx context.Context, err error) bool {
 
 // isUnavailable: Verbindung, Konflikt oder Betrieb der Datenbank.
 func isUnavailable(err error) bool {
-	var netErr net.Error
 	var connectErr *pgconn.ConnectError
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
-		errors.As(err, &netErr) || errors.As(err, &connectErr) ||
+		isNetworkError(err) || errors.As(err, &connectErr) ||
 		// auf SQLite BUSY, LOCKED, IOERR, FULL, CANTOPEN
 		hasDBCode(err, []string{"08", "40", "53", "57", "58"}, []int{5, 6, 10, 13, 14})
+}
+
+// isNetworkError: auch reine Parse-Fehler erfüllen net.Error, etwa von url.Parse.
+func isNetworkError(err error) bool {
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	var netErr net.Error
+	return errors.As(err, &opErr) || errors.As(err, &dnsErr) || errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // hasDBCode vergleicht die SQLSTATE-Klasse bzw. den SQLite-Grundcode.

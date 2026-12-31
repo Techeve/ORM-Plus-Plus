@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -130,6 +131,9 @@ func (d *DB) rowValues(cr *compiledReplace, n *newRow) (cols []string, vals []an
 	add("geo", n.geo)
 	if m.opts.verified {
 		mac, err := d.sealValues(m, cell, vals)
+		if errors.Is(err, errValueType) || errors.Is(err, errKind) {
+			err = badRow(err)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
