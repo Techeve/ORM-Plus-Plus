@@ -35,7 +35,12 @@ func (d *DB) convertLookups(ctx context.Context, batch int) error {
 	if err != nil {
 		return err
 	}
-	if d.format.Load() >= formatWritesLookupKey {
+	// Neben einer älteren Instanz bleibt ihr Bestand, wie sie ihn findet.
+	old, err := d.livesWithoutLookupKey(ctx)
+	if err != nil {
+		return err
+	}
+	if d.format.Load() >= formatWritesLookupKey && !old {
 		if err := d.settleUntouched(ctx, r, models); err != nil {
 			return err
 		}
@@ -54,7 +59,17 @@ func (d *DB) convertLookups(ctx context.Context, batch int) error {
 			d.lookup.settled.Delete(m)
 		}
 	}
-	return nil
+	return d.markKeyedOnly(ctx, models)
+}
+
+// markKeyedOnly vermerkt, dass alle Suchwerte umgestellt sind.
+func (d *DB) markKeyedOnly(ctx context.Context, models []*model) error {
+	for _, m := range models {
+		if d.searchesBoth(m) {
+			return nil
+		}
+	}
+	return d.markOnce(ctx, keyedMark)
 }
 
 // reopenChanged sieht in fertigen Tabellen nach: Lief zwischendurch wieder eine

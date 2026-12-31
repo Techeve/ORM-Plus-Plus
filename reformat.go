@@ -152,6 +152,8 @@ func (d *DB) olderWriters(ctx context.Context, r reformat) (bool, error) {
 // instancesBelow meldet, ob das Register eine Instanz unter diesem Stand führt.
 func (d *DB) instancesBelow(ctx context.Context, column string, min int) (bool, error) {
 	var n int64
-	err := d.q().QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM ormpp_instances WHERE %s < ?`, column), min).Scan(&n)
+	err := d.q().QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT COUNT(*) FROM ormpp_instances WHERE %s < ? AND last_heartbeat <= ?`, column),
+		min, nowUTC().Add(instanceTTL).Format(timeFormat)).Scan(&n)
 	return n > 0, err
 }

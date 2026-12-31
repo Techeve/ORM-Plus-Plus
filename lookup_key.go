@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -282,11 +283,15 @@ func (d *DB) joinRegister(ctx context.Context) error {
 	if err := d.loadLookupKey(ctx); err != nil {
 		return err
 	}
+	keyed, err := d.keyedOnly(ctx)
+	if err != nil {
+		return err
+	}
 	old, err := d.livesWithoutLookupKey(ctx)
 	if err != nil {
 		return err
 	}
-	if err := d.registerAs(ctx, old); err != nil {
+	if err := d.registerAs(ctx, old && !keyed); err != nil {
 		return err
 	}
 	// Noch einmal nach dem Eintragen: Eine ältere Instanz kann dazwischen gestartet sein.
@@ -294,12 +299,29 @@ func (d *DB) joinRegister(ctx context.Context) error {
 		if old, err = d.livesWithoutLookupKey(ctx); err != nil || !old {
 			return err
 		}
-		if err := d.registerAs(ctx, old); err != nil {
+		if err := d.registerAs(ctx, !keyed); err != nil {
 			return err
 		}
 	}
-	// Ab hier schreibt diese Instanz das alte Format: nichts gilt mehr als fertig.
+	if keyed {
+		d.warnOldIndexWriter()
+	}
+	// Ab hier schreibt eine Instanz das alte Format: nichts gilt mehr als fertig.
 	return d.reopenLookupTables(ctx)
+}
+
+// keyedOnly: die Suchwerte waren schon ganz umgestellt, das alte Format kommt nicht zurück.
+func (d *DB) keyedOnly(ctx context.Context) (bool, error) {
+	if len(d.lookupModels()) == 0 {
+		return false, nil
+	}
+	return d.hasMark(ctx, keyedMark)
+}
+
+func (d *DB) warnOldIndexWriter() {
+	d.oldWriterSeen.Store(true)
+	slog.Warn("orm: eine ältere Instanz läuft neben umgestellten Suchwerten — sie findet neue Werte nicht; " +
+		"diese Instanz bleibt beim neuen Format und sucht in beiden")
 }
 
 func (d *DB) registerAs(ctx context.Context, besideOld bool) error {
@@ -307,7 +329,7 @@ func (d *DB) registerAs(ctx context.Context, besideOld bool) error {
 	if besideOld {
 		format = formatReadsLookupKey
 	}
-	d.format.Store(int32(format))
+	d.switchFormat(int32(format))
 	return d.registerInstance(ctx)
 }
 
@@ -322,20 +344,43 @@ func (d *DB) livesWithoutLookupKey(ctx context.Context) (bool, error) {
 }
 
 // followFormat richtet sich im Betrieb nach dem Register: Ist die letzte ältere
-// Instanz weg, schreibt diese das neue Format. Startet wieder eine, schreibt sie
-// das alte und sucht in beiden.
+// Instanz weg, schreibt diese das neue Format. Startet wieder eine, sucht sie in beiden und schreibt
+// das alte nur, solange die Suchwerte nie ganz umgestellt waren.
 func (d *DB) followFormat(ctx context.Context) error {
 	if len(d.lookupModels()) == 0 {
 		return nil
 	}
 	old, err := d.livesWithoutLookupKey(ctx)
-	switch writes := d.format.Load() >= formatWritesLookupKey; {
-	case err != nil || old != writes:
+	if err != nil {
 		return err
-	case old:
-		d.format.Store(formatReadsLookupKey)
-		return d.reopenLookupTables(ctx)
 	}
-	d.format.Store(formatWritesLookupKey)
-	return nil
+	writes := d.format.Load() >= formatWritesLookupKey
+	if !old {
+		d.oldWriterSeen.Store(false)
+		if !writes {
+			d.switchFormat(formatWritesLookupKey)
+		}
+		return nil
+	}
+	if !writes {
+		return nil
+	}
+	keyed, err := d.keyedOnly(ctx)
+	switch {
+	case err != nil:
+		return err
+	case !keyed:
+		d.switchFormat(formatReadsLookupKey)
+	case d.oldWriterSeen.Load():
+		return nil
+	default:
+		d.warnOldIndexWriter()
+	}
+	return d.reopenLookupTables(ctx)
+}
+
+func (d *DB) switchFormat(format int32) {
+	if was := d.format.Swap(format); was != 0 && was != format {
+		slog.Info("orm: Format dieser Instanz gewechselt", "von", was, "auf", format)
+	}
 }

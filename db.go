@@ -72,8 +72,9 @@ type DB struct {
 	macKeys  sync.Map                    // Hauptschlüssel → *macKeys (Verified)
 	enforced atomic.Pointer[enforcement] // was beim Lesen zurückgewiesen wird (enforce.go)
 
-	lookup lookupState  // Suchindex der encrypted,lookup-Felder
-	format atomic.Int32 // Stand im Instanzregister
+	lookup        lookupState  // Suchindex der encrypted,lookup-Felder
+	oldWriterSeen atomic.Bool  // eine ältere Instanz läuft neben umgestellten Suchwerten
+	format        atomic.Int32 // Stand im Instanzregister
 
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
 	faultHook      func(ctx context.Context, geo string) error

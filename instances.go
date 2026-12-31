@@ -144,7 +144,8 @@ func (d *DB) livingInstance(ctx context.Context, column string, min int) (string
 		if err != nil {
 			continue
 		}
-		if t.After(cutoff) {
+		// Ein Lebenszeichen aus der Zukunft stammt von keiner laufenden Instanz.
+		if t.After(cutoff) && !t.After(nowUTC().Add(instanceTTL)) {
 			return id, v, nil
 		}
 	}
