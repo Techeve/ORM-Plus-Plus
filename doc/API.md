@@ -208,6 +208,8 @@ t, err  = tenants.Get(ctx, id)
 list, err := tenants.List(ctx)
 err     = tenants.Archive(ctx, id)   // kein Hard-Delete: blockiert neue Schreib-
                                      // vorgänge, Bestandsdaten bleiben lesbar
+err     = tenants.Activate(ctx, id)  // hebt Archive auf, die Daten bleiben;
+                                     // ErrImportIncomplete nach abgebrochenem Import
 
 // DSGVO: vollständiger Datenauszug eines Tenants (JSON Lines, alle Modelle
 // inkl. Events, Snapshots und Archiv):
@@ -242,7 +244,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 | Prüfung | Jeder Satz wird geprüft, bevor er geschrieben wird: Kopfzeile, bekannte Modelle, eindeutige IDs, lückenlose Aggregat-Sequenzen, lesbare Payloads und Snapshots, Jahre 0–9999. Sonst `ErrInvalidExport`. Hält der Tenant Daten, prüft der Import den ganzen Strom samt Verweisen, **bevor er etwas löscht**. Ein leerer Tenant wird stapelweise geprüft und geschrieben. |
 | Zwischendatei | Für die Vorprüfung liest der Import den Strom zweimal. Ein `io.ReadSeeker` (Datei) wird zurückgespult, jeden anderen Strom legt der Import verschlüsselt in `os.TempDir()` ab und löscht ihn danach. |
 | Gleichzeitigkeit | Je Tenant läuft ein Import, `Purge` oder `MoveTenant`, auch über Instanzen hinweg; der zweite Aufruf bekommt `ErrTenantBusy`. Leben andere Instanzen, wartet der Import vor dem Schreiben rund 16,5 s, bis keine mehr den Tenant aus ihrem Cache für schreibbar hält. |
-| Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`, ebenso `Export`. Hat der Import noch nichts verändert, bekommt der Tenant seinen alten Status zurück, sonst bleibt er stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. |
+| Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`, ebenso `Export`. Hat der Import noch nichts verändert, bekommt der Tenant seinen alten Status zurück, sonst bleibt er stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. Lehnt der Import den Strom ab, ohne etwas zu verändern, macht `Activate` einen vorher archivierten Tenant mit seinen alten Daten wieder schreibbar. |
 | Abgeschnittener Strom | Der Export endet mit einer Schlusszeile (`{"type":"end"}`). Fehlt sie, lehnt der Import mit `ErrImportIncomplete` ab — ein halb geschriebener Sicherungspunkt sieht sonst aus wie ein ganzer. |
 | Verschlüsselung | Der Export enthält `encrypted`-Felder im Klartext; der Import verschlüsselt sie mit dem **aktuellen** Schlüssel der Zieldatenbank neu. Damit ist ein Import nebenbei der Weg für einen Schlüsselwechsel. |
 | Geo | Es gilt die Heimatregion des **Ziels**, nicht die des Exports — dieselbe Semantik wie `MoveTenant`. Bei mehreren Regionen ist `orm.WithGeo` Pflicht (`ErrNoGeo`). Ohne Topologie unverändert `local`. |
@@ -1027,9 +1029,9 @@ Alle Fehler sind mit `errors.Is` prüfbare Sentinel-Werte:
 | `orm.ErrRequiresTx` | Operation (z. B. `GetForUpdate`) außerhalb einer Transaktion |
 | `orm.ErrTenantNotArchived` | `Purge` auf einen nicht archivierten Tenant |
 | `orm.ErrTenantNotEmpty` | `Import` in einen aktiven Tenant, der noch Daten hält |
-| `orm.ErrImportIncomplete` | Tenant aus einem abgebrochenen Import (Schreiben und `Export`); Strom ohne Schlusszeile |
+| `orm.ErrImportIncomplete` | Tenant aus einem abgebrochenen Import (Schreiben, `Export` und `Activate`); Strom ohne Schlusszeile |
 | `orm.ErrInvalidExport` | Export-Strom ist fehlerhaft |
-| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import`, `Purge` oder `MoveTenant` |
+| `orm.ErrTenantBusy` | Für den Tenant läuft schon ein `Import`, `Purge` oder `MoveTenant` (auch bei `Activate`) |
 | `orm.ErrExportSchemaMismatch` | Export von einem anderen Schemastand (ohne `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event im Strom, dessen Typ hier nicht deklariert ist |
 | `orm.ErrNoGeo` | Mehr-Regionen-Topologie, aber kein Daten-Geo im Context |

@@ -31,6 +31,7 @@ t, err := tenants.Create(ctx, orm.TenantInfo{Name: "ACME GmbH"})   // ID: UUIDv7
 t, err  = tenants.Get(ctx, id)
 list, err := tenants.List(ctx)
 err     = tenants.Archive(ctx, id)   // blockiert neue Schreibvorgänge, Bestand bleibt lesbar
+err     = tenants.Activate(ctx, id)  // hebt Archive auf, die Daten bleiben
 ```
 
 **Tenant-Regeln (nicht abschaltbar):**

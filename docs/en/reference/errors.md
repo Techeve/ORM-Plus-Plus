@@ -20,9 +20,9 @@ All errors are sentinel values checkable with `errors.Is`.
 | `orm.ErrRequiresTx` | Operation (e.g. GetForUpdate) outside a transaction |
 | `orm.ErrTenantNotArchived` | Purge on a non-archived tenant |
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
-| `orm.ErrImportIncomplete` | Tenant from an aborted import (writes and `Export`); stream without terminator |
+| `orm.ErrImportIncomplete` | Tenant from an aborted import (writes, `Export` and `Activate`); stream without terminator |
 | `orm.ErrInvalidExport` | Export stream is faulty |
-| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant |
+| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant (also returned by `Activate`) |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
 | `orm.ErrNoGeo` | Multi-region topology but no data geo in context |

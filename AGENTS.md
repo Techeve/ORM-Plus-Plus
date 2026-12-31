@@ -66,10 +66,10 @@ DB-Details.
 | `index_sync.go`, `postgres_index.go` | Index-Abgleich nach `Migrate`: Soll gegen Katalog, Tausch im laufenden Betrieb unter der Lease `indexes`, `Health().Indexes` |
 | `prefix.go` | `orm.Prefix` und der Tag `prefix`: Suche nach Wortanfang mit gleichem Ergebnis auf allen Backends |
 | `values.go` | Typ-Konversionen, `scanModelRows[T]` (inkl. Aggregat-Verdrahtung bei ES) |
-| `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
+| `tenants.go` | `TenantRegistry`: Create/Get/List/Archive/Activate/Export (DSGVO, JSON Lines, Kopf mit Schemastand + Schlusszeile)/Purge (auditiert) + Cache + Insert-Verifikation |
 | `import.go` | `TenantRegistry.Import`: Sicherung zurückspielen — Ersetzen statt Mischen, Marke `ormpp_tenant_imports` (`ErrImportIncomplete`), Neuverschlüsselung, Geo der Gegenwart, Read-Model-Neuprojektion, auditiert |
 | `import_read.go`, `import_check.go`, `import_spool.go` | Export-Strom lesen und jeden Satz prüfen, Vorprüfung vor dem Löschen, verschlüsselte Zwischendatei |
-| `import_claim.go` | Ein Import, Purge oder `MoveTenant` je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
+| `import_claim.go` | Ein Import, Purge, `MoveTenant` oder `Activate` je Tenant (Lease), Import-Marke, Warten auf die Caches anderer Instanzen |
 | `retry.go` | Wiederholung bei Schreibkonflikt und Deadlock (`40001`/`40P01`), Katalogabfragen vollständig lesen (`readCatalog`) |
 | `geo.go` | Geo-Scope der Abfragen, Heimatregion der Aggregate, Umbau auf Partitionen, `MoveTenant`, `RemoveRegion` |
 | `repo.go` | `Repository[T]` (CRUD; auf ES-Modellen gesperrt), `SetGeo` (Umzug eines Datensatzes) |

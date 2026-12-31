@@ -6,8 +6,9 @@ import (
 	"time"
 )
 
-// Je Tenant läuft ein Import oder Purge: belegt im Prozess und, für die anderen
-// Instanzen, über eine Lease. Sie läuft ab, wenn die Instanz verschwindet.
+// Je Tenant läuft ein Import, Purge, MoveTenant oder Activate: belegt im Prozess
+// und, für die anderen Instanzen, über eine Lease. Sie läuft ab, wenn die Instanz
+// verschwindet.
 const importLeaseTTL = 30 * time.Second
 
 const importLeasePrefix = "tenant-import:"

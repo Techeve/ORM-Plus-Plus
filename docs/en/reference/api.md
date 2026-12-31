@@ -198,6 +198,8 @@ t, err  = tenants.Get(ctx, id)
 list, err := tenants.List(ctx)
 err     = tenants.Archive(ctx, id)   // no hard delete: blocks new writes,
                                      // existing data stays readable
+err     = tenants.Activate(ctx, id)  // undoes Archive, the data stays as it is;
+                                     // ErrImportIncomplete after an aborted import
 
 // GDPR: full data export of a tenant (JSON Lines, all models
 // incl. events, snapshots and archive):
@@ -232,7 +234,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema stat
 | Checking | Every record is checked before it is written: header, known models, unique IDs, gapless aggregate sequences, readable payloads and snapshots, years 0–9999. Else `ErrInvalidExport`. If the tenant holds data, the import checks the whole stream including references **before it deletes anything**. An empty tenant is checked and written batch by batch. |
 | Temporary file | The pre-check reads the stream twice. An `io.ReadSeeker` (file) is rewound; any other stream is stored encrypted in `os.TempDir()` and removed afterwards. |
 | Concurrency | One import, `Purge` or `MoveTenant` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
-| Abort | No silent half state: during the import the tenant sits at `importing` and every write fails with `ErrImportIncomplete`, as does `Export`. If the import has changed nothing yet, the tenant gets its previous status back, otherwise the status stays. Running it again discards the remains and starts over. |
+| Abort | No silent half state: during the import the tenant sits at `importing` and every write fails with `ErrImportIncomplete`, as does `Export`. If the import has changed nothing yet, the tenant gets its previous status back, otherwise the status stays. Running it again discards the remains and starts over. If the import refuses the stream without changing anything, `Activate` makes a previously archived tenant writable again with its old data. |
 | Truncated stream | The export ends with a terminator line (`{"type":"end"}`). Without it the import refuses with `ErrImportIncomplete` — a half-written backup point would otherwise look like a whole one. |
 | Encryption | The export carries `encrypted` fields in clear text; the import re-encrypts them with the target database's **current** key. An import is therefore also the path for a key rotation. |
 | Geo | The **target's** home region applies, not the export's — the same semantics as `MoveTenant`. With several regions `orm.WithGeo` is mandatory (`ErrNoGeo`). Without a topology it stays `local`. |
@@ -1004,9 +1006,9 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrRequiresTx` | Operation (e.g. `GetForUpdate`) outside a transaction |
 | `orm.ErrTenantNotArchived` | `Purge` on a non-archived tenant |
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
-| `orm.ErrImportIncomplete` | Tenant from an aborted import (writes and `Export`); stream without terminator |
+| `orm.ErrImportIncomplete` | Tenant from an aborted import (writes, `Export` and `Activate`); stream without terminator |
 | `orm.ErrInvalidExport` | Export stream is faulty |
-| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant |
+| `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant (also returned by `Activate`) |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
 | `orm.ErrNoGeo` | Multi-region topology, but no data geo in the context |

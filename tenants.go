@@ -381,6 +381,30 @@ func (t *TenantRegistry) Archive(ctx context.Context, id ID) error {
 	return nil
 }
 
+// Activate hebt Archive auf: der Tenant nimmt wieder Schreibvorgänge an, seine
+// Daten bleiben, wie sie sind. Ein aktiver Tenant bleibt aktiv. Nach einem
+// abgebrochenen Import ist der Tenant unvollständig (ErrImportIncomplete); läuft
+// gerade ein Import, Purge oder MoveTenant, kommt ErrTenantBusy.
+func (t *TenantRegistry) Activate(ctx context.Context, id ID) error {
+	ctx, release, err := t.claimTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	info, err := t.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	if info.Status == "importing" {
+		return fmt.Errorf("%w: %s", ErrImportIncomplete, id)
+	}
+	if err := setTenantStatus(ctx, t.d.q(), id, "active"); err != nil {
+		return err
+	}
+	t.set(id, "active")
+	return nil
+}
+
 // Export schreibt den vollständigen Datenauszug eines Tenants als JSON
 // Lines: eine Kopfzeile, dann je Zeile ein Datensatz — alle tenant-
 // gebundenen Modelle, bei ES-Modellen zusätzlich Events (als CloudEvents,
