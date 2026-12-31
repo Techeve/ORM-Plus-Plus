@@ -12,7 +12,7 @@ import (
 
 // Plattformmodelle wechseln von GeoScoped (partitioniert) auf GeoGlobal
 // (eine Tabelle, Standardplatzierung): Migrate baut die Bestands-Tabelle um
-// (Umkehrung von rebuildPartitioned) oder bricht verständlich ab.
+// (Umkehrung des Partitionierens) oder bricht verständlich ab.
 
 func globalTestDB(t *testing.T, store func() Driver, global bool, version int) (*DB, context.Context) {
 	t.Helper()
@@ -130,13 +130,16 @@ func TestGeoGlobalUmbauBrichtBeiDublettenAbUndSetztFort(t *testing.T) {
 	if err == nil {
 		t.Fatal("Migrate lief trotz Dubletten durch")
 	}
-	for _, want := range []string{"geo_firma", "geo_firma_vorglobal", "Eindeutigkeit"} {
+	for _, want := range []string{"geo_firma", "name", "Eindeutigkeit"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("Fehlermeldung nennt %q nicht: %v", want, err)
 		}
 	}
-	// Bereinigen und fortsetzen.
-	if _, err := db2.q().ExecContext(bg, `DELETE FROM geo_firma_vorglobal WHERE geo = 'na'`); err != nil {
+	// Die Tabelle im Betrieb blieb, wie sie war.
+	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma"); kind != 'p' || anzahl(t, db2, "geo_firma") != 2 {
+		t.Fatalf("Tabelle nach dem Abbruch: Art %q, %d Zeilen", kind, anzahl(t, db2, "geo_firma"))
+	}
+	if _, err := db2.q().ExecContext(bg, `DELETE FROM geo_firma WHERE geo = 'na'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db2.Migrate(bg); err != nil {
@@ -146,8 +149,8 @@ func TestGeoGlobalUmbauBrichtBeiDublettenAbUndSetztFort(t *testing.T) {
 	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("Zeilen nach Fortsetzung = %d (%v)", n, err)
 	}
-	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_vorglobal"); kind != 0 {
-		t.Fatal("Umbau-Rest geo_firma_vorglobal existiert noch")
+	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_ormppneu"); kind != 0 {
+		t.Fatal("Umbau-Rest geo_firma_ormppneu existiert noch")
 	}
 }
 
@@ -196,8 +199,8 @@ func firmenEinfuegen(t *testing.T, db *DB, n int) {
 
 // Große Tabellen: das Kopieren läuft in Stapeln (jeder ein eigener, kurzer
 // Befehl — statement_timeout und Sperrdauer bleiben klein), ein Abbruch
-// mittendrin verliert nichts, und der nächste Migrate setzt fort.
-func TestGeoGlobalUmbauKopiertInStapelnUndSetztNachAbbruchFort(t *testing.T) {
+// mittendrin verliert nichts, und der nächste Migrate baut neu.
+func TestGeoGlobalUmbauKopiertInStapelnUndBautNachAbbruchNeu(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	store := newTestStore(t)
@@ -234,12 +237,9 @@ func TestGeoGlobalUmbauKopiertInStapelnUndSetztNachAbbruchFort(t *testing.T) {
 	if err := db2.Migrate(bg); err == nil || !strings.Contains(err.Error(), "Abbruch mitten") {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if kind, _ := db2.dial.tableKind(db2.q(), "geo_firma_vorglobal"); kind == 0 {
-		t.Fatal("Alt-Tabelle fehlt nach dem Abbruch — Datenverlust")
-	}
 	var n int
-	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n >= rows || n == 0 {
-		t.Fatalf("Teilstand = %d (%v), erwartet zwischen 0 und %d", n, err, rows)
+	if err := db2.q().QueryRowContext(bg, `SELECT COUNT(*) FROM geo_firma`).Scan(&n); err != nil || n != rows {
+		t.Fatalf("nach dem Abbruch %d Zeilen (%v), erwartet %d", n, err, rows)
 	}
 
 	db3 := open()
@@ -288,7 +288,7 @@ func TestGeoGlobalUngueltigerIndexWirdNeuAngelegt(t *testing.T) {
 		if _, err := db.q().ExecContext(bg, concurrent); err == nil {
 			t.Fatal("Indexaufbau trotz Dublette erfolgreich")
 		}
-		if bad, err := db.unusableIndexes(db.q(), m, stmts); err != nil || len(bad) != 1 {
+		if bad, err := db.unusableIndexes(db.q(), m.table, stmts); err != nil || len(bad) != 1 {
 			t.Fatalf("Vorbedingung: ungültiger Index erwartet, %v (%v)", bad, err)
 		}
 		mustExec(t, db, `DELETE FROM "geo_firma" WHERE "id" = (SELECT min("id") FROM "geo_firma")`)

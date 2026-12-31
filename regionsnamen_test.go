@@ -14,9 +14,9 @@ func TestBezeichnerMitAnfuehrungszeichen(t *testing.T) {
 	region := regionPlacement{name: `eu"x`, placement: `ts"y`}
 	for _, dialect := range []string{"postgres", "yugabyte"} {
 		d := pgDialect{n: dialect}
-		adopt := d.adoptRegionSQL("note", []string{"id"}, region)
+		adopt := d.adoptRegionSQL("note", region)
 		stmts := append(d.partitionSQL("note", []regionPlacement{region}), adopt.prepare...)
-		stmts = append(stmts, adopt.dropStale, adopt.move)
+		stmts = append(stmts, adopt.move)
 		for _, s := range append(stmts, adopt.attach...) {
 			if strings.Contains(s, `eu\"x`) || strings.Contains(s, `ts\"y`) {
 				t.Errorf("%s: %s", dialect, s)

@@ -90,7 +90,7 @@ type dialect interface {
 	// Partition anlegen, vorhandene Zeilen umhängen, anschließen. Nötig,
 	// weil PG/YB keine Partition anlegen können, solange die
 	// DEFAULT-Partition passende Zeilen hält.
-	adoptRegionSQL(table string, key []string, r regionPlacement) regionAdoption
+	adoptRegionSQL(table string, r regionPlacement) regionAdoption
 	// placementExists prüft, ob ein deklariertes Placement (Tablespace)
 	// im Backend existiert. Backends ohne Placements melden true.
 	placementExists(q queryer, name string) (bool, error)
@@ -132,13 +132,12 @@ type dialect interface {
 }
 
 // regionAdoption sind die Schritte, mit denen eine Region ihre Zeilen aus der
-// DEFAULT-Partition übernimmt. dropStale und move sind wiederholbar, bis attach
-// die Partition annimmt.
+// DEFAULT-Partition übernimmt.
 type regionAdoption struct {
-	part            string
-	prepare         []string
-	dropStale, move string
-	attach          []string
+	part    string
+	prepare []string
+	move    string
+	attach  []string
 }
 
 // regionPlacement bindet eine Region an ihren physischen Standort — auf

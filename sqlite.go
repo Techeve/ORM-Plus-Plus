@@ -142,7 +142,7 @@ func (sqliteDialect) readSnapshotSQL() string { return "" }
 
 func (sqliteDialect) partitionSQL(string, []regionPlacement) []string { return nil }
 
-func (sqliteDialect) adoptRegionSQL(string, []string, regionPlacement) regionAdoption {
+func (sqliteDialect) adoptRegionSQL(string, regionPlacement) regionAdoption {
 	return regionAdoption{}
 }
 

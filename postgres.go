@@ -357,33 +357,19 @@ func (d pgDialect) partitionSQL(table string, regions []regionPlacement) []strin
 // Bindung greift nur beim CREATE TABLE —, die Zeilen der Region aus der
 // DEFAULT-Partition dorthin umhängen und anschließen. Der deckungsgleiche
 // CHECK erspart ATTACH den Scan der neuen Partition.
-//
-// Bewusst ohne umschließende Transaktion: YB sieht das DELETE einer noch
-// offenen Transaktion beim ATTACH nicht und lehnt dann ab. Jede Anweisung
-// ist deshalb für sich wiederholbar — ein Abbruch wird beim nächsten
-// Migrate zu Ende geführt.
-func (d pgDialect) adoptRegionSQL(table string, key []string, r regionPlacement) regionAdoption {
+func (d pgDialect) adoptRegionSQL(table string, r regionPlacement) regionAdoption {
 	part := quoteIdent(geoPartName(table, r.name))
 	def := geoPartName(table, geoDefaultRegion)
 	lit := sqlLit(r.name)
 	ck := quoteIdent("ck_" + geoPartName(table, r.name) + "_geo")
-	match := make([]string, len(key))
-	for i, k := range key {
-		match[i] = fmt.Sprintf("p.%q = d.%q", k, k)
-	}
 	return regionAdoption{
-		part: geoPartName(table, r.name),
+		part: clipName(geoPartName(table, r.name), pgMaxName),
 		prepare: []string{
-			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
+			fmt.Sprintf(`CREATE TABLE %s (LIKE %q INCLUDING DEFAULTS INCLUDING CONSTRAINTS)%s`,
 				part, table, d.tablespaceClause(r.placement)),
-			fmt.Sprintf(`ALTER TABLE %s DROP CONSTRAINT IF EXISTS %s`, part, ck),
 			fmt.Sprintf(`ALTER TABLE %s ADD CONSTRAINT %s CHECK ("geo" = %s)`, part, ck, lit),
 		},
-		// Nur in der DEFAULT-Partition wird noch geschrieben: Ihr Stand ersetzt die
-		// Kopie eines abgebrochenen Laufs. Umgehängt wird in einer Anweisung, sonst
-		// verschwände, was zwischen Kopieren und Löschen entsteht.
-		dropStale: fmt.Sprintf(`DELETE FROM %s p WHERE EXISTS (SELECT 1 FROM %q d WHERE d."geo" = %s AND %s)`,
-			part, def, lit, strings.Join(match, " AND ")),
+		// Umgehängt wird in einer Anweisung: Jede Zeile steht an genau einer Stelle.
 		move: fmt.Sprintf(`WITH moved AS (DELETE FROM %q WHERE "geo" = %s RETURNING *) INSERT INTO %s SELECT * FROM moved`,
 			def, lit, part),
 		attach: []string{
@@ -572,17 +558,38 @@ func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, 
 	if err := replacePGFunction(ctx, d, fn, pgDualWriteBody(table, pk, tenanted)); err != nil {
 		return err
 	}
-	trigger := fn + "_t"
+	if exists, err := pgHasTrigger(ctx, d.q(), table, fn+"_t"); err != nil || exists {
+		return err
+	}
+	return d.execDDL(ctx, d.q(), pgDualWriteTriggerSQL(table, fn))
+}
+
+func pgDualWriteTriggerSQL(table, fn string) string {
+	return fmt.Sprintf(`CREATE TRIGGER %q AFTER INSERT OR UPDATE OR DELETE ON %q
+		FOR EACH ROW EXECUTE FUNCTION %q()`, fn+"_t", table, fn)
+}
+
+func pgHasTrigger(ctx ctxType, q queryer, table, trigger string) (bool, error) {
 	var n int
-	if err := d.q().QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM pg_trigger t
 		JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = current_schema() AND c.relname = ? AND t.tgname = ?`,
-		table, pgName(trigger)).Scan(&n); err != nil || n > 0 {
+		table, pgName(trigger)).Scan(&n)
+	return n > 0, err
+}
+
+// carryDualWrite: Liegt auf der Tabelle from der Nachlauf eines offenen
+// ReplaceModel von table, bekommt to ihn auch, bevor sie in Betrieb geht.
+func (d *DB) carryDualWrite(ctx ctxType, q queryer, table, from, to string, run ddlRun) error {
+	fn := "ormpp_dw_" + table
+	if exists, err := pgHasTrigger(ctx, q, from, fn+"_t"); err != nil || !exists {
 		return err
 	}
-	return d.execDDL(ctx, d.q(), fmt.Sprintf(`CREATE TRIGGER %q AFTER INSERT OR UPDATE OR DELETE ON %q
-		FOR EACH ROW EXECUTE FUNCTION %q()`, trigger, table, fn))
+	if exists, err := pgHasTrigger(ctx, q, to, fn+"_t"); err != nil || exists {
+		return err
+	}
+	return run(pgDualWriteTriggerSQL(to, fn))
 }
 
 // pgName kürzt wie der Katalog.

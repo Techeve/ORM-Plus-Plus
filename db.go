@@ -599,6 +599,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 
+	// Vor jedem Anlegen: Ein abgebrochener Umbau lässt sonst eine Tabelle fehlen,
+	// die gleich leer neu entstünde.
+	if err := d.healSwaps(ctx); err != nil {
+		return err
+	}
+
 	st, err := d.readSchemaState(ctx)
 	if err != nil {
 		return err
