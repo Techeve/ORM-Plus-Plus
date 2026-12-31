@@ -1,8 +1,11 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"reflect"
@@ -10,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func nowUTC() time.Time { return time.Now().UTC() }
@@ -205,12 +209,32 @@ func (q *queryBuilder[T]) column(fieldName string) (string, error) {
 	return f.column, nil
 }
 
+// Obergrenzen einer Bedingung: Werte eines In, Zeichen eines Musters oder Wortanfangs.
+const (
+	maxInValues     = 65535
+	maxPatternRunes = 1000
+)
+
+func checkCondSize(model string, c Cond) error {
+	text, _ := c.value.(string)
+	switch {
+	case c.op == "in" && len(c.values) > maxInValues:
+		return fmt.Errorf("%w: %s.%s: In nimmt höchstens %d Werte", ErrInvalidValue, model, c.field, maxInValues)
+	case (c.op == "like" || c.op == "prefix") && utf8.RuneCountInString(text) > maxPatternRunes:
+		return fmt.Errorf("%w: %s.%s: Muster höchstens %d Zeichen", ErrInvalidValue, model, c.field, maxPatternRunes)
+	}
+	return nil
+}
+
 func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 	switch c.op {
 	case "cmp", "like", "prefix", "in", "null", "notnull":
 		f := q.r.m.fieldByName(c.field)
 		if f == nil {
 			return "", nil, fmt.Errorf("orm: %s: unbekanntes Feld %q in Query", q.r.m.name, c.field)
+		}
+		if err := checkCondSize(q.r.m.name, c); err != nil {
+			return "", nil, err
 		}
 		// Lookup-Felder: Gleichheit läuft transparent über die
 		// deterministische Index-Spalte; alles Weitere bleibt
@@ -254,7 +278,7 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 					return "", nil, err
 				}
 			}
-			expr, args := inSQL(col, vals)
+			expr, args := inSQL(q.r.h.db().dial, col, colKindOf(f), vals)
 			return expr, args, nil
 		case "null":
 			return fmt.Sprintf("%q IS NULL", col), nil, nil
@@ -293,17 +317,17 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 }
 
 // inSQL baut "Spalte ∈ Werte"; nil-Werte treffen NULL, das IN nie findet.
-func inSQL(col string, vals []any) (string, []any) {
+func inSQL(dial dialect, col string, kind colKind, vals []any) (string, []any) {
 	args := slices.DeleteFunc(slices.Clone(vals), func(v any) bool { return v == nil })
 	null := fmt.Sprintf("%q IS NULL", col)
 	if len(args) == 0 {
 		return null, nil
 	}
-	in := fmt.Sprintf("%q IN (%s)", col, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
+	in, params := dial.inList(col, kind, args)
 	if len(args) == len(vals) {
-		return in, args
+		return in, params
 	}
-	return "(" + in + " OR " + null + ")", args
+	return "(" + in + " OR " + null + ")", params
 }
 
 // lookupCondSQL übersetzt eine Bedingung auf einem encrypted,lookup-Feld
@@ -348,7 +372,7 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 			}
 			vals = append(vals, values...)
 		}
-		expr, args := inSQL(col, vals)
+		expr, args := inSQL(d.dial, col, kBlob, vals)
 		return expr, args, nil
 	case "null":
 		return fmt.Sprintf("%q IS NULL", col), nil, nil
@@ -647,6 +671,9 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 		}
 		encrypted = encrypted || f.encrypted
 	}
+	if err := q.checkSetLimits(fields, parts, where, args); err != nil {
+		return 0, err
+	}
 	for _, f := range q.r.m.updateFields {
 		switch {
 		case f.version:
@@ -787,7 +814,11 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 	case !v.IsValid():
 		return one(nil, nil)
 	case f.json && !v.Type().AssignableTo(f.goType):
-		return one(q.rawJSON(f, reflect.Indirect(v).Interface()))
+		decoded, err := q.jsonValue(f, v)
+		if err != nil {
+			return setPart{}, err
+		}
+		return one(encodeField(d, f, cell, decoded))
 	case len(f.enum) > 0 && !slices.Contains(f.enum, v.String()):
 		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, v.String())
 	case f.ref != nil:
@@ -797,28 +828,6 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 		}
 	}
 	return one(encodeField(d, f, cell, v))
-}
-
-// rawJSON kodiert den fertigen Spaltenwert eines json-Felds wie encodeField:
-// ohne doppelte Schlüssel, und wo "null" nur "kein Wert" heißen kann, als NULL.
-func (q *queryBuilder[T]) rawJSON(f *field, value any) (any, error) {
-	stored, err := encodeQueryValue(f, value)
-	if err != nil {
-		return nil, err
-	}
-	var text []byte
-	switch v := reflect.ValueOf(stored); {
-	case v.Kind() == reflect.String:
-		text = []byte(v.String())
-	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
-		text = v.Bytes()
-	default:
-		return stored, nil
-	}
-	if q.r.m.opts.verified && neverNull(f) && jsonAbsent(text) {
-		return nil, nil
-	}
-	return stored, checkMembers(f.name, text)
 }
 
 // encryptedAssignment verschlüsselt für die Zeile cell; mit Suchindex sind es zwei Spalten.
@@ -840,6 +849,51 @@ func (q *queryBuilder[T]) encryptedAssignment(f *field, cell cellRef, v reflect.
 		}
 	}
 	return setPart{columns: []string{f.column, f.lookupColumn()}, values: []any{stored, index}}, nil
+}
+
+// jsonValue liest einen JSON-Text oder einen Wert anderen Typs in den Typ des
+// Felds; gespeichert wird so nur, was sich auch wieder lesen lässt.
+func (q *queryBuilder[T]) jsonValue(f *field, v reflect.Value) (reflect.Value, error) {
+	out, err := decodeJSONValue(f.goType, reflect.Indirect(v))
+	if err != nil {
+		return out, fmt.Errorf("%w: %s.%s ist kein JSON für %s: %w", ErrInvalidValue, q.r.m.name, f.name, f.goType, err)
+	}
+	if f.required && out.IsZero() {
+		return out, fmt.Errorf("%w: %s.%s", ErrRequiredField, q.r.m.name, f.name)
+	}
+	return out, nil
+}
+
+func decodeJSONValue(t reflect.Type, v reflect.Value) (reflect.Value, error) {
+	if v.Type().AssignableTo(t) {
+		return v, nil
+	}
+	text, err := jsonText(v)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	if !json.Valid(text) {
+		return reflect.Value{}, errors.New("ungültiges JSON")
+	}
+	if err := checkMembers("Wert", text); err != nil { // beim Dekodieren fiele der erste weg
+		return reflect.Value{}, err
+	}
+	out := reflect.New(t)
+	dec := json.NewDecoder(bytes.NewReader(text))
+	dec.UseNumber() // sonst rundete ein any-Ziel große Zahlen
+	err = dec.Decode(out.Interface())
+	return out.Elem(), err
+}
+
+// jsonText: Zeichenketten und Bytes sind schon JSON-Text, alles andere wird dazu.
+func jsonText(v reflect.Value) ([]byte, error) {
+	switch {
+	case v.Kind() == reflect.String:
+		return []byte(v.String()), nil
+	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
+		return v.Bytes(), nil
+	}
+	return json.Marshal(v.Interface())
 }
 
 // assignedValue prüft den Wert gegen das Feld und wandelt ihn auf dessen Typ;

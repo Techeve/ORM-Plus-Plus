@@ -231,7 +231,7 @@ func (d *DB) appendSQL(m *model, inGeo string, pinned bool) string {
 		// 1024 Zeilen vor, das verdoppelte die Dauer eines Appends.
 		atHome = fmt.Sprintf(` WHERE (SELECT COUNT(*) FROM (SELECT 1 FROM %q WHERE %s
 	AND aggregate_id = ANY(?::text[]) AND aggregate_seq = ANY(?::bigint[])
-	AND aggregate_seq = (?::bigint[])[array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
+	AND aggregate_seq = (?::bigint[])[pg_catalog.array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
 			esEventsTable(m), inGeo, hold)
 	}
 	return fmt.Sprintf(`WITH pos AS (SELECT (SELECT COALESCE(MAX(seq), 0) FROM %[1]q WHERE %[8]s) AS top%[9]s),

@@ -3,8 +3,12 @@ package orm
 import (
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 
 	"modernc.org/sqlite" // CGO-freier SQLite-Treiber
@@ -45,9 +49,23 @@ func (d sqliteDriver) dsn(params string) string {
 	return "file:" + url.PathEscape(d.path) + "?" + params
 }
 
+// createPrivate legt eine neue Datei nur für den Eigentümer lesbar an, SQLite
+// übernimmt die Rechte für -wal und -shm. Vorhandene bleiben, wie sie sind.
+func (d sqliteDriver) createPrivate() {
+	if d.memory {
+		return
+	}
+	// Scheitert das Anlegen, meldet es das Öffnen danach.
+	if f, err := os.OpenFile(d.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+		_ = f.Close()
+	}
+}
+
 func (d sqliteDriver) connect() (*sql.DB, dialect, error) {
-	sdb, err := sql.Open("sqlite", d.dsn(
-		"_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"))
+	d.createPrivate()
+	// secure_delete überschreibt Gelöschtes, statt es in freien Seiten zu lassen.
+	sdb, err := sql.Open("sqlite", d.dsn("_txlock=immediate&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"+
+		"&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("orm: SQLite öffnen: %w", err)
 	}
@@ -71,6 +89,22 @@ func (d sqliteDriver) connectRead() (*sql.DB, error) {
 type sqliteDialect struct{}
 
 func (sqliteDialect) name() string { return "sqlite" }
+
+// scrub schreibt die Datei neu, damit kein früherer Stand in freien Seiten oder
+// im WAL stehen bleibt.
+func (sqliteDialect) scrub(ctx ctxType, d *DB) error {
+	if _, err := d.sql.ExecContext(ctx, "VACUUM"); err != nil {
+		return err
+	}
+	var busy, pages, moved int
+	if err := d.sql.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &pages, &moved); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return errors.New("orm: WAL nicht geleert, ein Leser ist noch offen")
+	}
+	return nil
+}
 
 func (sqliteDialect) maxConns() int { return 1 }
 
@@ -108,9 +142,37 @@ func (sqliteDialect) zeroLiteral(k colKind) string {
 
 func (sqliteDialect) autoPK() string { return "INTEGER PRIMARY KEY" }
 
+func (sqliteDialect) maxIndexEntry() int { return 0 }
+
 func (sqliteDialect) limitAll() string { return "-1" }
 
 func (sqliteDialect) unnest([]colKind) string { return "" }
+
+// sqliteInParams: Darüber geht die Liste als ein JSON-Parameter hinein, SQLite
+// nimmt höchstens 32766 Parameter je Anweisung.
+const sqliteInParams = 1000
+
+func (sqliteDialect) inList(col string, kind colKind, vals []any) (string, []any) {
+	if len(vals) > sqliteInParams {
+		item, list := "value", vals
+		if kind == kBlob {
+			item, list = "unhex(value)", hexAll(vals)
+		}
+		if text, err := json.Marshal(list); err == nil {
+			return fmt.Sprintf("%q IN (SELECT %s FROM json_each(?))", col, item), []any{string(text)}
+		}
+	}
+	return fmt.Sprintf("%q IN (%s)", col, strings.TrimSuffix(strings.Repeat("?, ", len(vals)), ", ")), vals
+}
+
+func hexAll(vals []any) []any {
+	out := make([]any, len(vals))
+	for i, v := range vals {
+		b, _ := v.([]byte)
+		out[i] = hex.EncodeToString(b)
+	}
+	return out
+}
 
 // forUpdate: SQLite emuliert über die serialisierte Schreib-Connection
 // (txlock=immediate) — verhaltensgleich, kein Suffix nötig.
@@ -142,7 +204,7 @@ func (sqliteDialect) readSnapshotSQL() string { return "" }
 
 func (sqliteDialect) partitionSQL(string, []regionPlacement) []string { return nil }
 
-func (sqliteDialect) adoptRegionSQL(string, []string, regionPlacement) regionAdoption {
+func (sqliteDialect) adoptRegionSQL(string, regionPlacement) regionAdoption {
 	return regionAdoption{}
 }
 

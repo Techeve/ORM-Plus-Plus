@@ -123,9 +123,12 @@ func (c *importCheck) checkSelfLinks(ctx context.Context) error {
 	return c.j.judgeUnseen(ctx, unseen)
 }
 
-// claimUnique merkt sich je unique-Regel die Werte der Zeile; vals beginnt mit den
+// claimUnique prüft die Indexeinträge der Zeile und merkt sich je unique-Regel ihre Werte; vals beginnt mit den
 // Feldern, dahinter die Suchwerte.
 func (c *importCheck) claimUnique(m *model, vals []any) error {
+	if err := c.j.t.d.checkIndexEntries(m, vals); err != nil {
+		return err
+	}
 	for n, rule := range m.uniqueRules() {
 		key, null := uniqueKey(m, n, rule, vals)
 		if null {

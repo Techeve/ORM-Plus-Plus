@@ -80,6 +80,8 @@ type DB struct {
 	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
 	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
 	afterModelMove func(string)  // Testhaken: nach jedem umgezogenen Model
+	afterMoveBatch func() error  // Testhaken: nach jedem Stapel des Event-Logs
+	lockPatience   time.Duration // wie lange eine DDL auf ihre Sperre wartet; 0 = Standard
 	regionTimeout  time.Duration // Frist je Region und Aufgabe
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
@@ -600,6 +602,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		return err
 	}
 
+	// Vor jedem Anlegen: Ein abgebrochener Umbau lässt sonst eine Tabelle fehlen,
+	// die gleich leer neu entstünde.
+	if err := d.healSwaps(ctx); err != nil {
+		return err
+	}
+
 	st, err := d.readSchemaState(ctx)
 	if err != nil {
 		return err
@@ -647,6 +655,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		// Migration einer neueren Generation.
 	default:
 		if err := d.runUpgrade(ctx, st, plan); err != nil {
+			return err
+		}
+	}
+
+	if d.schemaVersion >= max(st.current, st.target) {
+		if err := d.recordRules(ctx); err != nil {
 			return err
 		}
 	}
@@ -737,10 +751,16 @@ func (d *DB) install(ctx context.Context, st schemaState, sum string) error {
 // Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
 // Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
 // legt diese das Objekt an.
+//
+// Eine Sperre, die nicht frei wird, hält den Aufruf höchstens ddlLockPatience auf.
 func (d *DB) execDDL(ctx context.Context, q queryer, stmt string) error {
+	return d.retryLocked(ctx, ddlObject(stmt), func() error { return d.applyDDL(ctx, q, stmt) })
+}
+
+func (d *DB) applyDDL(ctx context.Context, q queryer, stmt string) error {
 	deadline := time.Now().Add(ddlVisibleTimeout)
 	for conflicts := 0; ; {
-		_, err := q.ExecContext(ctx, stmt)
+		_, err := q.ExecContext(ctx, d.boundedDDL(stmt))
 		if err == nil {
 			return nil
 		}
@@ -967,6 +987,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_schema_state", "unique_rules", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_instances", "origins", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_dualwrite_ids", "old_state", "TEXT NOT NULL DEFAULT ''"},

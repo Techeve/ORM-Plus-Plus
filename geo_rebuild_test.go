@@ -49,8 +49,8 @@ func abbruchBeimKopieren(t *testing.T, _ *DB, store func() Driver) {
 	db.Close()
 }
 
-// abbruchNachWegbenennen stellt den Stand her, den rebuildPartitioned vor der
-// Neuanlage hinterlässt.
+// abbruchNachWegbenennen stellt den Stand her, den frühere Versionen vor der
+// Neuanlage hinterlassen.
 func abbruchNachWegbenennen(t *testing.T, db *DB, _ func() Driver) {
 	fks, err := db.dial.incomingFKs(db.q(), "geo_firma")
 	if err != nil {
@@ -195,35 +195,18 @@ func TestAsideName(t *testing.T) {
 	}
 }
 
-// Entsteht während eines unterbrochenen Umbaus derselbe eindeutige Wert neu,
+// Entsteht zum Rest eines Umbaus früherer Versionen derselbe eindeutige Wert neu,
 // nennt Migrate Tabelle und Spalten, die Alt-Tabelle bleibt stehen. Nach dem
 // Bereinigen läuft der Umbau zu Ende.
 func TestUmbauMeldetDoppelteWerte(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	store := newTestStore(t)
-	alt, ctx := regionTestDB(t, store)
-	if !partitioniert(alt) {
-		t.Skip("braucht Partitionen: SQLite baut nicht um")
-	}
-	for _, name := range []string{"Wert-1", "Wert-2", "Wert-3", "Wert-4"} {
-		if err := Repo[GeoFirma](alt).Insert(ctx, &GeoFirma{Name: name}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	alt.Close()
+	alt, ctx, _ := altRest(t, store)
+	mustExec(t, alt, `INSERT INTO geo_firma (id, name, tenant_id, geo)
+		SELECT 'neu', name, tenant_id, geo FROM geo_firma_vorgeo LIMIT 1`)
 
 	db := umbauDB(t, store)
-	db.copyBatch = 1
-	db.afterCopyBatch = func() error { return errors.New("Abbruch mitten im Kopieren") }
-	if err := db.Migrate(bg); err == nil || !strings.Contains(err.Error(), "Abbruch mitten") {
-		t.Fatalf("Vorlauf: %v", err)
-	}
-	mustExec(t, db, `INSERT INTO geo_firma (id, name, tenant_id, geo)
-		SELECT 'neu', name, tenant_id, geo FROM geo_firma_vorgeo
-		WHERE id NOT IN (SELECT id FROM geo_firma) ORDER BY id DESC LIMIT 1`)
-	db.afterCopyBatch = nil
-
 	err := db.Migrate(bg)
 	if !errors.Is(err, ErrUniqueConflict) {
 		t.Fatalf("Migrate: %v, erwartet ErrUniqueConflict", err)
@@ -233,14 +216,14 @@ func TestUmbauMeldetDoppelteWerte(t *testing.T) {
 			t.Errorf("Meldung ohne %q: %v", teil, err)
 		}
 	}
-	if strings.Contains(err.Error(), "Wert-") {
+	if strings.Contains(err.Error(), "Firma ") {
 		t.Errorf("Meldung enthält einen Wert: %v", err)
 	}
 	mustExec(t, db, `DELETE FROM geo_firma WHERE id = 'neu'`)
 	if err := db.Migrate(bg); err != nil {
 		t.Fatalf("Migrate nach dem Bereinigen: %v", err)
 	}
-	if n, err := Repo[GeoFirma](db).Query(ctx).Count(); err != nil || n != 4 {
-		t.Errorf("Firmen: %d (%v), erwartet 4", n, err)
+	if n, err := Repo[GeoFirma](db).Query(ctx).Count(); err != nil || n != 3 {
+		t.Errorf("Firmen: %d (%v), erwartet 3", n, err)
 	}
 }

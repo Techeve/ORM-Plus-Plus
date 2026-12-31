@@ -80,6 +80,6 @@ func nameTable(ctx context.Context, q queryer, err error) error {
 	}
 	// Ohne Antwort bleibt der Fehler, wie er ist.
 	_ = q.QueryRowContext(ctx, `SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
-		WHERE i.indexrelid = to_regclass(quote_ident(?))`, index).Scan(&pg.TableName)
+		WHERE i.indexrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(?))::pg_catalog.oid`, index).Scan(&pg.TableName)
 	return err
 }

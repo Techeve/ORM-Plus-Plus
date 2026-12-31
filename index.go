@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -35,7 +34,7 @@ func (s indexSpec) catalogCols() []string {
 	return append(slices.Clip(s.cols), "")
 }
 
-func (s indexSpec) createSQL(dial dialect) string { return s.sqlOn(dial, "", strconv.Quote(s.table)) }
+func (s indexSpec) createSQL(dial dialect) string { return s.sqlOn(dial, "", quoteIdent(s.table)) }
 
 // sqlOn: how steht vor dem Namen (CONCURRENTLY), on ist das fertige Ziel.
 func (s indexSpec) sqlOn(dial dialect, how, on string) string {
@@ -51,7 +50,7 @@ func (s indexSpec) sqlOn(dial dialect, how, on string) string {
 		// ASC: steht der Ausdruck vorn, hashte YugabyteDB ihn sonst.
 		keys += dial.prefixKey(s.prefix) + " ASC"
 	}
-	return fmt.Sprintf("CREATE %s %s%q ON %s (%s)", kind, how, s.name, on, keys)
+	return fmt.Sprintf("CREATE %s %s%s ON %s (%s)", kind, how, quoteIdent(s.name), on, keys)
 }
 
 func createIndexSQL(dial dialect, specs []indexSpec) []string {

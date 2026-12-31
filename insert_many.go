@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 )
 
@@ -216,9 +217,14 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 	rows := make([][]any, len(entities))
 	clear(r.refs.pending)
 	clear(r.batch) // frühere Stapel stehen schon in der Tabelle
+	var supplied []string
 	for i, e := range entities {
+		check := r.checksKey(ctx, reflect.ValueOf(e).Elem())
 		vals, err := r.prepareWrite(ctx, e, tenant, geo)
 		if err != nil {
+			return err
+		}
+		if err := r.checkLimits(ctx, reflect.ValueOf(e).Elem(), tenant, r.m.fields, vals, false); err != nil {
 			return err
 		}
 		if err := r.checkUniques(ctx, e, tenant); err != nil {
@@ -226,10 +232,25 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 		}
 		rows[i] = vals
 		pk, _ := rawString(vals[r.m.pkPos])
+		if check {
+			if r.refs.pending[pk] {
+				return r.keyConflict()
+			}
+			supplied = append(supplied, pk)
+		}
 		r.refs.pending[pk] = true
+	}
+	if err := r.keysFree(ctx, supplied...); err != nil {
+		return err
 	}
 	if err := r.refs.check(ctx, r.h, r.m, tenant); err != nil {
 		return err
 	}
-	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.rows, rows), ErrInvalidReference)
+	if err := insertRows(ctx, r.h, r.m.sqlc.rows, rows); err != nil {
+		return constraintErr(err, ErrInvalidReference)
+	}
+	for _, e := range entities {
+		r.startVersion(reflect.ValueOf(e).Elem())
+	}
+	return nil
 }

@@ -410,7 +410,7 @@ func (d *DB) scopeSwap(query string, args []any, geo string, seen []byte) (strin
 // upsertSealed liest, prüft und ändert oder legt an; ein ON CONFLICT DO UPDATE
 // überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts, current die
 // für eine vorhandene Zeile.
-func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
+func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any, check bool) error {
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
 	if !r.h.inTx() {
@@ -419,7 +419,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			row, seen, err := d.readForSwap(ctx, m, pk, tenant)
 			switch {
 			case errors.Is(err, ErrNotFound):
-				done, err = r.insertNew(ctx, r.h, vals)
+				done, err = r.insertIfFree(ctx, r.h, rv, vals, check)
 			case err == nil && seen != nil:
 				done, err = r.rewrite(ctx, r.h, rv, row, tenant, current, seen)
 			}
@@ -444,7 +444,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			if done, err := r.insertNew(ctx, h, vals); done || err != nil {
+			if done, err := r.insertIfFree(ctx, h, rv, vals, check); done || err != nil {
 				return err
 			}
 		}
@@ -453,12 +453,16 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 }
 
 // insertNew legt die Zeile an, wenn kein Unique-Constraint sie belegt.
-func (r *repo[T]) insertNew(ctx context.Context, h Handle, vals []any) (bool, error) {
+func (r *repo[T]) insertNew(ctx context.Context, h Handle, rv reflect.Value, vals []any) (bool, error) {
 	res, err := h.q().ExecContext(ctx, r.m.sqlc.insert+" ON CONFLICT DO NOTHING", vals...)
 	if err != nil {
 		return false, constraintErr(err, ErrInvalidReference)
 	}
 	n, err := res.RowsAffected()
+	if n > 0 {
+		bound := repo[T]{h: h, m: r.m}
+		bound.startVersion(rv)
+	}
 	return n > 0, err
 }
 

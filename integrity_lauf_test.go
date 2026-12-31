@@ -60,7 +60,7 @@ func nachJederAenderung(t *testing.T, db *DB, table, name, when, stmt string) {
 		fmt.Sprintf(`CREATE TRIGGER %s AFTER UPDATE ON %q FOR EACH ROW %s EXECUTE FUNCTION %[1]s_fn()`, name, table, when))
 }
 
-func anzahl(t *testing.T, db *DB, table, cond string) (n int) {
+func anzahlWo(t *testing.T, db *DB, table, cond string) (n int) {
 	t.Helper()
 	mussOk(t, db.q().QueryRowContext(context.Background(),
 		fmt.Sprintf(`SELECT count(*) FROM %q WHERE %s`, table, cond)).Scan(&n))
@@ -73,7 +73,7 @@ func TestSiegelVersiegelnEndetBeiZulauf(t *testing.T) {
 	zulauf(t, db, "buchung")
 	_, err := db.sealTable(frist(t), modelVon[Buchung](db), func(r *sealedRow) bool { return r.invalid == nil })
 	mussOk(t, err)
-	if n := anzahl(t, db, "buchung", "1 = 1"); n != 8 {
+	if n := anzahlWo(t, db, "buchung", "1 = 1"); n != 8 {
 		t.Errorf("%d Zeilen, erwartet 8: nur der Bestand vom Anfang", n)
 	}
 }
@@ -88,7 +88,7 @@ func TestSiegelBindenEndetBeiZulauf(t *testing.T) {
 	zulauf(t, db, "buchung")
 	_, err = db.bindTable(frist(t), modelVon[Buchung](db), 2)
 	mussOk(t, err)
-	if n := anzahl(t, db, "buchung", "1 = 1"); n != 8 {
+	if n := anzahlWo(t, db, "buchung", "1 = 1"); n != 8 {
 		t.Errorf("%d Zeilen, erwartet 8", n)
 	}
 }
@@ -99,7 +99,7 @@ func TestSiegelZeitumstellungEndetBeiZulauf(t *testing.T) {
 	vonHand(t, db, `UPDATE "buchung" SET "wann" = '2026-03-04T05:06:07Z'`)
 	zulauf(t, db, "buchung")
 	mussOk(t, db.fixTimes(frist(t), modelVon[Buchung](db), 2))
-	if n := anzahl(t, db, "buchung", "1 = 1"); n != 8 {
+	if n := anzahlWo(t, db, "buchung", "1 = 1"); n != 8 {
 		t.Errorf("%d Zeilen, erwartet 8", n)
 	}
 }

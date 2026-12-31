@@ -101,7 +101,10 @@ func TestNurFertigesJSONKannSchluesselDoppeltHaben(t *testing.T) {
 	}{
 		{reflect.TypeFor[rund](), false}, {reflect.TypeFor[map[ID]innen](), false}, {reflect.TypeFor[[]innen](), false},
 		{reflect.TypeFor[json.RawMessage](), true}, {reflect.TypeFor[struct{ A []json.RawMessage }](), true},
-		{reflect.TypeFor[map[string]any](), true}, {reflect.TypeFor[*struct{ R *rund; X any }](), true},
+		{reflect.TypeFor[map[string]any](), true}, {reflect.TypeFor[*struct {
+			R *rund
+			X any
+		}](), true},
 	} {
 		if got := mayRepeatMembers(fall.t); got != fall.soll {
 			t.Errorf("%s: %v, erwartet %v", fall.t, got, fall.soll)

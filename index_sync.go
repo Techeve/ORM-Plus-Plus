@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,9 +119,11 @@ func partIndexName(partition string, s indexSpec, have map[string]indexState) st
 
 // indexSync ist der Zustand des Abgleichs einer Instanz.
 type indexSync struct {
-	mu   sync.Mutex // schützt want und err
+	mu   sync.Mutex // schützt want, err und hopeless
 	want []indexSpec
 	err  string
+	// hopeless: Indizes, die an vorhandenen Werten scheitern, je mit Grund.
+	hopeless map[string]string
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -129,7 +132,28 @@ type indexSync struct {
 func (x *indexSync) declare(want []indexSpec) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	x.want, x.err = want, ""
+	x.want, x.err, x.hopeless = want, "", map[string]string{}
+}
+
+// giveUp merkt sich einen Index, den kein neuer Versuch anlegt.
+func (x *indexSync) giveUp(name string, cause error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.hopeless[name] = cause.Error()
+	slog.Warn("orm: Index kann nicht entstehen", "fehler", cause)
+}
+
+// open sind die Indizes aus todo, bei denen sich ein Versuch lohnt.
+func (x *indexSync) open(todo []indexSpec) []indexSpec {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return slices.DeleteFunc(todo, func(s indexSpec) bool { return x.hopeless[s.name] != "" })
+}
+
+func (x *indexSync) setWant(want []indexSpec) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.want = want
 }
 
 func (x *indexSync) note(err error) {
@@ -145,13 +169,20 @@ func (x *indexSync) note(err error) {
 func (x *indexSync) state() ([]indexSpec, string) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.want, x.err
+	msgs := slices.Sorted(maps.Values(x.hopeless))
+	if x.err != "" {
+		msgs = append(msgs, x.err)
+	}
+	return x.want, strings.Join(msgs, "\n")
 }
 
 // wantedIndexes sind die Indizes aller Models samt Event-Log und Archiv.
-func (d *DB) wantedIndexes() ([]indexSpec, error) {
+func (d *DB) wantedIndexes() ([]indexSpec, error) { return d.indexesOf(d.reg.ordered) }
+
+// indexesOf leitet die Indizes aus der tatsächlichen Ablage der Tabellen ab.
+func (d *DB) indexesOf(models []*model) ([]indexSpec, error) {
 	var want []indexSpec
-	for _, m := range d.reg.ordered {
+	for _, m := range models {
 		part, err := d.physicallyPartitioned(m)
 		if err != nil {
 			return nil, err
@@ -174,15 +205,16 @@ func (d *DB) pendingIndexes(q queryer, want []indexSpec) ([]indexSpec, error) {
 	var todo []indexSpec
 	for _, s := range want {
 		s = s.besides(have)
-		if _, rest := have[swapName(s.name)]; rest || !have[s.name].fits(s) {
+		if rest, ok := have[swapName(s.name)]; ok && sameName(rest.table, s.table) || !have[s.name].fits(s) {
 			todo = append(todo, s)
 		}
 	}
 	return newNamesFirst(todo, have), nil
 }
 
-// syncIndexes tauscht, was abweicht. Ein Fehlschlag hält die übrigen nicht auf.
-// Migriert eine neuere Ausgabe, gehören die Indizes ihr.
+// syncIndexes tauscht, was abweicht. Scheitert ein Aufbau, bleiben auf seiner
+// Tabelle die vorhandenen Indizes stehen: Der Ersatz nähme vielleicht den weg,
+// der eine noch fehlende Regel hält. Neue entstehen weiter. Migriert eine neuere Ausgabe, gehören die Indizes ihr.
 func (d *DB) syncIndexes(ctx context.Context, want []indexSpec) error {
 	st, err := d.readSchemaState(ctx)
 	if err != nil || max(st.current, st.target) > d.schemaVersion {
@@ -192,10 +224,20 @@ func (d *DB) syncIndexes(ctx context.Context, want []indexSpec) error {
 	if err != nil {
 		return err
 	}
+	have, err := d.dial.indexes(d.q())
+	if err != nil {
+		return err
+	}
 	var errs []error
-	for _, s := range todo {
-		if err := d.dial.swapIndex(ctx, d, s); err != nil {
-			errs = append(errs, fmt.Errorf("orm: Index %s auf %s: %w", s.name, s.table, constraintErr(err, ErrInvalidReference)))
+	failed := map[string]bool{}
+	for _, s := range d.indexes.open(todo) {
+		if _, replaces := have[s.name]; replaces && failed[s.table] {
+			continue
+		}
+		built, err := d.syncIndex(ctx, s)
+		failed[s.table] = failed[s.table] || !built
+		if err != nil {
+			errs = append(errs, err)
 		}
 		if ctx.Err() != nil {
 			break
@@ -204,12 +246,26 @@ func (d *DB) syncIndexes(ctx context.Context, want []indexSpec) error {
 	return errors.Join(errs...)
 }
 
+// syncIndex baut einen Index. Passen vorhandene Werte nicht hinein, gibt der
+// Abgleich ihn auf, statt die ganze Tabelle immer wieder zu lesen.
+func (d *DB) syncIndex(ctx context.Context, s indexSpec) (built bool, err error) {
+	switch err := d.dial.swapIndex(ctx, d, s); {
+	case err == nil:
+		return true, nil
+	case entryTooLarge(err):
+		d.indexes.giveUp(s.name, d.tooLongValues(ctx, s, err))
+		return false, nil
+	default:
+		return false, fmt.Errorf("orm: Index %s auf %s: %w", s.name, s.table, constraintErr(err, ErrInvalidReference))
+	}
+}
+
 // syncStep versucht einen Abgleich; nur eine Instanz baut zur selben Zeit, und
 // keine, solange eine ältere Ausgabe lebt: YugabyteDB bräche deren Abfragen ab.
 // fertig: nichts ist mehr zu tun.
 func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err error) {
 	todo, err := d.pendingIndexes(d.q(), want)
-	if err != nil || len(todo) == 0 {
+	if todo = d.indexes.open(todo); err != nil || len(todo) == 0 {
 		return err == nil, err
 	}
 	if old, _, err := d.livingInstance(ctx, "format", formatRepeatsRead); err != nil || old != "" {
@@ -227,10 +283,10 @@ func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err e
 
 // syncUntilDone wartet nach jedem Fehlschlag länger: ein Aufbau, der an Dubletten
 // scheitert, liest jedes Mal die ganze Tabelle.
-func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
+func (d *DB) syncUntilDone(ctx context.Context, models []*model) {
 	pause := d.indexRetry
 	for {
-		done, err := d.syncStep(ctx, want)
+		done, err := d.syncDeclared(ctx, models)
 		if ctx.Err() != nil {
 			return
 		}
@@ -251,10 +307,20 @@ func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
 	}
 }
 
+// syncDeclared leitet das Soll je Versuch neu ab: Ein Umbau kann die Tabellen
+// inzwischen anders abgelegt haben.
+func (d *DB) syncDeclared(ctx context.Context, models []*model) (bool, error) {
+	want, err := d.indexesOf(models)
+	if err != nil {
+		return false, err
+	}
+	d.indexes.setWant(want)
+	return d.syncStep(ctx, want)
+}
+
 // startIndexSync steht am Ende von Migrate. SQLite gleicht sofort ab, die
 // Server-Backends im Hintergrund.
 func (d *DB) startIndexSync(ctx context.Context) error {
-	// Vor der Goroutine gesammelt: danach werden die Models nicht mehr gelesen.
 	want, err := d.wantedIndexes()
 	if err != nil {
 		return err
@@ -267,7 +333,8 @@ func (d *DB) startIndexSync(ctx context.Context) error {
 	// Eigener Context: der von Migrate endet mit dem Aufruf.
 	bg, cancel := context.WithCancel(context.Background())
 	d.indexes.cancel = cancel
-	d.indexes.wg.Go(func() { d.syncUntilDone(bg, want) })
+	models := slices.Clone(d.reg.ordered) // eine Kopie: Register darf weiterlaufen
+	d.indexes.wg.Go(func() { d.syncUntilDone(bg, models) })
 	return nil
 }
 

@@ -41,7 +41,7 @@ func TestSiegelUpdateSetLiestStapelweise(t *testing.T) {
 	verfaelscheBeim(t, db, "mitarbeiter", alle[0].ID, alle[len(alle)-1].ID)
 	_, err := Query[Mitarbeiter](db, ctx).UpdateSet(Set("Name", "neu"))
 	mussIntegritaet(t, "UpdateSet", err)
-	if n := anzahl(t, db, "mitarbeiter", `name = 'neu'`); n != 0 {
+	if n := anzahlWo(t, db, "mitarbeiter", `name = 'neu'`); n != 0 {
 		t.Errorf("%d Zeilen geändert, erwartet keine", n)
 	}
 }
@@ -53,7 +53,7 @@ func TestSiegelSetNullLiestStapelweise(t *testing.T) {
 	verfaelscheBeim(t, db, "mitarbeiter", alle[0].ID, alle[len(alle)-1].ID)
 	err := Repo[Abteilung](db).Delete(ctx, abteilung.ID)
 	mussIntegritaet(t, "Delete", err)
-	if n := anzahl(t, db, "mitarbeiter", "abteilung IS NULL"); n != 0 {
+	if n := anzahlWo(t, db, "mitarbeiter", "abteilung IS NULL"); n != 0 {
 		t.Errorf("%d Verweise geleert, erwartet keine", n)
 	}
 }
@@ -72,7 +72,7 @@ func TestSiegelStapelTreffenJedeZeile(t *testing.T) {
 			t.Fatalf("UpdateSet: %d %v", n, err)
 		}
 		mussOk(t, Repo[Abteilung](db).Delete(ctx, abteilung.ID))
-		if rest := anzahl(t, db, "mitarbeiter", "abteilung IS NOT NULL"); rest != 0 {
+		if rest := anzahlWo(t, db, "mitarbeiter", "abteilung IS NOT NULL"); rest != 0 {
 			t.Errorf("%d Verweise stehen noch", rest)
 		}
 		ohneFunde(t, db)
