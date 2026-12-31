@@ -531,7 +531,7 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
-		if err := checkJSON("Event "+decl.name, data); err != nil {
+		if err := checkJSON("Event "+decl.name, data, v.Type()); err != nil {
 			return nil, err
 		}
 		// Apply bekommt, was auch das Falten später liest.

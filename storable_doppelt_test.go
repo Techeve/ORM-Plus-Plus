@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
+	"time"
 )
 
 // JSON mit doppelten Schlüsseln nimmt kein Schreibweg an; schon Gespeichertes bleibt nutzbar.
@@ -80,4 +82,29 @@ func TestAlterPayloadMitDoppeltenSchluesselnBleibtFaltbar(t *testing.T) {
 	_, err = geladen.Append(ctx, Gesammelt{})
 	mussOk(t, err)
 	mussOk(t, RebuildProjection[Sammlung](ctx, db))
+}
+
+func TestNurFertigesJSONKannSchluesselDoppeltHaben(t *testing.T) {
+	t.Parallel()
+	type innen struct {
+		Am   time.Time
+		Wer  ID
+		Text map[string][]string
+	}
+	type rund struct {
+		N *rund
+		I innen
+	}
+	for _, fall := range []struct {
+		t    reflect.Type
+		soll bool
+	}{
+		{reflect.TypeFor[rund](), false}, {reflect.TypeFor[map[ID]innen](), false}, {reflect.TypeFor[[]innen](), false},
+		{reflect.TypeFor[json.RawMessage](), true}, {reflect.TypeFor[struct{ A []json.RawMessage }](), true},
+		{reflect.TypeFor[map[string]any](), true}, {reflect.TypeFor[*struct{ R *rund; X any }](), true},
+	} {
+		if got := mayRepeatMembers(fall.t); got != fall.soll {
+			t.Errorf("%s: %v, erwartet %v", fall.t, got, fall.soll)
+		}
+	}
 }

@@ -2,9 +2,13 @@ package orm
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -20,12 +24,52 @@ func textProblem(s string) string {
 }
 
 // checkJSON prüft neues JSON der Anwendung, ehe es in ein json-Feld oder den
-// Ereignis-Log geht.
-func checkJSON(name string, data []byte) error {
-	if err := checkEncodable(name, data); err != nil {
+// Ereignis-Log geht. t ist der Go-Typ, aus dem es entstand.
+func checkJSON(name string, data []byte, t reflect.Type) error {
+	if err := checkEncodable(name, data); err != nil || !mayRepeatMembers(t) {
 		return err
 	}
 	return checkMembers(name, data)
+}
+
+var repeatsMembers sync.Map // reflect.Type → bool
+
+// mayRepeatMembers: encoding/json schreibt keinen Schlüssel doppelt. Das kann nur
+// fertiges JSON darin, also ein eigener Marshaler oder ein Interface.
+func mayRepeatMembers(t reflect.Type) bool {
+	if known, ok := repeatsMembers.Load(t); ok {
+		return known.(bool)
+	}
+	found := holdsRawJSON(t, map[reflect.Type]bool{})
+	repeatsMembers.Store(t, found)
+	return found
+}
+
+func holdsRawJSON(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] || t == reflect.TypeFor[time.Time]() || t == reflect.TypeFor[ID]() {
+		return false
+	}
+	seen[t] = true
+	if marshaler := reflect.TypeFor[json.Marshaler](); t.Implements(marshaler) || reflect.PointerTo(t).Implements(marshaler) {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Map:
+		// Zwei Schlüssel mit eigener Textform können denselben Text ergeben.
+		return t.Key() != reflect.TypeFor[ID]() && t.Key().Implements(reflect.TypeFor[encoding.TextMarshaler]()) ||
+			holdsRawJSON(t.Elem(), seen)
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return holdsRawJSON(t.Elem(), seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if holdsRawJSON(t.Field(i).Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkMembers lehnt doppelte Schlüssel ab: Welcher gilt, ist offen, und eine

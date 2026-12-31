@@ -70,7 +70,7 @@ const maxJSONDepth = 1000
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
 func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
-		return encodeJSON(f, v, checkJSON)
+		return encodeJSON(f, v, func(name string, data []byte) error { return checkJSON(name, data, f.goType) })
 	}
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
