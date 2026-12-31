@@ -196,7 +196,7 @@ func (d *DB) pendingIndexes(q queryer, want []indexSpec) ([]indexSpec, error) {
 	var todo []indexSpec
 	for _, s := range want {
 		s = s.besides(have)
-		if _, rest := have[swapName(s.name)]; rest || !have[s.name].fits(s) {
+		if rest, ok := have[swapName(s.name)]; ok && sameName(rest.table, s.table) || !have[s.name].fits(s) {
 			todo = append(todo, s)
 		}
 	}

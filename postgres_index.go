@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -107,7 +106,7 @@ func (p pgDialect) swapOn(ctx context.Context, q queryer, s indexSpec) error {
 	s.table = clipName(s.table, pgMaxName)
 	s = s.besides(have)
 	if have[s.name].fits(s) {
-		return p.dropRests(ctx, q, s.name, "")
+		return p.dropRests(ctx, q, s, "")
 	}
 	tmp := s
 	tmp.name = swapName(s.name)
@@ -115,12 +114,12 @@ func (p pgDialect) swapOn(ctx context.Context, q queryer, s indexSpec) error {
 	if ready {
 		keep = tmp.name
 	}
-	if err := p.dropRests(ctx, q, s.name, keep); err != nil {
+	if err := p.dropRests(ctx, q, s, keep); err != nil {
 		return err
 	}
 	if !ready {
 		if err := p.buildIndex(ctx, q, s); err != nil {
-			_ = p.dropRests(ctx, q, s.name, "") // nach Möglichkeit; sonst räumt der nächste Lauf
+			_ = p.dropRests(ctx, q, s, "") // nach Möglichkeit; sonst räumt der nächste Lauf
 			return err
 		}
 	}
@@ -139,25 +138,45 @@ func (p pgDialect) expectIndex(q queryer, s indexSpec) error {
 }
 
 // dropRests räumt weg, was ein abgebrochener Tausch liegen ließ: den
-// Zwischenindex samt seinen Teilen und Teile, die an keinem Index hängen.
-func (p pgDialect) dropRests(ctx context.Context, q queryer, name, keep string) error {
+// Zwischenindex samt seinen Teilen und Teile, die an keinem Index hängen. Nur auf
+// der Tabelle von s und ihren Partitionen: fremde Indizes bleiben stehen.
+func (p pgDialect) dropRests(ctx context.Context, q queryer, s indexSpec, keep string) error {
 	have, err := p.indexes(q)
 	if err != nil {
 		return err
 	}
 	var rests []string
 	for n, st := range have {
-		if n != keep && !st.attached && strings.HasSuffix(n, "_"+indexHash(name)) {
+		if n != keep && !st.attached && strings.HasSuffix(n, "_"+indexHash(s.name)) {
 			rests = append(rests, n)
 		}
 	}
+	if len(rests) == 0 {
+		return nil
+	}
+	parts, err := partitionNames(q, s.table)
+	if err != nil {
+		return err
+	}
 	slices.Sort(rests)
 	for _, n := range rests {
-		if err := lockedDDL(ctx, q, fmt.Sprintf(`DROP INDEX IF EXISTS %q`, n)); err != nil {
+		if table := have[n].table; !sameName(table, s.table) && !slices.Contains(parts, table) {
+			continue
+		}
+		if err := lockedDDL(ctx, q, "DROP INDEX IF EXISTS "+quoteIdent(n)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func partitionNames(q queryer, table string) ([]string, error) {
+	return queryStrings(bgCtx(), q, `
+		SELECT c.relname FROM pg_inherits h
+		JOIN pg_class c ON c.oid = h.inhrelid
+		JOIN pg_class t ON t.oid = h.inhparent
+		WHERE t.relname = ? AND t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid`,
+		[]any{table})
 }
 
 // lockedDDL wartet auf seine Sperre nur kurz: eine wartende Sperre hielte auch
@@ -188,7 +207,7 @@ func (p pgDialect) buildIndex(ctx context.Context, q queryer, s indexSpec) error
 		err = p.buildPartitioned(ctx, q, s)
 	} else {
 		// CONCURRENTLY muss allein in seinem Aufruf stehen.
-		err = execOn(ctx, q, tmp.sqlOn(p, "CONCURRENTLY ", strconv.Quote(tmp.table)))
+		err = execOn(ctx, q, tmp.sqlOn(p, "CONCURRENTLY ", quoteIdent(tmp.table)))
 	}
 	if err != nil {
 		return err
@@ -201,7 +220,7 @@ func (p pgDialect) buildIndex(ctx context.Context, q queryer, s indexSpec) error
 func (p pgDialect) buildPartitioned(ctx context.Context, q queryer, s indexSpec) error {
 	tmp := s
 	tmp.name = swapName(s.name)
-	if err := lockedDDL(ctx, q, tmp.sqlOn(p, "", "ONLY "+strconv.Quote(tmp.table))); err != nil {
+	if err := lockedDDL(ctx, q, tmp.sqlOn(p, "", "ONLY "+quoteIdent(tmp.table))); err != nil {
 		return err
 	}
 	parts, err := partitionsWithout(q, tmp.table, tmp.name)
@@ -215,14 +234,14 @@ func (p pgDialect) buildPartitioned(ctx context.Context, q queryer, s indexSpec)
 	for _, part := range parts {
 		child := tmp
 		child.name = partIndexName(part.table, s, have)
-		stmt := child.sqlOn(p, "CONCURRENTLY ", strconv.Quote(part.table))
+		stmt := child.sqlOn(p, "CONCURRENTLY ", quoteIdent(part.table))
 		if part.tablespace != "" {
-			stmt += " TABLESPACE " + strconv.Quote(part.tablespace)
+			stmt += " TABLESPACE " + quoteIdent(part.tablespace)
 		}
 		if err := execOn(ctx, q, stmt); err != nil {
 			return err
 		}
-		if err := lockedDDL(ctx, q, fmt.Sprintf(`ALTER INDEX %q ATTACH PARTITION %q`, tmp.name, child.name)); err != nil {
+		if err := lockedDDL(ctx, q, "ALTER INDEX "+quoteIdent(tmp.name)+" ATTACH PARTITION "+quoteIdent(child.name)); err != nil {
 			return err
 		}
 	}
@@ -259,12 +278,12 @@ func (p pgDialect) takeName(ctx context.Context, q queryer, tmp string, s indexS
 		return err
 	}
 	if p.n == "postgres" && kind != 'p' {
-		err = execOn(ctx, q, fmt.Sprintf(`DROP INDEX CONCURRENTLY IF EXISTS %q`, s.name))
+		err = execOn(ctx, q, "DROP INDEX CONCURRENTLY IF EXISTS "+quoteIdent(s.name))
 	} else {
-		err = lockedDDL(ctx, q, fmt.Sprintf(`DROP INDEX IF EXISTS %q`, s.name))
+		err = lockedDDL(ctx, q, "DROP INDEX IF EXISTS "+quoteIdent(s.name))
 	}
 	if err != nil {
 		return err
 	}
-	return lockedDDL(ctx, q, fmt.Sprintf(`ALTER INDEX %q RENAME TO %q`, tmp, s.name))
+	return lockedDDL(ctx, q, "ALTER INDEX "+quoteIdent(tmp)+" RENAME TO "+quoteIdent(s.name))
 }
