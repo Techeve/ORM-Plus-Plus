@@ -286,6 +286,7 @@ type oldRow struct {
 	pk     string
 	tenant string
 	geo    string
+	digest []byte // Stand der Zeile, für die Herkunft
 }
 
 // rawScopedCell liefert die Stelle einer Zeile, wenn tenant_id hinter den
@@ -354,6 +355,7 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 			i++
 		}
 		r.geo, _ = rawString(raws[i])
+		r.digest = oldDigest(m, rv, raws, r.tenant, r.geo)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -368,6 +370,13 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 	}
 	if p.state == "done" {
 		return nil
+	}
+	if err := d.markOrigins(ctx, cr, p); err != nil {
+		return err
+	}
+	complete, err := d.keepsOrigins(ctx, cr)
+	if err != nil {
+		return err
 	}
 	last, done := p.lastKey, p.rowsDone
 	var after *rowKey
@@ -386,7 +395,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		started := time.Now()
 		err = d.Tx(ctx, func(tx Tx) error {
-			if err := d.backfillRows(ctx, tx, cr, batch); err != nil {
+			if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
 				return err
 			}
 			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
@@ -403,19 +412,24 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 }
 
 // backfillRows rechnet den Stapel um, prüft die Verweise und schreibt dann.
-func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch []oldRow) error {
+func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch []oldRow, complete bool) error {
 	ids := make([]string, len(batch))
 	for i, r := range batch {
 		ids[i] = r.pk
 	}
-	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, ids)
+	origins, err := loadOrigins(ctx, tx.q(), cr.oldM.table, ids)
 	if err != nil {
 		return err
 	}
 	rows := make([]*newRow, len(batch))
 	for i, r := range batch {
-		if rows[i], err = convertRow(ctx, cr, r, known); err != nil {
+		if rows[i], err = d.convertKnown(ctx, cr, r, origins, complete); err != nil {
 			return rowError(cr.oldM, r.pk, err)
+		}
+	}
+	if complete {
+		if err := d.checkTaken(ctx, tx.q(), cr, rows, origins); err != nil {
+			return err
 		}
 	}
 	if bad, err := d.checkRefs(ctx, tx, cr.newM, rows); err != nil {

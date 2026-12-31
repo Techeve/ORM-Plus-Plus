@@ -69,8 +69,8 @@ const (
 func (d *DB) registerInstance(ctx context.Context) error {
 	now := nowUTC().Format(timeFormat)
 	_, err := d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO ormpp_instances (instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format, origins)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 		ON CONFLICT (instance_id) DO UPDATE SET
 			schema_version = excluded.schema_version,
 			app_version = excluded.app_version,
@@ -103,7 +103,7 @@ func (d *DB) startHeartbeat() {
 // Format an die anderen an.
 func (d *DB) heartbeat(ctx context.Context) error {
 	// Scheitert das, bleibt das Lebenszeichen trotzdem.
-	followUp := d.followFormat(ctx)
+	followUp := errors.Join(d.followFormat(ctx), d.followOrigins(ctx))
 	res, err := d.q().ExecContext(ctx,
 		`UPDATE ormpp_instances SET last_heartbeat = ?, format = ? WHERE instance_id = ?`,
 		nowUTC().Format(timeFormat), d.format.Load(), d.instanceID.String())

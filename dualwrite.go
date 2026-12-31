@@ -108,7 +108,7 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 		return nil
 	}
 	blocked := blockedRows{}
-	backfilled, err := d.backfilledTables(ctx, active)
+	states, err := d.stepStates(ctx, active)
 	if err != nil {
 		return err
 	}
@@ -123,7 +123,7 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 			if blocked.holds(e) {
 				continue
 			}
-			if err := d.drainEntry(ctx, active[e.tbl], e, backfilled[e.tbl], blocked); err != nil {
+			if err := d.drainEntry(ctx, active[e.tbl], e, states[e.tbl], blocked); err != nil {
 				return err
 			}
 		}
@@ -131,21 +131,35 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 	return nil
 }
 
-func (d *DB) backfilledTables(ctx context.Context, active map[string]*compiledReplace) (map[string]bool, error) {
-	done := map[string]bool{}
+// stepState ist, was der Nachlauf über den Schritt einer Alt-Tabelle weiß.
+type stepState struct {
+	backfilled bool // fehlt eine geänderte Zeile, hat die neue Generation sie gelöscht
+	complete   bool // jede übertragene Zeile hat einen Eintrag ihrer Herkunft
+}
+
+func (d *DB) stepStates(ctx context.Context, active map[string]*compiledReplace) (map[string]stepState, error) {
+	// Vor dem Anwenden, nicht erst beim nächsten Herzschlag.
+	if err := d.followOrigins(ctx); err != nil {
+		return nil, err
+	}
+	states := map[string]stepState{}
 	for tbl, cr := range active {
 		p, err := d.readProgress(ctx, cr.version, cr.name)
 		if err != nil {
 			return nil, err
 		}
-		done[tbl] = p.state == "done"
+		complete, err := d.keepsOrigins(ctx, cr)
+		if err != nil {
+			return nil, err
+		}
+		states[tbl] = stepState{backfilled: p.state == "done", complete: complete}
 	}
-	return done, nil
+	return states, nil
 }
 
 // drainEntry stellt einen Eintrag zurück, der an seinen Daten scheitert.
-func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool, blocked blockedRows) error {
-	err := d.applyEntry(ctx, cr, e, backfilled)
+func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, st stepState, blocked blockedRows) error {
+	err := d.applyEntry(ctx, cr, e, st)
 	if err == nil || !isDataError(ctx, err) {
 		return err
 	}
@@ -189,13 +203,13 @@ func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, 
 }
 
 // applyEntry wendet einen Eintrag in einer Transaktion an.
-func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool) error {
+func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry, st stepState) error {
 	return d.Tx(ctx, func(tx Tx) error {
 		claimed := e
 		if ok, err := claimEntry(ctx, tx.q(), &claimed); err != nil || !ok {
 			return err
 		}
-		return d.replay(ctx, tx, cr, claimed, backfilled)
+		return d.replay(ctx, tx, cr, claimed, st)
 	})
 }
 

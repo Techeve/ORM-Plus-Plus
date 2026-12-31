@@ -11,14 +11,13 @@ import (
 // "delete" oder von älteren Triggern "upsert". Diese nennen weder Tenant noch
 // Region, die Region eines Eintrags ist die vor der Änderung.
 
-// replay bringt die neue Tabelle auf den Stand der Alt-Zeile. backfilled: fehlt
-// eine geänderte Zeile dort, hat die neue Generation sie gelöscht.
-func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, backfilled bool) error {
+// replay bringt die neue Tabelle auf den Stand der Alt-Zeile.
+func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, st stepState) error {
 	rows, err := d.sourceRows(ctx, tx, cr.oldM, e)
 	if err != nil {
 		return err
 	}
-	known, err := mappedIDs(ctx, tx.q(), cr.oldM.table, []string{e.pk})
+	origins, err := loadOrigins(ctx, tx.q(), cr.oldM.table, []string{e.pk})
 	if err != nil {
 		return err
 	}
@@ -26,7 +25,7 @@ func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntr
 		if e.op != "delete" {
 			return nil // der Löschung folgt ein eigener Eintrag
 		}
-		return d.replayDelete(ctx, tx, cr, e, known)
+		return d.replayDelete(ctx, tx, cr, e, origins, st)
 	}
 	// Die Alt-Zeile gibt es noch: Gelöscht wurde sie nur aus ihrer Region.
 	if e.op == "delete" && e.geo != "" && rows[0].geo != e.geo {
@@ -34,9 +33,8 @@ func (d *DB) replay(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntr
 			return err
 		}
 	}
-	create := e.op == "insert" || e.op == "upsert" || e.op == "update" && !backfilled
 	for _, r := range rows {
-		if err := d.replayRow(ctx, tx, cr, e, r, known, create); err != nil {
+		if err := d.replayRow(ctx, tx, cr, e, r, origins, st); err != nil {
 			return rowError(cr.oldM, r.pk, err)
 		}
 	}
@@ -121,10 +119,17 @@ func (d *DB) targetRows(ctx context.Context, tx Tx, m *model, pk, tenant, geo st
 	})
 }
 
-// replayRow überträgt eine Alt-Zeile; create erlaubt, sie anzulegen.
+// replayRow überträgt eine Alt-Zeile, wenn sich an ihr etwas geändert hat.
 func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, r oldRow,
-	known map[oldKey]string, create bool) error {
-	n, err := convertRow(ctx, cr, r, known)
+	origins map[oldKey]origin, st stepState) error {
+	o, known := origins[r.key()]
+	if known {
+		key, err := d.checkOrigin(cr.oldM.table, r.key(), o, st.complete)
+		if err != nil || o.state != "" && o.state == fingerprint(key, r.digest) {
+			return err
+		}
+	}
+	n, err := convertRow(ctx, cr, r, o.newID)
 	if err != nil {
 		return err
 	}
@@ -137,7 +142,12 @@ func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueE
 	if err != nil {
 		return err
 	}
-	if len(targets) != 1 && !create {
+	switch {
+	case known && len(targets) == 0: // schon übertragen und dort gelöscht
+		return forgetRecreated(ctx, tx.q(), cr.oldM.table, e, r)
+	case !known && st.complete && len(targets) > 0:
+		return notFromRow(m, n.id(m))
+	case len(targets) != 1 && !e.creates(st):
 		return nil
 	}
 	if _, err := d.checkRefs(ctx, tx, m, []*newRow{n}); err != nil {
@@ -146,9 +156,34 @@ func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueE
 	if len(targets) != 1 {
 		return d.writeRow(ctx, tx.q(), cr, n, nil)
 	}
-	at := targets[0]
+	return d.overwriteRow(ctx, tx, cr, e, n, targets[0])
+}
+
+// creates: Darf dieser Eintrag eine Zeile anlegen, die noch keine Herkunft hat?
+func (e queueEntry) creates(st stepState) bool {
+	return e.op == "insert" || e.op == "upsert" || e.op == "update" && !st.backfilled
+}
+
+// forgetRecreated: Hat die alte Generation die ID gelöscht und neu angelegt, legt der
+// folgende Eintrag die neue Zeile an.
+func forgetRecreated(ctx context.Context, q queryer, table string, e queueEntry, r oldRow) error {
+	if e.op != "delete" || e.geo != "" && e.geo != r.geo {
+		return nil
+	}
+	// Ein Anlegen in einer anderen Region heißt: Die Zeile ist nur umgezogen.
+	var moved int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM ormpp_dualwrite_queue
+		WHERE tbl = ? AND pk = ? AND tenant_id = ? AND op = 'insert' AND geo <> ?`,
+		e.tbl, e.pk, e.tenant, r.geo).Scan(&moved); err != nil || moved > 0 {
+		return err
+	}
+	return forgetID(ctx, q, table, r.key())
+}
+
+func (d *DB) overwriteRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, n *newRow, at targetRow) error {
+	m := cr.newM
 	// Hat die alte Generation sie nicht verlegt, bleibt sie, wo die neue sie hat.
-	if e.geo == r.geo {
+	if e.geo == n.source.geo {
 		n.geo = at.geo
 	}
 	if err := d.writeRow(ctx, tx.q(), cr, n, &at.version); err != nil {
@@ -168,25 +203,42 @@ func (d *DB) deleteMoved(ctx context.Context, tx Tx, m *model, pk string, at tar
 	return err
 }
 
-// deletedKey ergänzt den Tenant, den ältere Einträge nicht nennen, und liefert
-// die ID, unter der die Zeile in der neuen Tabelle steht.
-func deletedKey(known map[oldKey]string, e queueEntry) (oldKey, string, error) {
-	key := oldKey{e.tenant, e.pk}
-	if e.tenant == "" && len(known) > 1 {
-		return key, "", badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen"))
+var errAmbiguousDelete = errors.New("orm: Löschung ohne Tenant ist nicht eindeutig")
+
+// deletedRow bestimmt, wessen Zeile gelöscht wurde. Ältere Einträge nennen keinen Tenant,
+// dann muss die Herkunft ihn eindeutig nennen. known: Es gibt einen Eintrag dazu.
+func (d *DB) deletedRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry,
+	origins map[oldKey]origin) (key oldKey, known bool, err error) {
+	key = oldKey{e.tenant, e.pk}
+	if e.tenant != "" || !cr.oldM.tenanted() {
+		_, known = origins[key]
+		return key, known, nil
 	}
-	for k, id := range known {
-		if e.tenant == "" || k == key {
-			return k, id, nil
-		}
+	for k := range origins {
+		key, known = k, true
 	}
-	return key, e.pk, nil
+	if len(origins) == 1 {
+		return key, known, nil
+	}
+	// Ohne jedes Ziel dieser ID steht auch nichts auf dem Spiel.
+	targets, err := d.targetRows(ctx, tx, cr.newM, e.pk, "", e.geo)
+	if err == nil && (len(origins) > 1 || len(targets) > 0) {
+		err = badRow(errAmbiguousDelete)
+	}
+	return oldKey{"", e.pk}, false, err
 }
 
 // replayDelete zieht ein Löschen im eigenen Tenant und in der eigenen Region nach.
-func (d *DB) replayDelete(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, known map[oldKey]string) error {
-	key, id, err := deletedKey(known, e)
-	if err == nil {
+func (d *DB) replayDelete(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry,
+	origins map[oldKey]origin, st stepState) error {
+	key, known, err := d.deletedRow(ctx, tx, cr, e, origins)
+	id := e.pk
+	if err == nil && known {
+		id = origins[key].newID
+		_, err = d.checkOrigin(cr.oldM.table, key, origins[key], st.complete)
+	}
+	// Ohne Herkunft kam die Zeile nie hinüber: Ein Ziel gleicher ID gehört nicht zu ihr.
+	if err == nil && (known || !st.complete) {
 		err = d.deleteTarget(ctx, tx, cr.newM, id, key.tenant, e.geo)
 	}
 	if err != nil {
@@ -204,7 +256,7 @@ func (d *DB) deleteTarget(ctx context.Context, tx Tx, m *model, id, owner, geo s
 		if geo != "" {
 			return nil // keine davon liegt in der Region der gelöschten Zeile
 		}
-		return badRow(errors.New("orm: Löschung ohne Tenant trifft mehrere Zeilen"))
+		return badRow(errAmbiguousDelete)
 	}
 	var tenant ID
 	if m.tenanted() {
