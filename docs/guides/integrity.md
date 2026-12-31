@@ -43,13 +43,16 @@ prüfen, dann noch einmal `orm.SealOnly()` eintragen, den Schlüssel wechseln,
 |---|---|
 | Feld geändert, Zeile eingefügt oder kopiert | ja |
 | Zeile einem anderen Tenant zugeordnet | ja |
-| Wert anders abgelegt (binär statt Text, Zeit anders geschrieben) | ja |
+| Wert anders abgelegt (binär statt Text, Zeit anders geschrieben, `'null'` statt `NULL`, `1.0` in einem Ganzzahlfeld) | ja |
 | Prüfwert gelöscht oder aus einer anderen Zeile übernommen | ja |
 | Zeile in eine andere Region kopiert (nur mit Topologie) | nur bei `Get`, beim Schreiben und mit `VerifyIntegrity` |
 | Zeile gelöscht | nein |
 | Älterer, echter Stand derselben Zeile zurückgespielt | nein |
 | Region geändert (`geo`) | nein |
 | Eingriff mit Kenntnis des Schlüssels | nein |
+
+Gleichwertig sind `NULL` und leer bei einem unverschlüsselten `*[]byte`, `null`
+bei Map, Slice und Interface sowie `5` und `5.0` in float- und `any`-Feldern.
 
 `Get`, `First`, `All`, `Iter` und der Tenant-Export prüfen jede gelesene Zeile.
 `Count` und `Exists` lesen keine Zeilen und prüfen nichts: Rechte nie allein auf
@@ -79,6 +82,11 @@ gibt, haben die alten Zeilen noch keinen Prüfwert:
 `SealExisting` erklärt den Inhalt der Tabelle für echt, so wie er in diesem
 Moment ist. Deshalb ruft ORM++ es nie von selbst auf. Wer Schritt 3 auslässt,
 bekommt beim nächsten `Migrate` einen Fehler, bevor sich etwas ändert.
+
+Zeilen, die nicht so abgelegt sind, wie ORM++ schreibt, lassen sich nicht
+versiegeln. Alle anderen bekommen ihren Prüfwert, `SealExisting` meldet
+`ErrIntegrity` mit der Anzahl und bis zu 20 Zeilen. Diese Zeilen berichtigen und
+`SealExisting` noch einmal aufrufen.
 
 ## Felder ergänzen und entfernen
 
