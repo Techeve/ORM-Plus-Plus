@@ -48,7 +48,8 @@ db.StartWorkers(ctx)        // trivial: one region, one process
 
 **N identical app instances (Postgres/Yugabyte):** identical code — each
 instance calls `Migrate` (only the lease winner works) and `StartWorkers`
-(leases distribute the work). No special case.
+(leases distribute the work). No special case. While a table is being
+[rebuilt](/en/guides/geo/#rebuilding-a-table), the others wait in `Migrate`.
 
 **Dedicated worker processes:** same binary, the instance only serves
 background work:
