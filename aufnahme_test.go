@@ -49,24 +49,35 @@ func erwarteInNa(t *testing.T, db *DB, erwartet ...string) {
 	}
 }
 
-// Während die Partition entsteht, schreiben andere Instanzen weiter in die
-// DEFAULT-Partition: Nichts davon geht verloren.
+// Während die Partition entsteht, wollen andere Instanzen weiter schreiben: Sie
+// kommen danach zum Zug, und nichts davon geht verloren.
 func TestRegionsaufnahmeBehaeltNebenherGeschriebenes(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	alt := notizenInDefault(t, store, "frueh", "spaet")
 	mustExec(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'frueh'`)
 
-	geschrieben := false
+	var geschrieben chan error
+	fertig := make(chan struct{})
 	neu := aufnehmen(t, store, func() {
-		if !geschrieben {
-			geschrieben = true
-			mustExec(t, alt, `UPDATE note SET geo = 'na' WHERE text = 'spaet'`)
+		if geschrieben != nil {
+			return
 		}
+		geschrieben = make(chan error, 1)
+		versucht := make(chan struct{})
+		go func() {
+			geschrieben <- bisDurch(t, alt, fertig, versucht, func() error {
+				_, err := alt.q().ExecContext(context.Background(), `UPDATE note SET geo = 'na' WHERE text = 'spaet'`)
+				return err
+			})
+		}()
+		wartetAufSperre(alt, versucht)
 	})
-	if !geschrieben {
+	close(fertig)
+	if geschrieben == nil {
 		t.Fatal("Vorlauf: während der Aufnahme wurde nichts geschrieben")
 	}
+	mussOk(t, <-geschrieben)
 	erwarteInNa(t, neu, "frueh", "spaet")
 }
 
@@ -111,8 +122,9 @@ func TestRegionsaufnahmeBehaeltAbweichendeEreignisse(t *testing.T) {
 		t.Fatalf("Migrate: %v, erwartet Hinweis auf %s", err, part)
 	}
 	var n int
-	if err := alt.q().QueryRowContext(context.Background(), fmt.Sprintf(
-		`SELECT COUNT(*) FROM %q WHERE aggregate_seq = 1`, part)).Scan(&n); err != nil || n != 2 {
+	if err := alt.q().QueryRowContext(context.Background(), fmt.Sprintf(`SELECT COUNT(DISTINCT event_id) FROM (
+		SELECT event_id, aggregate_seq FROM %q UNION ALL SELECT event_id, aggregate_seq FROM ticket_events) e
+		WHERE aggregate_seq = 1`, part)).Scan(&n); err != nil || n != 2 {
 		t.Errorf("Ereignisse Nummer 1: %d (%v), erwartet 2", n, err)
 	}
 }
