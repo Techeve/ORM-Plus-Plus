@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -194,10 +195,10 @@ func matchSQL(col, cmp string, values []any) string {
 // lookupProbe sind die in einer Abfrage gesuchten Werte eines Suchfelds.
 type lookupProbe struct {
 	f    *field
-	want map[string]string // Index-Wert → normalisierter Suchwert
+	want map[string]bool // gesuchte Index-Werte
 }
 
-// lookupProbes sammelt die gesuchten Werte aller Bedingungen, gleich wie sie verknüpft sind.
+// lookupProbes sammelt die gesuchten Felder und Werte aller Bedingungen, gleich wie sie verknüpft sind.
 func lookupProbes(d *DB, m *model, cell cellRef, conds []Cond) ([]*lookupProbe, error) {
 	var probes []*lookupProbe
 	var walk func(c Cond) error
@@ -208,16 +209,19 @@ func lookupProbes(d *DB, m *model, cell cellRef, conds []Cond) ([]*lookupProbe, 
 			}
 		}
 		f := m.fieldByName(c.field)
-		if f == nil || !f.lookup || c.op != "cmp" && c.op != "in" {
+		if f == nil || !f.lookup {
 			return nil
 		}
 		at := slices.IndexFunc(probes, func(p *lookupProbe) bool { return p.f == f })
 		if at < 0 {
-			at, probes = len(probes), append(probes, &lookupProbe{f: f, want: map[string]string{}})
+			at, probes = len(probes), append(probes, &lookupProbe{f: f, want: map[string]bool{}})
 		}
 		values := c.values
-		if c.op == "cmp" {
+		switch c.op {
+		case "cmp":
 			values = []any{c.value}
+		case "null", "notnull":
+			values = nil
 		}
 		return probes[at].add(d, m, cell, values)
 	}
@@ -237,29 +241,83 @@ func (p *lookupProbe) add(d *DB, m *model, cell cellRef, values []any) error {
 			return err
 		}
 		for _, index := range indexes {
-			p.want[string(index.([]byte))] = normalizeLookup(text)
+			p.want[string(index.([]byte))] = true
 		}
 	}
 	return nil
 }
 
-// sought meldet, ob index für einen der gesuchten Werte steht.
-func (p *lookupProbe) sought(index any) bool {
+// consistent: Ein Suchwert muss zum Wert seiner Zeile gehören; NULL heißt, dass sie noch keinen hat.
+func (p *lookupProbe) consistent(d *DB, m *model, cell cellRef, norm string, index any) (bool, error) {
 	raw, _ := rawBytes(index)
-	_, ok := p.want[string(raw)]
-	return ok
+	switch {
+	case raw == nil:
+		return true, nil
+	case norm == "":
+		return false, nil
+	case len(raw) == keyedIndexSize && raw[0] == keyedIndexVersion:
+		want, err := d.keyedIndex(cell, p.f.column, norm)
+		return bytes.Equal(raw, want), err
+	case len(raw) == legacyIndexSize:
+		return p.consistentLegacy(d, m, norm, raw)
+	}
+	return false, nil
 }
 
-// fits: Trägt die Zeile den Index eines gesuchten Werts, muss ihr Klartext dieser
-// Wert sein. Indizes, die keinem gesuchten Wert entsprechen, stehen für keinen.
-func (p *lookupProbe) fits(rv reflect.Value, index any) bool {
-	if !p.sought(index) {
+// consistentLegacy: Alte Suchwerte nennen ihren Schlüssel nicht. Während der Umstellung kann er
+// unbekannt sein, dann lassen sich nur die gesuchten zuordnen.
+func (p *lookupProbe) consistentLegacy(d *DB, m *model, norm string, raw []byte) (bool, error) {
+	if _, err := d.legacyKey(); err != nil {
+		return false, err
+	}
+	known := false
+	d.lookup.legacy.Range(func(_, key any) bool {
+		known = bytes.Equal(raw, legacyIndex(key.([]byte), norm))
+		return !known
+	})
+	_, sought := p.want[string(raw)]
+	return known || !sought && d.searchesBoth(m), nil
+}
+
+// lookupNorm ist der normalisierte Wert eines gelesenen Suchfelds; nil gilt als leer.
+func lookupNorm(rv reflect.Value) string {
+	v := reflect.Indirect(rv)
+	if !v.IsValid() {
+		return ""
+	}
+	return normalizeLookup(v.String())
+}
+
+// seeksEmpty: Kann c eine Zeile treffen, weil ihr der Suchwert von name fehlt?
+func seeksEmpty(c Cond, name string, negated bool) bool {
+	if c.op == "not" {
+		negated = !negated
+	}
+	if slices.ContainsFunc(c.children, func(child Cond) bool { return seeksEmpty(child, name, negated) }) {
 		return true
 	}
-	raw, _ := rawBytes(index)
-	have := reflect.Indirect(rv.FieldByIndex(p.f.index))
-	return have.IsValid() && normalizeLookup(have.String()) == p.want[string(raw)]
+	if c.field != name {
+		return false
+	}
+	switch c.op {
+	case "null":
+		return !negated
+	case "notnull":
+		return negated
+	case "in":
+		return !negated && slices.ContainsFunc(c.values, emptySearch)
+	}
+	return emptySearch(c.value) && (c.cmp == "=") != negated
 }
+
+// emptySearch: nil und "" suchen das leere Feld.
+func emptySearch(v any) bool {
+	text, ok := lookupText(v)
+	return ok && text == ""
+}
+
+// blankSearch: ein Suchwert, der nicht leer ist, dem aber nach dem Normalisieren nichts bleibt.
+func blankSearch(text string) bool { return text != "" && normalizeLookup(text) == "" }
 
 // lookupMismatch: Der Suchindex ist nicht an seine Zeile gebunden, der Wert schon.
 func lookupMismatch(m *model, id string) error {

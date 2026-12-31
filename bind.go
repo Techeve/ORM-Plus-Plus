@@ -15,11 +15,19 @@ const bindStep = "bind-encrypted"
 
 // bindReformat bindet Ciphertext aus älteren Bibliotheksständen an seine Stelle.
 func (d *DB) bindReformat() reformat {
+	var copied map[cipherSum]bool // einmal je Lauf, vor dem ersten Binden
 	return reformat{
 		name:    bindStep,
 		format:  formatWritesBound,
 		applies: func(m *model) bool { return m.hasEncrypted },
-		convert: d.bindTable,
+		convert: func(ctx context.Context, m *model, batch int) (_ bool, err error) {
+			if copied == nil {
+				if copied, err = d.copiedCiphertexts(ctx, batch); err != nil {
+					return false, err
+				}
+			}
+			return d.bindUnbound(ctx, m, copied, batch)
+		},
 	}
 }
 
@@ -104,16 +112,32 @@ func (d *DB) checkAllBound(ctx context.Context) error {
 // entschlüsselbare bleiben liegen: ein kaputter Wert soll den Start nicht
 // verhindern.
 func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, err error) {
+	copied, err := d.copiedCiphertexts(ctx, batch)
+	if err != nil {
+		return false, err
+	}
+	return d.bindUnbound(ctx, m, copied, batch)
+}
+
+func (d *DB) bindUnbound(ctx context.Context, m *model, copied map[cipherSum]bool, batch int) (clean bool, err error) {
 	cond, condArgs, fields := unboundCond(m)
+	var bound int
 	broken, contested, err := d.rewriteTable(ctx, m, tableRewrite{
 		cond: cond, args: condArgs, fields: fields,
-		row: func(key rowKey, values []any) (rowUpdate, int, error) { return d.bindRow(m, fields, key, values) },
+		row: func(key rowKey, values []any) (rowUpdate, int, error) {
+			u, broken, err := d.bindRow(m, fields, copied, key, values)
+			bound += len(u.cols)
+			return u, broken, err
+		},
 	}, batch)
 	if err != nil {
 		return false, err
 	}
+	if bound > 0 {
+		slog.Info("orm: verschlüsselte Werte an ihre Zeile gebunden", "tabelle", m.table, "werte", bound)
+	}
 	if broken > 0 {
-		slog.Warn("orm: verschlüsselte Werte nicht lesbar, bleiben ungebunden", "tabelle", m.table, "werte", broken)
+		slog.Warn("orm: verschlüsselte Werte bleiben ungebunden", "tabelle", m.table, "werte", broken)
 	}
 	return broken == 0 && contested == 0, nil
 }
@@ -134,8 +158,9 @@ type tableRewrite struct {
 // lässt, contested, was sich währenddessen änderte.
 func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch int) (broken, contested int, err error) {
 	cols := m.keyColumns()
+	var values []string
 	for _, f := range r.fields {
-		cols = append(cols, f.column)
+		cols, values = append(cols, f.column), append(values, f.column)
 	}
 	top, err := highestKey(ctx, d.q(), m)
 	if err != nil {
@@ -143,8 +168,12 @@ func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch i
 	}
 	defer func() { warnContested(m, contested) }()
 	for after := (*rowKey)(nil); ; {
+		limit, err := d.rowsWithinBytes(ctx, m, values, r.cond, r.args, after, batch)
+		if err != nil {
+			return broken, contested, err
+		}
 		where, args := m.pageWhereUpTo(r.cond, r.args, after, top)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(limit)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
 			return broken, contested, err
@@ -158,7 +187,7 @@ func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch i
 			return broken, contested, err
 		}
 		broken, contested = broken+skipped+rejected, contested+lost
-		if len(rows) < batch {
+		if len(rows) < limit {
 			return broken, contested, nil
 		}
 		after = &last
@@ -217,7 +246,7 @@ func (m *model) rewriteRows(r tableRewrite, rows [][]any) (updates []rowUpdate, 
 	return updates, last, broken, nil
 }
 
-func (d *DB) bindRow(m *model, fields []*field, key rowKey, values []any) (u rowUpdate, broken int, err error) {
+func (d *DB) bindRow(m *model, fields []*field, copied map[cipherSum]bool, key rowKey, values []any) (u rowUpdate, broken int, err error) {
 	u.rowKey = key
 	cell, err := m.cellAt(key)
 	if err != nil || cell.pk == "" { // ohne Schlüssel gibt es keine Stelle zum Binden
@@ -226,6 +255,11 @@ func (d *DB) bindRow(m *model, fields []*field, key rowKey, values []any) (u row
 	for i, f := range fields {
 		blob, _ := rawBytes(values[i])
 		if len(blob) == 0 || blob[0] != cipherUnbound {
+			continue
+		}
+		if copied[sumOf(blob)] {
+			warnCopied(m, f, cell)
+			broken++
 			continue
 		}
 		plain, err := decryptValue(d.opts.keys, blob, cell, f.column)

@@ -349,6 +349,13 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		if err != nil {
 			return "", nil, err
 		}
+		if text, _ := lookupText(c.value); blankSearch(text) {
+			// Ein Wert aus lauter Leerraum steht in keiner Zeile.
+			if c.cmp == "=" {
+				return "1 = 0", nil, nil
+			}
+			return "1 = 1", nil, nil
+		}
 		if len(values) == 0 {
 			// Leerer Klartext liegt als NULL im Index — Gleichheit über IS NULL.
 			if c.cmp == "=" {
@@ -358,22 +365,7 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		}
 		return matchSQL(col, c.cmp, values), values, nil
 	case "in":
-		if len(c.values) == 0 {
-			return "1 = 0", nil, nil
-		}
-		var vals []any
-		for _, raw := range c.values {
-			values, err := lookupQueryValues(d, q.r.m, cell, f, raw)
-			if err != nil {
-				return "", nil, err
-			}
-			if len(values) == 0 {
-				values = []any{nil}
-			}
-			vals = append(vals, values...)
-		}
-		expr, args := inSQL(d.dial, col, kBlob, vals)
-		return expr, args, nil
+		return q.lookupInSQL(f, cell, c.values)
 	case "null":
 		return fmt.Sprintf("%q IS NULL", col), nil, nil
 	case "notnull":
@@ -382,6 +374,25 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		return "", nil, fmt.Errorf("orm: %s.%s ist encrypted,lookup — nur Gleichheit (Eq/Ne/In), kein Like/Prefix",
 			q.r.m.name, f.name)
 	}
+}
+
+func (q *queryBuilder[T]) lookupInSQL(f *field, cell cellRef, sought []any) (string, []any, error) {
+	var vals []any
+	for _, raw := range sought {
+		values, err := lookupQueryValues(q.r.h.db(), q.r.m, cell, f, raw)
+		if err != nil {
+			return "", nil, err
+		}
+		if text, _ := lookupText(raw); len(values) == 0 && text == "" {
+			values = []any{nil}
+		}
+		vals = append(vals, values...)
+	}
+	if len(vals) == 0 {
+		return "1 = 0", nil, nil
+	}
+	expr, args := inSQL(q.r.h.db().dial, f.lookupColumn(), kBlob, vals)
+	return expr, args, nil
 }
 
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).
@@ -427,23 +438,31 @@ func (q *queryBuilder[T]) All() ([]*T, error) {
 }
 
 func (q *queryBuilder[T]) Iter() iter.Seq2[*T, error] {
-	return func(yield func(*T, error) bool) {
-		rows, read, err := q.open()
-		if err != nil {
-			yield(nil, err)
-			return
+	return func(yield func(*T, error) bool) { q.scan(yield) }
+}
+
+// scan reicht die Zeilen an yield; skipped meldet Zeilen, die nach ihren Werten nicht gemeint sind.
+func (q *queryBuilder[T]) scan(yield func(*T, error) bool) (skipped bool) {
+	rows, read, err := q.open()
+	if err != nil {
+		yield(nil, err)
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e, err := read(rows)
+		if e == nil && err == nil {
+			skipped = true
+			continue
 		}
-		defer rows.Close()
-		for rows.Next() {
-			e, err := read(rows)
-			if !yield(e, err) || err != nil {
-				return
-			}
-		}
-		if err := rows.Err(); err != nil {
-			yield(nil, err)
+		if !yield(e, err) || err != nil {
+			return skipped
 		}
 	}
+	if err := rows.Err(); err != nil {
+		yield(nil, err)
+	}
+	return skipped
 }
 
 // open startet die Lese-Abfrage. Zu gesuchten Suchfeldern liest sie die
@@ -488,13 +507,40 @@ func (q *queryBuilder[T]) rowReader(probes []*lookupProbe) func(*sql.Rows) (*T, 
 		if err != nil {
 			return nil, err
 		}
-		for i, p := range probes {
-			if rv := reflect.ValueOf(e).Elem(); !p.fits(rv, raws[width+i]) {
-				return nil, lookupMismatch(m, fmt.Sprint(rv.FieldByIndex(m.pk.index).Interface()))
-			}
+		if len(probes) == 0 {
+			return e, nil
+		}
+		rv := reflect.ValueOf(e).Elem()
+		id := func() string { return fmt.Sprint(rv.FieldByIndex(m.pk.index).Interface()) }
+		if meant, err := q.checkLookups(probes, rv, raws[width:], id); !meant || err != nil {
+			return nil, err
 		}
 		return e, nil
 	}
+}
+
+// checkLookups gleicht eine gelesene Zeile mit den Bedingungen auf Suchfeldern ab: Jeder Suchwert muss
+// zum Wert passen. meant ist false, wenn die Zeile nur als leer gilt, weil ihr der Suchwert fehlt.
+func (q *queryBuilder[T]) checkLookups(probes []*lookupProbe, rv reflect.Value, indexes []any,
+	id func() string) (meant bool, err error) {
+	m := q.r.m
+	tenant, _ := tenantFrom(q.ctx)
+	meant = true
+	for i, p := range probes {
+		norm := lookupNorm(rv.FieldByIndex(p.f.index))
+		ok, err := p.consistent(q.r.h.db(), m, m.cell(tenant, ""), norm, indexes[i])
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, lookupMismatch(m, id())
+		}
+		if indexes[i] == nil && norm != "" &&
+			slices.ContainsFunc(q.conds, func(c Cond) bool { return seeksEmpty(c, p.f.name, false) }) {
+			meant = false
+		}
+	}
+	return meant, nil
 }
 
 // checkHits liest die Treffer einer Massenänderung gesperrt und gleicht sie ab wie beim Lesen.
@@ -532,34 +578,46 @@ func (q *queryBuilder[T]) checkHit(probes []*lookupProbe, raws []any) error {
 	tenant, _ := tenantFrom(q.ctx)
 	id, _ := rawString(raws[0])
 	rv := reflect.ValueOf(new(T)).Elem()
+	indexes := make([]any, len(probes))
 	for i, p := range probes {
-		value, index := raws[1+2*i], raws[2+2*i]
-		if !p.sought(index) {
-			continue
-		}
-		if err := decodeField(d, p.f, m.cell(tenant, id), rv.FieldByIndex(p.f.index), value); err != nil {
+		indexes[i] = raws[2+2*i]
+		if err := decodeField(d, p.f, m.cell(tenant, id), rv.FieldByIndex(p.f.index), raws[1+2*i]); err != nil {
 			return err
 		}
-		if !p.fits(rv, index) {
-			return lookupMismatch(m, id)
-		}
 	}
-	return nil
+	meant, err := q.checkLookups(probes, rv, indexes, func() string { return id })
+	if err == nil && !meant {
+		// Die Anweisung träfe die Zeile trotzdem, deshalb bricht sie ganz ab.
+		err = fmt.Errorf("orm: %s (%s): Zeile hat einen Wert, aber keinen passenden Suchwert — Migrate ergänzt ihn", m.name, id)
+	}
+	return err
 }
 
 func (q *queryBuilder[T]) First() (*T, error) {
 	one := *q
-	if one.limit >= 0 { // ein negatives Limit meldet All
+	if one.limit >= 0 { // ein negatives Limit meldet die Abfrage selbst
 		one.limit = 1
 	}
-	list, err := one.All()
-	if err != nil {
-		return nil, err
+	e, skipped, err := one.head()
+	if skipped && e == nil && err == nil {
+		e, _, err = q.head() // die eine Zeile war nicht gemeint: weiter ohne das Limit
 	}
-	if len(list) == 0 {
+	if e == nil && err == nil {
 		return nil, ErrNotFound
 	}
-	return list[0], nil
+	return e, err
+}
+
+// head ist die erste Zeile der Abfrage, nil ohne Treffer.
+func (q *queryBuilder[T]) head() (first *T, skipped bool, err error) {
+	skipped = q.scan(func(e *T, failed error) bool {
+		first, err = e, failed
+		return false
+	})
+	if err != nil {
+		first = nil
+	}
+	return first, skipped, err
 }
 
 func (q *queryBuilder[T]) Count() (int64, error) {
@@ -691,7 +749,7 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 		return q.writeSet(parts, fields, sets, where, args, encrypted)
 	}
 	return q.inTx(func(q *queryBuilder[T]) (int64, error) {
-		if err := q.checkSetUniques(rules, fields, sets, parts, where, args); err != nil {
+		if err := q.checkSetUniques(rules, setChange{fields, sets, parts, where, args}); err != nil {
 			return 0, err
 		}
 		return q.writeSet(parts, fields, sets, where, args, encrypted)

@@ -178,6 +178,10 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 		// FinalizeMigration setzt sie fort, hier ist nichts mehr zu tun.
 		return nil
 	}
+	// Vor der ersten Änderung, solange der alte Stand noch arbeitet.
+	if err := d.checkLookupDuplicates(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 	if st.phase == phaseIdle || st.phase == "" || st.target != target {
 		st.target = target
 		if err := d.setPhase(ctx, &st, phaseExpanding); err != nil {
@@ -412,6 +416,9 @@ func throttleBatch(rate Rate, n int, started time.Time) {
 
 // --- Finalisierung ---
 
+// finalizeBatch ist der Stapel, in dem FinalizeMigration nachgelaufene Werte umrechnet.
+const finalizeBatch = 1000
+
 // FinalizeMigration schließt eine Migration explizit ab: Vorbedingung ist,
 // dass keine lebende Instanz eine ältere Schema-Version meldet. Dann wird
 // die Nachlauf-Queue geleert, Alt-Tabellen und als deprecated markierte,
@@ -451,6 +458,10 @@ func (d *DB) FinalizeMigration(ctx context.Context, version int) error {
 	ctx, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
 	defer release()
 
+	if err := d.closeTrailing(ctx, finalizeBatch, true); err != nil {
+		return err
+	}
+
 	d.drainMu.Lock()
 	defer d.drainMu.Unlock()
 	if st.phase != phaseFinalizing {
@@ -484,7 +495,10 @@ func (d *DB) retireOldTables(ctx context.Context) error {
 	if err := d.catchUp(ctx); err != nil {
 		return err
 	}
-	for tbl := range d.replaces() {
+	for tbl, cr := range d.replaces() {
+		if err := d.dropTableMarks(ctx, cr.oldM); err != nil {
+			return err
+		}
 		// Trigger fallen mit der Tabelle.
 		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
@@ -538,6 +552,9 @@ func (d *DB) dropRemovedDeprecated(ctx context.Context) error {
 		}
 		if err := d.dropRemovedColumn(ctx, m, e.column); err != nil {
 			return fmt.Errorf("orm: deprecated-Spalte %s.%s entfernen: %w", m.table, e.column, err)
+		}
+		if err := d.dropColumnMarks(ctx, m.table, e.column); err != nil {
+			return err
 		}
 		if _, err := d.q().ExecContext(ctx,
 			`DELETE FROM ormpp_deprecated WHERE model = ? AND column_name = ?`, e.model, e.column); err != nil {

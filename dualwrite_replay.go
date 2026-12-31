@@ -177,7 +177,7 @@ func (d *DB) checkReplayed(ctx context.Context, tx Tx, m *model, n *newRow) erro
 		return err
 	}
 	r := &repo[struct{}]{h: tx, m: m}
-	return r.checkValueUniques(rowScope(ctx, m, n.tenant, n.geo), n.value, n.tenant)
+	return r.checkValueUniques(rowScope(ctx, m, n.tenant, n.geo), n.value, n.tenant, nil)
 }
 
 // creates: Darf dieser Eintrag eine Zeile anlegen, die noch keine Herkunft hat?

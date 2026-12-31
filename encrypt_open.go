@@ -61,37 +61,40 @@ func (d *DB) openEncrypt(ctx context.Context, version int, ce *compiledEncrypt, 
 		return err
 	}
 	for _, f := range ce.fields {
-		released, err := d.released(ctx, version, ce.m, f)
-		if err != nil {
-			return err
-		}
-		if released {
-			continue
-		}
-		plain, err := d.stillPlain(ctx, ce.m, f, batch)
-		if err == nil && plain {
-			err = d.release(ctx, version, ce.m, f)
-		}
-		if err != nil {
+		if err := d.openColumn(ctx, version, ce.m, f, batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// openColumn gibt die Spalte frei, wenn ihre Umstellung nachweislich noch nicht begonnen hat und nie
+// beendet war.
+func (d *DB) openColumn(ctx context.Context, version int, m *model, f *field, batch int) error {
+	closed, err := d.releaseClosed(ctx, m, f)
+	if err != nil || closed {
+		return err
+	}
+	released, err := d.released(ctx, version, m, f)
+	if err != nil || released {
+		return err
+	}
+	plain, err := d.stillPlain(ctx, m, f, batch)
+	if err != nil || !plain {
+		return err
+	}
+	return d.release(ctx, version, m, f)
+}
+
+// released: eine beglaubigte Freigabe gilt, solange kein Vermerk die Spalte geschlossen hat.
 func (d *DB) released(ctx context.Context, version int, m *model, f *field) (bool, error) {
 	step := releaseStep(m, f)
 	p, err := d.readProgress(ctx, version, step)
-	if err != nil {
+	if err != nil || !d.genuine(version, step, p.lastKey) {
 		return false, err
 	}
-	// Ungebundener Ciphertext öffnet überall und taugt nicht als Nachweis.
-	blob, err := base64.StdEncoding.DecodeString(p.lastKey)
-	if err != nil || len(blob) == 0 || blob[0] != cipherBound {
-		return false, nil
-	}
-	plain, err := decryptValue(d.opts.keys, blob, releaseCell(version, step), "last_key")
-	return err == nil && string(plain) == step, nil
+	closed, err := d.releaseClosed(ctx, m, f)
+	return !closed, err
 }
 
 // release vermerkt die Spalte als offen. Sie hat damit wieder Klartext und
@@ -102,7 +105,7 @@ func (d *DB) release(ctx context.Context, version int, m *model, f *field) error
 	if err != nil {
 		return err
 	}
-	if err := d.reopenFill(ctx, m); err != nil {
+	if err := d.reopenFill(ctx, m, f); err != nil {
 		return err
 	}
 	return d.writeProgress(ctx, d.q(), version, step, base64.StdEncoding.EncodeToString(blob), 0, "open")
@@ -120,9 +123,14 @@ func (d *DB) stillPlain(ctx context.Context, m *model, f *field, batch int) (boo
 	}
 	cols := append(m.keyColumns(), f.column)
 	var after *rowKey
+	cond := fmt.Sprintf("%q IS NOT NULL", f.column)
 	for {
-		where, args := m.pageWhere(fmt.Sprintf("%q IS NOT NULL", f.column), nil, after)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		limit, err := d.rowsWithinBytes(ctx, m, []string{f.column}, cond, nil, after, batch)
+		if err != nil {
+			return false, err
+		}
+		where, args := m.pageWhere(cond, nil, after)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(limit)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
 			return err == nil, err
@@ -171,17 +179,4 @@ func (d *DB) guardEncrypt(ctx context.Context, version int, ce *compiledEncrypt)
 	states, err := d.reformatStates(ctx, d.fillReformat())
 	ce.guard.rejectEmpty = states[ce.m.table].done
 	return err
-}
-
-// finishEncrypt schließt den Schritt ab und zieht seine Freigaben zurück.
-func (d *DB) finishEncrypt(ctx context.Context, version int, ce *compiledEncrypt, last string, done int64) error {
-	return d.Tx(ctx, func(tx Tx) error {
-		for _, f := range ce.fields {
-			if _, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_migration_progress WHERE version = ? AND step = ?`,
-				version, releaseStep(ce.m, f)); err != nil {
-				return err
-			}
-		}
-		return d.writeProgress(ctx, tx.q(), version, ce.name, last, done, "done")
-	})
 }

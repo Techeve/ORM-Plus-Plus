@@ -69,11 +69,12 @@ type DB struct {
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
 
-	macKeys sync.Map                        // Hauptschlüssel → *macKeys (Verified)
-	noEmpty atomic.Pointer[map[*field]bool] // gefüllte Spalten unter RequireBound (fill_empty.go)
+	macKeys  sync.Map                    // Hauptschlüssel → *macKeys (Verified)
+	enforced atomic.Pointer[enforcement] // was beim Lesen zurückgewiesen wird (enforce.go)
 
-	lookup lookupState  // Suchindex der encrypted,lookup-Felder
-	format atomic.Int32 // Stand im Instanzregister
+	lookup        lookupState  // Suchindex der encrypted,lookup-Felder
+	oldWriterSeen atomic.Bool  // eine ältere Instanz läuft neben umgestellten Suchwerten
+	format        atomic.Int32 // Stand im Instanzregister
 
 	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
 	faultHook      func(ctx context.Context, geo string) error
@@ -634,6 +635,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	// Vor dem Upgrade: auch seine Schritte lesen schon mit dem, was nachgewiesen ist.
+	if err := runSteps(ctx, d.reopenBinding, d.markFilled, d.loadEnforcement); err != nil {
+		return err
+	}
 	// Vor dem Upgrade: auch eines, das auf halbem Weg scheitert, kann schon
 	// Zeilen ohne Hash geschrieben haben.
 	if err := d.dropSealedMarks(ctx, st); err != nil {
@@ -664,6 +669,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			return err
 		}
 	}
+	// Auch ohne neue Schema-Version: nachgelaufener Klartext und Vermerke früherer Stände.
+	if err := d.settleReleases(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 
 	// Bewusst außerhalb der Versions-Fallunterscheidung: ES-Nebentabellen
 	// (inkl. der geo-Spalte der Snapshots) müssen auch bei unveränderter
@@ -691,13 +700,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.reformat(ctx, d.timeReformat(), plan.BatchSize); err != nil {
 		return err
 	}
-	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
-		return err
-	}
-	if err := d.convertLookups(ctx, plan.BatchSize); err != nil {
-		return err
-	}
-	if err := d.fillEmpty(ctx, plan.BatchSize); err != nil {
+	if err := d.convertEncrypted(ctx, plan.BatchSize); err != nil {
 		return err
 	}
 	if err := d.settleForms(ctx, plan.BatchSize); err != nil {
@@ -718,6 +721,33 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 	d.migrated = true
 	return d.startIndexSync(ctx)
+}
+
+// convertEncrypted bringt die gespeicherten Werte verschlüsselter Felder auf den heutigen Stand und
+// hält fest, was danach beim Lesen gilt.
+func (d *DB) convertEncrypted(ctx context.Context, batch int) error {
+	if err := d.bindEncrypted(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.lookupFillReformat(), batch); err != nil {
+		return err
+	}
+	if err := d.convertLookups(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.fillReformat(), batch); err != nil {
+		return err
+	}
+	return runSteps(ctx, d.markFilled, d.markBound, d.loadEnforcement)
+}
+
+func runSteps(ctx context.Context, steps ...func(context.Context) error) error {
+	for _, step := range steps {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // install bringt eine Datenbank ohne Stand direkt auf die deklarierte Version, ohne Schritte.

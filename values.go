@@ -213,7 +213,7 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 	// nur, bis die Tabelle gefüllt ist (fill_empty.go).
 	if f.dk == dEncrypted {
 		if b, ok := raw.([]byte); ok && len(b) == 0 {
-			if d.rejectsEmpty(f) {
+			if d.rejectsEmpty(cell.table, f) {
 				return fmt.Errorf("%w: Spalte %s ist leer", ErrUnboundCiphertext, f.column)
 			}
 			target.SetZero()
@@ -248,7 +248,7 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if !ok {
 			return fmt.Errorf("orm: encrypted-Spalte %s: %T statt BLOB", f.column, raw)
 		}
-		if d.opts.requireBound && blob[0] == cipherUnbound {
+		if blob[0] == cipherUnbound && d.rejectsUnbound(cell.table) {
 			return fmt.Errorf("%w: Spalte %s", ErrUnboundCiphertext, f.column)
 		}
 		plain, err := decryptValue(d.opts.keys, blob, cell, f.column)

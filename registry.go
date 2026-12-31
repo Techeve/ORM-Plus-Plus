@@ -245,8 +245,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		sf := t.Field(i)
 		if sf.Anonymous {
 			if losesFields(sf) {
-				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — Felder direkt ins Model schreiben, "+
-					`als benanntes Feld mit orm:"json" führen oder mit orm:"-" ausschließen`, m.name, sf.Name)
+				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — %s", m.name, sf.Name, embeddedHint(sf))
 			}
 			continue
 		}
@@ -261,6 +260,9 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		if err != nil {
 			r.errf("%s.%s: %v", m.name, sf.Name, err)
 			continue
+		}
+		if f.json {
+			r.checkJSONSecrets(m, sf)
 		}
 		m.fields = append(m.fields, f)
 		if f.pk {

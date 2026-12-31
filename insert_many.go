@@ -227,7 +227,7 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 		if err := r.checkLimits(ctx, reflect.ValueOf(e).Elem(), tenant, r.m.fields, vals, false); err != nil {
 			return err
 		}
-		if err := r.checkUniques(ctx, e, tenant); err != nil {
+		if err := r.checkUniques(ctx, e, tenant, nil); err != nil {
 			return err
 		}
 		rows[i] = vals

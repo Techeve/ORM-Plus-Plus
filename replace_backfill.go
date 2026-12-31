@@ -39,6 +39,10 @@ func (d *DB) backfillPending(ctx context.Context, pending []versionSteps, plan M
 			return err
 		}
 	}
+	// Vor den Indizes: unique gilt erst, wenn jeder Wert seinen Suchwert hat.
+	if err := d.reformat(ctx, d.lookupFillReformat(), plan.BatchSize); err != nil {
+		return err
+	}
 	if err := d.addMissingIndexes(ctx); err != nil {
 		return err
 	}

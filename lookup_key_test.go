@@ -71,9 +71,17 @@ func aboStart(t *testing.T, store func() Driver, keys KeyProvider) *DB {
 
 var einzeln = WithTenant(context.Background(), SingleTenant)
 
-// alteInstanz trägt eine lebende Instanz ohne den neuen Indexschlüssel ins Register ein.
+// ohneFormatvermerk: ein Bestand, dessen Umstellung noch nicht vermerkt ist.
+func ohneFormatvermerk(t *testing.T, db *DB) {
+	t.Helper()
+	mustExec(t, db, `DELETE FROM ormpp_migration_progress WHERE step = 'lookup-keyed-only'`)
+}
+
+// alteInstanz trägt neben einem noch nicht umgestellten Bestand eine lebende Instanz ohne den neuen
+// Indexschlüssel ins Register ein.
 func alteInstanz(t *testing.T, db *DB) {
 	t.Helper()
+	ohneFormatvermerk(t, db)
 	now := nowUTC().Format(timeFormat)
 	mustExec(t, db, `INSERT INTO ormpp_instances
 		(instance_id, hostname, geo, migration_role, app_version, schema_version, started_at, last_heartbeat, format)
