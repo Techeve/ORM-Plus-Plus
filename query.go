@@ -341,25 +341,7 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		}
 		return matchSQL(col, c.cmp, values), values, nil
 	case "in":
-		if len(c.values) == 0 {
-			return "1 = 0", nil, nil
-		}
-		var vals []any
-		for _, raw := range c.values {
-			values, err := lookupQueryValues(d, q.r.m, cell, f, raw)
-			if err != nil {
-				return "", nil, err
-			}
-			if text, _ := lookupText(raw); len(values) == 0 && text == "" {
-				values = []any{nil}
-			}
-			vals = append(vals, values...)
-		}
-		if len(vals) == 0 {
-			return "1 = 0", nil, nil
-		}
-		expr, args := inSQL(col, vals)
-		return expr, args, nil
+		return q.lookupInSQL(f, cell, c.values)
 	case "null":
 		return fmt.Sprintf("%q IS NULL", col), nil, nil
 	case "notnull":
@@ -368,6 +350,25 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 		return "", nil, fmt.Errorf("orm: %s.%s ist encrypted,lookup — nur Gleichheit (Eq/Ne/In), kein Like/Prefix",
 			q.r.m.name, f.name)
 	}
+}
+
+func (q *queryBuilder[T]) lookupInSQL(f *field, cell cellRef, sought []any) (string, []any, error) {
+	var vals []any
+	for _, raw := range sought {
+		values, err := lookupQueryValues(q.r.h.db(), q.r.m, cell, f, raw)
+		if err != nil {
+			return "", nil, err
+		}
+		if text, _ := lookupText(raw); len(values) == 0 && text == "" {
+			values = []any{nil}
+		}
+		vals = append(vals, values...)
+	}
+	if len(vals) == 0 {
+		return "1 = 0", nil, nil
+	}
+	expr, args := inSQL(f.lookupColumn(), vals)
+	return expr, args, nil
 }
 
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).

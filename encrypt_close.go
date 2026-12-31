@@ -56,6 +56,14 @@ type trailingRelease struct {
 	f       *field
 }
 
+// settleReleases rechnet nachgelaufenen Klartext um und ergänzt Vermerke früherer Stände.
+func (d *DB) settleReleases(ctx context.Context, batch int) error {
+	if err := d.closeTrailing(ctx, batch, false); err != nil {
+		return err
+	}
+	return d.adoptClosed(ctx)
+}
+
 // closeTrailing rechnet nachgelaufenen Klartext um und schließt die Freigaben. Mit strict
 // scheitert es an einer Zeile, die sich nicht umrechnen lässt.
 func (d *DB) closeTrailing(ctx context.Context, batch int, strict bool) error {

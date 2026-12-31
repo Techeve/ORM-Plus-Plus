@@ -626,10 +626,8 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 
 	// Vor dem Upgrade: auch seine Schritte lesen schon mit dem, was nachgewiesen ist.
-	for _, step := range []func(context.Context) error{d.reopenBinding, d.markFilled, d.loadEnforcement} {
-		if err := step(ctx); err != nil {
-			return err
-		}
+	if err := runSteps(ctx, d.reopenBinding, d.markFilled, d.loadEnforcement); err != nil {
+		return err
 	}
 	// Vor dem Upgrade: auch eines, das auf halbem Weg scheitert, kann schon
 	// Zeilen ohne Hash geschrieben haben.
@@ -657,10 +655,7 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 
 	// Auch ohne neue Schema-Version: nachgelaufener Klartext und Vermerke früherer Stände.
-	if err := d.closeTrailing(ctx, plan.BatchSize, false); err != nil {
-		return err
-	}
-	if err := d.adoptClosed(ctx); err != nil {
+	if err := d.settleReleases(ctx, plan.BatchSize); err != nil {
 		return err
 	}
 
@@ -690,22 +685,8 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.reformat(ctx, d.timeReformat(), plan.BatchSize); err != nil {
 		return err
 	}
-	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
+	if err := d.convertEncrypted(ctx, plan.BatchSize); err != nil {
 		return err
-	}
-	if err := d.reformat(ctx, d.lookupFillReformat(), plan.BatchSize); err != nil {
-		return err
-	}
-	if err := d.convertLookups(ctx, plan.BatchSize); err != nil {
-		return err
-	}
-	if err := d.reformat(ctx, d.fillReformat(), plan.BatchSize); err != nil {
-		return err
-	}
-	for _, step := range []func(context.Context) error{d.markFilled, d.markBound, d.loadEnforcement} {
-		if err := step(ctx); err != nil {
-			return err
-		}
 	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
 		return err
@@ -722,6 +703,33 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 	d.migrated = true
 	return d.startIndexSync(ctx)
+}
+
+// convertEncrypted bringt die gespeicherten Werte verschlüsselter Felder auf den heutigen Stand und
+// hält fest, was danach beim Lesen gilt.
+func (d *DB) convertEncrypted(ctx context.Context, batch int) error {
+	if err := d.bindEncrypted(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.lookupFillReformat(), batch); err != nil {
+		return err
+	}
+	if err := d.convertLookups(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.fillReformat(), batch); err != nil {
+		return err
+	}
+	return runSteps(ctx, d.markFilled, d.markBound, d.loadEnforcement)
+}
+
+func runSteps(ctx context.Context, steps ...func(context.Context) error) error {
+	for _, step := range steps {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // install bringt eine Datenbank ohne Stand direkt auf die deklarierte Version, ohne Schritte.
