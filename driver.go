@@ -66,6 +66,8 @@ type dialect interface {
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
 	blobColumnSQL(q queryer, table, col string) ([]string, error)
+	// inList ist "Spalte unter diesen Werten" mit ihren Parametern.
+	inList(col string, kind colKind, vals []any) (string, []any)
 	// unnest macht aus einer Liste je Spalte wieder Zeilen, damit eine Anweisung
 	// beliebig viele aufnimmt ("" = Backend schreibt Zeile für Zeile).
 	unnest(kinds []colKind) string

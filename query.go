@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func nowUTC() time.Time { return time.Now().UTC() }
@@ -208,12 +209,32 @@ func (q *queryBuilder[T]) column(fieldName string) (string, error) {
 	return f.column, nil
 }
 
+// Obergrenzen einer Bedingung: Werte eines In, Zeichen eines Musters oder Wortanfangs.
+const (
+	maxInValues     = 65535
+	maxPatternRunes = 1000
+)
+
+func checkCondSize(model string, c Cond) error {
+	text, _ := c.value.(string)
+	switch {
+	case c.op == "in" && len(c.values) > maxInValues:
+		return fmt.Errorf("%w: %s.%s: In nimmt höchstens %d Werte", ErrInvalidValue, model, c.field, maxInValues)
+	case (c.op == "like" || c.op == "prefix") && utf8.RuneCountInString(text) > maxPatternRunes:
+		return fmt.Errorf("%w: %s.%s: Muster höchstens %d Zeichen", ErrInvalidValue, model, c.field, maxPatternRunes)
+	}
+	return nil
+}
+
 func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 	switch c.op {
 	case "cmp", "like", "prefix", "in", "null", "notnull":
 		f := q.r.m.fieldByName(c.field)
 		if f == nil {
 			return "", nil, fmt.Errorf("orm: %s: unbekanntes Feld %q in Query", q.r.m.name, c.field)
+		}
+		if err := checkCondSize(q.r.m.name, c); err != nil {
+			return "", nil, err
 		}
 		// Lookup-Felder: Gleichheit läuft transparent über die
 		// deterministische Index-Spalte; alles Weitere bleibt
@@ -257,7 +278,7 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 					return "", nil, err
 				}
 			}
-			expr, args := inSQL(col, vals)
+			expr, args := inSQL(q.r.h.db().dial, col, colKindOf(f), vals)
 			return expr, args, nil
 		case "null":
 			return fmt.Sprintf("%q IS NULL", col), nil, nil
@@ -296,17 +317,17 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 }
 
 // inSQL baut "Spalte ∈ Werte"; nil-Werte treffen NULL, das IN nie findet.
-func inSQL(col string, vals []any) (string, []any) {
+func inSQL(dial dialect, col string, kind colKind, vals []any) (string, []any) {
 	args := slices.DeleteFunc(slices.Clone(vals), func(v any) bool { return v == nil })
 	null := fmt.Sprintf("%q IS NULL", col)
 	if len(args) == 0 {
 		return null, nil
 	}
-	in := fmt.Sprintf("%q IN (%s)", col, strings.TrimSuffix(strings.Repeat("?, ", len(args)), ", "))
+	in, params := dial.inList(col, kind, args)
 	if len(args) == len(vals) {
-		return in, args
+		return in, params
 	}
-	return "(" + in + " OR " + null + ")", args
+	return "(" + in + " OR " + null + ")", params
 }
 
 // lookupCondSQL übersetzt eine Bedingung auf einem encrypted,lookup-Feld
@@ -351,7 +372,7 @@ func (q *queryBuilder[T]) lookupCondSQL(f *field, c Cond) (string, []any, error)
 			}
 			vals = append(vals, values...)
 		}
-		expr, args := inSQL(col, vals)
+		expr, args := inSQL(d.dial, col, kBlob, vals)
 		return expr, args, nil
 	case "null":
 		return fmt.Sprintf("%q IS NULL", col), nil, nil

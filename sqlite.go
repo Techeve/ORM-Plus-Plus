@@ -3,6 +3,8 @@ package orm
 import (
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -111,6 +113,32 @@ func (sqliteDialect) autoPK() string { return "INTEGER PRIMARY KEY" }
 func (sqliteDialect) limitAll() string { return "-1" }
 
 func (sqliteDialect) unnest([]colKind) string { return "" }
+
+// sqliteInParams: Darüber geht die Liste als ein JSON-Parameter hinein, SQLite
+// nimmt höchstens 32766 Parameter je Anweisung.
+const sqliteInParams = 1000
+
+func (sqliteDialect) inList(col string, kind colKind, vals []any) (string, []any) {
+	if len(vals) > sqliteInParams {
+		item, list := "value", vals
+		if kind == kBlob {
+			item, list = "unhex(value)", hexAll(vals)
+		}
+		if text, err := json.Marshal(list); err == nil {
+			return fmt.Sprintf("%q IN (SELECT %s FROM json_each(?))", col, item), []any{string(text)}
+		}
+	}
+	return fmt.Sprintf("%q IN (%s)", col, strings.TrimSuffix(strings.Repeat("?, ", len(vals)), ", ")), vals
+}
+
+func hexAll(vals []any) []any {
+	out := make([]any, len(vals))
+	for i, v := range vals {
+		b, _ := v.([]byte)
+		out[i] = hex.EncodeToString(b)
+	}
+	return out
+}
 
 // forUpdate: SQLite emuliert über die serialisierte Schreib-Connection
 // (txlock=immediate) — verhaltensgleich, kein Suffix nötig.
