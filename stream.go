@@ -72,7 +72,7 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 	geos := []string{d.homeGeoOr(ctx, m)}
 	if geos[0] == "" {
 		var err error
-		if geos, err = d.eventGeos(ctx, m); err != nil {
+		if geos, err = d.eventGeos(ctx, q, m); err != nil {
 			return err
 		}
 	}
