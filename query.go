@@ -800,7 +800,7 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 }
 
 // rawJSON kodiert den fertigen Spaltenwert eines json-Felds wie encodeField:
-// ohne doppelte Schlüssel.
+// ohne doppelte Schlüssel, und wo "null" nur "kein Wert" heißen kann, als NULL.
 func (q *queryBuilder[T]) rawJSON(f *field, value any) (any, error) {
 	stored, err := encodeQueryValue(f, value)
 	if err != nil {
@@ -814,6 +814,9 @@ func (q *queryBuilder[T]) rawJSON(f *field, value any) (any, error) {
 		text = v.Bytes()
 	default:
 		return stored, nil
+	}
+	if q.r.m.opts.verified && neverNull(f) && jsonAbsent(text) {
+		return nil, nil
 	}
 	return stored, checkMembers(f.name, text)
 }

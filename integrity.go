@@ -48,6 +48,7 @@ type macCol struct {
 	def  []byte // Normalform dessen, was ALTER ADD COLUMN in Bestandszeilen einträgt
 	// textOnly: ORM++ schreibt hier nur Text.
 	textOnly bool
+	form     formRule // was am Wert über den Hash hinaus gilt
 }
 
 func newMACCol(name string, kind decKind) macCol {
@@ -65,12 +66,14 @@ func compileMACCols(fields []*field) []macCol {
 		c := newMACCol(f.column, macKind(f))
 		c.def = addedForm(f, c.kind)
 		c.textOnly = f.dk == dString || f.dk == dID || f.dk == dTime
+		c.form = fieldRule(f)
 		cols = append(cols, c)
 	}
 	for _, f := range fields {
 		if f.lookup {
 			c := newMACCol(f.lookupColumn(), dBytes)
 			c.def = []byte{formEmpty}
+			c.form = lookupRule
 			cols = append(cols, c)
 		}
 	}
@@ -320,7 +323,8 @@ func (d *DB) verifyRow(m *model, cell cellRef, raws []any) (rowMAC, error) {
 	fields := keys.fields.Get().(*fieldMAC)
 	defer keys.fields.Put(fields)
 	for i := range m.macCols {
-		if !fields.matches(&m.macCols[i], raws[i], mac.entries) {
+		col := &m.macCols[i]
+		if !fields.matches(col, raws[i], mac.entries) || !col.written(raws[i], &m.forms) {
 			return rowMAC{}, integrityError(m, cell.pk, "Feld "+m.macCols[i].name+" verändert")
 		}
 	}

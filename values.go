@@ -408,7 +408,8 @@ func scanModelRowInto[T any](h Handle, m *model, tenant ID, rows *sql.Rows, raws
 	cell := m.rawCell(tenant, raws)
 	for i, f := range m.fields {
 		if err := decodeField(h.db(), f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
-			return nil, err
+			pk, _ := rawString(raws[m.pkPos])
+			return nil, m.readError(pk, f, err)
 		}
 	}
 	if m.kind == kindEventSourced {

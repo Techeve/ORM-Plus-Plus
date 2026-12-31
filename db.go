@@ -686,6 +686,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.fillEmpty(ctx, plan.BatchSize); err != nil {
 		return err
 	}
+	if err := d.settleForms(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
 		return err
 	}

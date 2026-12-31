@@ -125,6 +125,7 @@ type model struct {
 	updateLookups []*field
 
 	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
+	forms   formState
 	// engineRefs: Löschen braucht Regeln, die kein Fremdschlüssel durchsetzt.
 	engineRefs bool
 	// sealedRefs: Löschen leert über setnull Verweise in Verified-Zeilen.

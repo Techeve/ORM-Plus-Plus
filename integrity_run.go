@@ -362,7 +362,7 @@ func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, top any, pi
 			if row.cell.pk == "" || !pick(row) { // ohne Schlüssel gibt es keine Stelle
 				continue
 			}
-			mac, err := d.sealRow(m, row)
+			mac, err := d.sealWritten(m, row)
 			switch {
 			case errors.Is(err, errValueType):
 				out.failed = append(out.failed, fmt.Errorf("orm: Zeile %s: %w", row.cell.pk, err))
@@ -380,6 +380,19 @@ func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, top any, pi
 		return d.writeMACs(ctx, tx, m, macs, "", "")
 	})
 	return out, err
+}
+
+// sealWritten versiegelt nur, was in der Form steht, die ORM++ schreibt: Sonst
+// gälte die Zeile trotz neuem Hash als verändert.
+func (d *DB) sealWritten(m *model, row *sealedRow) ([]byte, error) {
+	mac, err := d.sealRow(m, row)
+	if err != nil {
+		return nil, err
+	}
+	if column, found := m.unwritten(row.raws); found {
+		return nil, fmt.Errorf("orm: %s.%s versiegeln: %w", m.name, column, errValueType)
+	}
+	return mac, nil
 }
 
 // writeMACs setzt Hashes; jede Zeile ist der Hash, dann die Werte zu keyColumns.
@@ -480,6 +493,8 @@ func (d *DB) verifyTable(ctx context.Context, m *model) ([]IntegrityFinding, err
 			}
 			if row.invalid != nil {
 				report(row.invalid)
+			} else if err := m.undecodable(row); err != nil {
+				report(err)
 			}
 			if seen.repeats(row) {
 				report(integrityError(m, row.cell.pk, "Primärschlüssel kommt mehrfach vor"))
