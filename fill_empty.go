@@ -32,40 +32,14 @@ func (d *DB) olderSchema(ctx context.Context) (bool, error) {
 	return d.instancesBelow(ctx, "schema_version", d.schemaVersion)
 }
 
-// fillEmpty füllt leere Zellen. Mit RequireBound merkt es sich danach die
-// Tabellen, in denen keine mehr entstehen können.
-func (d *DB) fillEmpty(ctx context.Context, batch int) error {
-	r := d.fillReformat()
-	if err := d.reformat(ctx, r, batch); err != nil || !d.opts.requireBound {
-		return err
-	}
-	states, err := d.reformatStates(ctx, r)
-	if err != nil {
-		return err
-	}
-	rejected := map[*field]bool{}
-	for _, m := range d.reg.ordered {
-		if states[m.table].done {
-			for _, f := range m.encryptedFields() {
-				rejected[f] = true
-			}
-		}
-	}
-	d.noEmpty.Store(&rejected)
-	return nil
-}
-
-// rejectsEmpty: ein leerer Blob ist in dieser Spalte keine fehlende Angabe mehr.
-func (d *DB) rejectsEmpty(f *field) bool {
-	rejected := d.noEmpty.Load()
-	return rejected != nil && (*rejected)[f]
-}
-
 // reopenFill lässt eine Tabelle von vorn beginnen: sie kann wieder leere Zellen haben.
 func (d *DB) reopenFill(ctx context.Context, m *model) error {
-	_, err := d.q().ExecContext(ctx,
-		`DELETE FROM ormpp_migration_progress WHERE version = 0 AND step = ?`, d.fillReformat().step(m))
-	return err
+	for _, f := range m.encryptedFields() {
+		if err := d.dropMark(ctx, columnMark(filledMark, m.table, f.column)); err != nil {
+			return err
+		}
+	}
+	return d.dropMark(ctx, d.fillReformat().step(m))
 }
 
 func (m *model) encryptedFields() []*field {
@@ -81,7 +55,16 @@ func (m *model) encryptedFields() []*field {
 // fillTable ersetzt leere Blobs durch den verschlüsselten Leerwert, bei
 // Zeigerfeldern durch NULL. Was sich nicht füllen lässt, bleibt lesbar liegen.
 func (d *DB) fillTable(ctx context.Context, m *model, batch int) (clean bool, err error) {
-	fields := m.encryptedFields()
+	// Vermerkte Spalten waren schon gefüllt: was dort leer ist, wird nicht zu einem gültigen Wert.
+	var fields []*field
+	for _, f := range m.encryptedFields() {
+		if e := d.enforced.Load(); e == nil || !e.filled[m.table+"."+f.column] {
+			fields = append(fields, f)
+		}
+	}
+	if len(fields) == 0 {
+		return true, nil
+	}
 	conds := make([]string, len(fields))
 	for i, f := range fields {
 		conds[i] = fmt.Sprintf("length(%q) = 0", f.column)

@@ -69,8 +69,8 @@ type DB struct {
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
 
-	macKeys sync.Map                        // Hauptschlüssel → *macKeys (Verified)
-	noEmpty atomic.Pointer[map[*field]bool] // gefüllte Spalten unter RequireBound (fill_empty.go)
+	macKeys  sync.Map                    // Hauptschlüssel → *macKeys (Verified)
+	enforced atomic.Pointer[enforcement] // was beim Lesen zurückgewiesen wird (enforce.go)
 
 	lookup lookupState  // Suchindex der encrypted,lookup-Felder
 	format atomic.Int32 // Stand im Instanzregister
@@ -624,6 +624,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	// Vor dem Upgrade: auch seine Schritte lesen schon mit dem, was nachgewiesen ist.
+	for _, step := range []func(context.Context) error{d.reopenBinding, d.markFilled, d.loadEnforcement} {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
 	// Vor dem Upgrade: auch eines, das auf halbem Weg scheitert, kann schon
 	// Zeilen ohne Hash geschrieben haben.
 	if err := d.dropSealedMarks(ctx, st); err != nil {
@@ -692,8 +698,13 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.convertLookups(ctx, plan.BatchSize); err != nil {
 		return err
 	}
-	if err := d.fillEmpty(ctx, plan.BatchSize); err != nil {
+	if err := d.reformat(ctx, d.fillReformat(), plan.BatchSize); err != nil {
 		return err
+	}
+	for _, step := range []func(context.Context) error{d.markFilled, d.markBound, d.loadEnforcement} {
+		if err := step(ctx); err != nil {
+			return err
+		}
 	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
 		return err

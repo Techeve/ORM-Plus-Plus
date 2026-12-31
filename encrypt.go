@@ -334,8 +334,10 @@ func (d *DB) encryptStored(u *rowUpdate, guard encryptGuard, f *field, cell cell
 	if err != nil {
 		return err
 	}
-	// Mit RequireBound wird gar kein Klartext und nichts Ungebundenes übernommen.
-	if blob, _ := rawBytes(raw); d.opts.requireBound && len(blob) > 0 && (!encrypted || blob[0] == cipherUnbound) {
+	// Mit RequireBound wird gar kein Klartext übernommen.
+	blob, _ := rawBytes(raw)
+	plaintext := len(blob) > 0 && !encrypted && d.opts.requireBound
+	if plaintext || encrypted && blob[0] == cipherUnbound && d.rejectsUnbound(cell.table) {
 		return ErrUnboundCiphertext
 	}
 	if err := guard.admits(f, raw, encrypted); err != nil {

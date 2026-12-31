@@ -103,7 +103,7 @@ func (d *DB) startHeartbeat() {
 // Format an die anderen an.
 func (d *DB) heartbeat(ctx context.Context) error {
 	// Scheitert das, bleibt das Lebenszeichen trotzdem.
-	followUp := d.followFormat(ctx)
+	followUp := errors.Join(d.followFormat(ctx), d.followBinding(ctx))
 	res, err := d.q().ExecContext(ctx,
 		`UPDATE ormpp_instances SET last_heartbeat = ?, format = ? WHERE instance_id = ?`,
 		nowUTC().Format(timeFormat), d.format.Load(), d.instanceID.String())

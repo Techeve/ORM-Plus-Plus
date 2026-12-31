@@ -251,7 +251,7 @@ func (d *DB) indexFrom(m *model, f *field, key rowKey, value any) (any, error) {
 		return nil, err
 	}
 	blob, _ := rawBytes(value)
-	if len(blob) == 0 || d.opts.requireBound && blob[0] == cipherUnbound {
+	if len(blob) == 0 || blob[0] == cipherUnbound && d.rejectsUnbound(m.table) {
 		return nil, ErrUnboundCiphertext
 	}
 	plain, err := decryptValue(d.opts.keys, blob, cell, f.column)
