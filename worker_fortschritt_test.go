@@ -45,6 +45,10 @@ func (k *Kurve) Apply(e Event) error {
 
 var kurveMu sync.Mutex
 
+// knapp reicht jedem schnellen Aggregat auch auf einem langsamen Server, den
+// langsamen (5 s und mehr) nicht.
+const knapp = 3 * time.Second
+
 func gefaltet(name string) int {
 	kurveMu.Lock()
 	defer kurveMu.Unlock()
@@ -171,10 +175,10 @@ func TestProjektionUebergehtEinLangsamesAggregat(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
 	k.lege("a1", 1, 0)
-	k.lege("a2-langsam", 10, 40)
+	k.lege("a2-langsam", 10, 500)
 	k.lege("a3", 1, 0)
 	k.leere()
-	k.db.aggregateTimeout = 150 * time.Millisecond
+	k.db.aggregateTimeout = knapp
 	w := k.db.newRegionWorker("")
 	w.reconciled[k.m] = true
 	mussOk(t, w.processProjection(context.Background(), k.m))
@@ -189,9 +193,9 @@ func TestProjektionUebergehtEinLangsamesAggregat(t *testing.T) {
 func TestLangesAggregatSchreitetUeberSnapshotsFort(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
-	k.lege("lang", 40, 20)
+	k.lege("lang", 40, 150)
 	k.leere()
-	k.db.regionTimeout, k.db.aggregateTimeout, k.db.foldStep = 700*time.Millisecond, 500*time.Millisecond, 5
+	k.db.regionTimeout, k.db.aggregateTimeout, k.db.foldStep = knapp+time.Second, knapp, 5
 	w := k.db.newRegionWorker("")
 	k.bisFertig(w, func() bool { return len(k.zeilen()) == 1 })
 }
@@ -200,10 +204,10 @@ func TestNachprojektionKommtUeberMehrereLaeufe(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
 	for i := range 20 {
-		k.lege("viele-"+string(rune('a'+i)), 1, 40)
+		k.lege("viele-"+string(rune('a'+i)), 1, 300)
 	}
 	k.leere()
-	k.db.regionTimeout, k.db.foldChunk = 500*time.Millisecond, 4
+	k.db.regionTimeout, k.db.foldChunk = knapp, 4
 	w := k.db.newRegionWorker("")
 	k.bisFertig(w, func() bool { return len(k.zeilen()) == 20 && k.amEnde() })
 }
@@ -213,9 +217,9 @@ func TestSnapshotLaufUebergehtEinLangsamesAggregat(t *testing.T) {
 	k := kurvenDB(t)
 	k.m.opts.snapshotEvery = 1
 	k.lege("s1", 1, 0)
-	langsam := k.lege("s2-langsam", 10, 40)
+	langsam := k.lege("s2-langsam", 10, 500)
 	k.lege("s3", 1, 0)
-	k.db.aggregateTimeout = 150 * time.Millisecond
+	k.db.aggregateTimeout = knapp
 	err := k.db.maybeSnapshot(context.Background(), k.m, "")
 	if err == nil || !strings.Contains(err.Error(), langsam.ID().String()) {
 		t.Fatalf("Fehler nennt das langsame Aggregat nicht: %v", err)
