@@ -125,6 +125,7 @@ func TestNeueRegelMitDublettenHaeltDasUpgradeAn(t *testing.T) {
 		if err := upgrade.Migrate(context.Background()); !errors.Is(err, c.want) {
 			t.Errorf("%s: %v, erwartet %v", name, err, c.want)
 		}
+		upgrade.Close() // sein Abgleich baut sonst neben dem nächsten Fall weiter
 	}
 }
 
