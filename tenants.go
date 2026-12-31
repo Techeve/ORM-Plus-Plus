@@ -439,6 +439,7 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	events := 0 // nummeriert je Auszug: der Zähler der Region verriete die Last anderer Tenants
 	for _, m := range ordered {
 		if !m.tenanted() {
 			continue
@@ -447,7 +448,7 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 			return err
 		}
 		if m.kind == kindEventSourced {
-			if err := d.exportEvents(ctx, q, enc, m, id); err != nil {
+			if err := d.exportEvents(ctx, q, enc, m, id, &events); err != nil {
 				return err
 			}
 			if err := d.exportSnapshots(ctx, q, enc, m, id); err != nil {
@@ -536,7 +537,7 @@ func hiddenFields(m *model, rv reflect.Value) map[string]any {
 }
 
 // exportEvents schreibt den Event-Strom (Hot + Archiv) als CloudEvents-JSON.
-func (d *DB) exportEvents(ctx context.Context, q queryer, enc *json.Encoder, m *model, tenant ID) error {
+func (d *DB) exportEvents(ctx context.Context, q queryer, enc *json.Encoder, m *model, tenant ID, count *int) error {
 	query := fmt.Sprintf(`SELECT %s FROM %s WHERE tenant_id = ? ORDER BY aggregate_id, aggregate_seq`,
 		esEventSelect(m), esEventsFrom(m, true))
 	rows, err := q.QueryContext(ctx, query, tenant.String())
@@ -557,12 +558,13 @@ func (d *DB) exportEvents(ctx context.Context, q queryer, enc *json.Encoder, m *
 		if json.Valid(ce.Data) {
 			data = json.RawMessage(ce.Data)
 		}
+		*count++
 		// CloudEvents-1.0-JSON-Format (Attribute kleingeschrieben).
 		if err := enc.Encode(map[string]any{"type": "event", "model": m.name, "data": map[string]any{
 			"specversion": ce.SpecVersion, "id": ce.ID, "source": ce.Source, "type": ce.Type,
 			"subject": ce.Subject, "time": ce.Time, "datacontenttype": ce.DataContentType,
 			"data": data, "tenant": ce.Tenant.String(), "geo": ce.Geo,
-			"sequence": ce.Sequence, "aggregateseq": ce.AggregateSeq,
+			"sequence": *count, "aggregateseq": ce.AggregateSeq,
 		}}); err != nil {
 			return err
 		}
