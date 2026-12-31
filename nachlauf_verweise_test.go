@@ -2,7 +2,6 @@ package orm
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 )
