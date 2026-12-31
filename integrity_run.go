@@ -255,6 +255,10 @@ func (d *DB) sealModel(ctx context.Context, m *model) (int64, error) {
 	if err := d.checkUniqueKeys(ctx, m); err != nil {
 		return 0, err
 	}
+	// Ältere Instanzen können nach der Umstellung noch 'null' geschrieben haben.
+	if _, err := d.settleNulls(ctx, m, integrityBatch); err != nil {
+		return 0, err
+	}
 	n, err := d.sealTable(ctx, m, func(r *sealedRow) bool { return r.invalid != nil })
 	if err != nil {
 		return n, err

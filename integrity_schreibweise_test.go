@@ -265,3 +265,24 @@ func TestSiegelGebrocheneZahlImGanzzahlfeld(t *testing.T) {
 		}
 	}
 }
+
+// Schrieb eine ältere Instanz nach der Umstellung noch 'null', versiegelt SealExisting auch das.
+func TestVersiegelnNimmtSpaetesNullMit(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	store := newTestStore(t)
+	setup := func(db *DB) { Register[Antrag](db, CRUD(), Verified(SealOnly())) }
+	db, ctx := mussStarten(t, store, setup, siegelSchluessel), WithTenant(bg, SingleTenant)
+	db = nachUmstellung(t, db, store, setup)
+	a := neuerAntrag(t, db, ctx)
+	vonHand(t, db, `UPDATE "antrag" SET "freigabe" = 'null', "row_mac" = NULL`)
+
+	n, err := db.SealExisting(bg)
+	if err != nil || n != 1 {
+		t.Fatalf("SealExisting: %d %v", n, err)
+	}
+	db = nachUmstellung(t, db, store, antragSetup)
+	if got := mussLesen[Antrag](t, db, ctx, a.ID); got.Freigabe != nil {
+		t.Errorf("Freigabe: %+v", got.Freigabe)
+	}
+}

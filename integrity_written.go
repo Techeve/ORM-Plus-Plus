@@ -165,15 +165,20 @@ func (d *DB) nullReformat() reformat {
 	return reformat{
 		name:    "json-null",
 		applies: func(m *model) bool { return len(m.neverNullColumns()) > 0 },
-		convert: func(ctx context.Context, m *model, batch int) (bool, error) {
-			err := d.fixNulls(ctx, m, batch)
-			if err != nil && isDataError(ctx, err) { // etwa eine Spalte, die noch NOT NULL ist
-				slog.Warn("orm: 'null' lässt sich nicht auf NULL umstellen und bleibt gültig", "tabelle", m.table, "fehler", err)
-				return false, nil
-			}
-			return err == nil, err
-		},
+		convert: d.settleNulls,
 	}
+}
+
+func (d *DB) settleNulls(ctx context.Context, m *model, batch int) (bool, error) {
+	if len(m.neverNullColumns()) == 0 {
+		return true, nil
+	}
+	err := d.fixNulls(ctx, m, batch)
+	if err != nil && isDataError(ctx, err) { // etwa eine Spalte, die noch NOT NULL ist
+		slog.Warn("orm: 'null' lässt sich nicht auf NULL umstellen und bleibt gültig", "tabelle", m.table, "fehler", err)
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (m *model) neverNullColumns() (columns []string) {
