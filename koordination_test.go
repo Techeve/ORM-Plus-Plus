@@ -139,6 +139,8 @@ func TestCheckpointNurVomBekanntenStand(t *testing.T) {
 	db, _ := postenDB(t)
 	bg := context.Background()
 	m := db.reg.byName["Ticket"]
+	_, err := db.claimCheckpoint(bg, m, "test", "local")
+	mussOk(t, err)
 	for _, s := range []struct {
 		from checkpoint
 		to   int64

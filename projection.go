@@ -36,6 +36,37 @@ func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64,
 	return cp.seq, err
 }
 
+// claimCheckpoint liest den Stand eines Konsumenten und legt seine Zeile vor
+// dem ersten Stapel an: Ein Umzug findet sie, auch wenn er ihn nicht kennt.
+func (d *DB) claimCheckpoint(ctx context.Context, m *model, consumer, geo string) (checkpoint, error) {
+	held, err := hasCheckpoint(ctx, d.qr(), consumer, geo)
+	if err != nil {
+		return checkpoint{}, err
+	}
+	if !held {
+		err = d.Tx(ctx, func(tx Tx) error {
+			// Die Sperre der Region ordnet die Zeile vor oder hinter einen Umzug.
+			if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+				return err
+			}
+			_, err := tx.q().ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model)
+				VALUES (?, ?, 0, ?) ON CONFLICT (consumer, geo) DO NOTHING`, consumer, geo, m.table)
+			return err
+		})
+		if err != nil {
+			return checkpoint{}, err
+		}
+	}
+	return readCheckpoint(ctx, d.qr(), consumer, geo)
+}
+
+func hasCheckpoint(ctx context.Context, q queryer, consumer, geo string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&n)
+	return n > 0, err
+}
+
 // errCheckpointMoved: ein anderer Worker war schneller; die Tx mit den
 // Wirkungen des Stapels rollt zurück, der Lauf liest den Stand neu.
 var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschrieben")
@@ -43,17 +74,11 @@ var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschr
 // advanceCheckpoint setzt den Checkpoint eines Konsumenten von from auf to,
 // aber nur, wenn er noch auf from steht. Eine Lease kann mitten in der Arbeit
 // ablaufen; erst diese Bedingung verhindert, dass zwei Worker dieselben
-// Events verarbeiten.
+// Events verarbeiten. Die Zeile legt claimCheckpoint an.
 func advanceCheckpoint(ctx context.Context, q queryer, m *model, consumer, geo string, from checkpoint, to int64) error {
-	query, args := `UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
-		[]any{to, m.table, consumer, geo, from.seq, from.epoch}
-	if from == (checkpoint{}) {
-		query, args = `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model) VALUES (?, ?, ?, ?)
-			ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq, model = excluded.model
-			WHERE ormpp_checkpoints.seq = 0 AND ormpp_checkpoints.epoch = 0`,
-			[]any{consumer, geo, to, m.table}
-	}
-	res, err := q.ExecContext(ctx, query, args...)
+	res, err := q.ExecContext(ctx,
+		`UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
+		to, m.table, consumer, geo, from.seq, from.epoch)
 	if err != nil {
 		return err
 	}
@@ -244,7 +269,7 @@ func (w *regionWorker) projectRegion(ctx context.Context, m *model, consumer, ge
 }
 
 func (w *regionWorker) projectRegionBatch(ctx context.Context, m *model, consumer, geo string) (done bool, err error) {
-	cp, err := readCheckpoint(ctx, w.qr(), consumer, geo)
+	cp, err := w.claimCheckpoint(ctx, m, consumer, geo)
 	if err != nil {
 		return false, err
 	}
@@ -585,7 +610,7 @@ func (w *regionWorker) processReactor(ctx context.Context, r *reactor) error {
 // reactRegion stellt dem Reaktor die neuen Events einer Region zu.
 func (d *DB) reactRegion(ctx context.Context, m *model, r *reactor, consumer, geo string) error {
 	for {
-		cp, err := readCheckpoint(ctx, d.qr(), consumer, geo)
+		cp, err := d.claimCheckpoint(ctx, m, consumer, geo)
 		if err != nil {
 			return err
 		}
