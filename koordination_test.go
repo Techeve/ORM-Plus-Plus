@@ -347,7 +347,13 @@ func TestReaktor(t *testing.T) {
 	}
 	wait(letztes)
 	// Der Fehlversuch hinterlässt nichts, das Event kam danach genau einmal an.
-	if n, err := Repo[Posten](db).Query(a).Count(); n != 1 || err != nil || gesehen[erstes] != 1 {
+	// Die Wirkungen stehen erst fest, wenn die Gruppe des Reaktors abschließt.
+	n, err := Repo[Posten](db).Query(a).Count()
+	for i := 0; i < 500 && n == 0 && err == nil; i++ {
+		time.Sleep(20 * time.Millisecond)
+		n, err = Repo[Posten](db).Query(a).Count()
+	}
+	if n != 1 || err != nil || gesehen[erstes] != 1 {
 		t.Errorf("%d Wirkungen, %d Zustellungen (%v)", n, gesehen[erstes], err)
 	}
 

@@ -873,7 +873,7 @@ func (a *Aggregate) lockRegion(ctx context.Context, q queryer, p *pendingAppend)
 		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
 	}
 	row, args := d.stateRowLock(m, p.geo, p.tenant, a.id.String())
-	if d.dial.lazyRowLocks() { // in einer Anweisung käme die Region zuerst
+	if d.dial.yugabyte() { // in einer Anweisung käme die Region zuerst
 		if _, err := q.ExecContext(ctx, row, args...); err != nil {
 			return err
 		}
