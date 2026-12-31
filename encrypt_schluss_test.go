@@ -62,3 +62,19 @@ func TestEncryptFieldsFruehererAbschlussWirdVermerkt(t *testing.T) {
 	}
 	abgelehnt(t, store, "daten", "Daten", ids[0])
 }
+
+// Eine frühere Version konnte neben ersten Geheimtexten nur die Freigabe hinterlassen, ohne Fortschritt.
+func TestEncryptFieldsUnterbrochenOhneFortschrittLaeuftWeiter(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	ids := beutelAlt(t, store, 3)
+	weiter := haltBeutel(t, store, ids[1])
+	db, err := beutelNeu(t, store)
+	if err == nil {
+		t.Fatal("Halt blieb ohne Wirkung")
+	}
+	mustExec(t, db, `DELETE FROM ormpp_migration_progress WHERE step LIKE 'encrypt:%'`)
+	weiter(db)
+	_, err = beutelNeu(t, store)
+	mussOk(t, err)
+}
