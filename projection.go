@@ -334,6 +334,9 @@ func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggK
 	if err := d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil); err != nil {
 		return err
 	}
+	if key.geo, err = d.holdRegion(ctx, q, m, key, agg.version); err != nil {
+		return err
+	}
 	owned, args := ownedBy(m, key.tenant, []any{key.id})
 	res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned), args...)
 	if err != nil {
@@ -352,6 +355,24 @@ func (d *DB) rebuildAggregate(ctx context.Context, q queryer, m *model, key aggK
 		return err
 	}
 	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, inst.Elem(), agg.version)
+}
+
+// holdRegion hält die Region fest, in der das Aggregat jetzt liegt: Seit dem
+// Lesen der Schlüssel kann ein Umzug es verlegt haben.
+func (d *DB) holdRegion(ctx context.Context, q queryer, m *model, key aggKey, version int64) (string, error) {
+	owned, args := ownedBy(m, key.tenant, []any{key.id})
+	now := fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ?%s ORDER BY aggregate_seq DESC LIMIT 1`,
+		esEventsTable(m), owned)
+	for range appendRetries {
+		held, err := d.holdEvent(ctx, q, m, key.id, key.tenant, version, key.geo)
+		if err != nil || held {
+			return key.geo, err
+		}
+		if err := q.QueryRowContext(ctx, now, args...).Scan(&key.geo); err != nil {
+			return "", err
+		}
+	}
+	return "", errHomeMoved
 }
 
 type aggKey struct {
