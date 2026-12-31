@@ -277,6 +277,9 @@ func TestImportAbbruch(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = db.Tenants().Import(bg, mandant.ID, strings.NewReader(halb))
+	if !errors.Is(err, ErrImportIncomplete) {
+		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
+	}
 	if info, getErr := db.Tenants().Get(bg, mandant.ID); getErr != nil || info.Status != "archived" {
 		t.Fatalf("abgeschnittener Strom: Status %q, %v", info.Status, getErr)
 	}

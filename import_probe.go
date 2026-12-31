@@ -141,7 +141,7 @@ func (c *importCheck) claimUnique(m *model, vals []any) error {
 
 func uniqueKey(m *model, n int, rule []*field, vals []any) (key [16]byte, null bool) {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s/%d", m.table, n)
+	h.Write(fmt.Appendf(nil, "%s/%d", m.table, n))
 	for _, f := range rule {
 		i := slices.Index(m.fields, f)
 		if f.lookup {
@@ -156,7 +156,7 @@ func uniqueKey(m *model, n int, rule []*field, vals []any) (key [16]byte, null b
 				v = 0.0 // -0 und 0 sind in der Datenbank gleich
 			}
 		}
-		fmt.Fprintf(h, "|%q", fmt.Sprint(v))
+		h.Write(fmt.Appendf(nil, "|%q", fmt.Sprint(v)))
 	}
 	return [16]byte(h.Sum(nil)), false
 }
