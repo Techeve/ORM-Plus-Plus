@@ -228,11 +228,17 @@ func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 }
 
 func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error {
+	rv := reflect.ValueOf(e).Elem()
+	check := r.checksKey(ctx, rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
 	if err != nil {
 		return err
 	}
-	rv := reflect.ValueOf(e).Elem()
+	if check {
+		if err := r.keysFree(ctx, r.keyOf(rv)); err != nil {
+			return err
+		}
+	}
 	if err := r.checkLimits(ctx, rv, tenant, r.m.fields, vals, false); err != nil {
 		return err
 	}
@@ -279,7 +285,7 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 		return nil, ErrNotFound
 	}
 	// Mehrere Geo-Partitionen: welche Zeile gälte, wäre Zufall.
-	if len(list) > 1 && r.m.checksReads() {
+	if len(list) > 1 {
 		return nil, integrityError(r.m, id.String(), "Primärschlüssel kommt mehrfach vor")
 	}
 	return list[0], nil
@@ -485,7 +491,7 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 
 func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err error) {
 	rv := reflect.ValueOf(e).Elem()
-	blank := r.blankOnInsert(rv)
+	blank, check := r.blankOnInsert(rv), r.checksKey(ctx, rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
 	// Vorgaben behält nur eine angelegte Zeile: ein neuer Versuch muss die Felder wieder leer sehen.
 	undo := func() {
@@ -515,9 +521,11 @@ func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err 
 	d := r.h.db()
 	switch {
 	case r.m.opts.verified:
-		return r.upsertSealed(ctx, rv, tenant, vals, current)
+		return r.upsertSealed(ctx, rv, tenant, vals, current, check)
 	case d.geoEngine(r.m) && r.m.sqlc.upsertUpdate != "":
-		return r.upsertMoved(ctx, rv, tenant, vals, current)
+		return r.upsertMoved(ctx, rv, tenant, vals, current, check)
+	case d.geoEngine(r.m):
+		return r.upsertFixed(ctx, rv, tenant, vals, check)
 	}
 	return r.upsertNative(ctx, rv, vals, current)
 }
@@ -543,7 +551,7 @@ func (r *repo[T]) upsertNative(ctx context.Context, rv reflect.Value, vals, curr
 // upsertMoved: erst UPDATE nach pk, bei 0 Zeilen INSERT. Außerhalb des
 // Heimat-Kontexts findet das UPDATE den Datensatz in jeder Region, ein
 // ON CONFLICT träfe nur das Context-Geo.
-func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
+func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any, check bool) error {
 	m := r.m
 	uvals := make([]any, 0, len(m.updateFields)+2)
 	for _, f := range m.updateFields {
@@ -563,10 +571,15 @@ func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, 
 		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
 			return err
 		}
+		bound := repo[T]{h: h, m: m}
+		if check {
+			if err := bound.keysFree(ctx, bound.keyOf(rv)); err != nil {
+				return err
+			}
+		}
 		if _, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...); err != nil {
 			return constraintErr(err, ErrInvalidReference)
 		}
-		bound := repo[T]{h: h, m: m}
 		bound.startVersion(rv)
 		return nil
 	})

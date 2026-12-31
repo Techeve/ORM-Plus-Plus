@@ -289,7 +289,7 @@ func (d *DB) scopeSwap(query string, args []any, geo string, seen []byte) (strin
 // upsertSealed liest, prüft und ändert oder legt an; ein ON CONFLICT DO UPDATE
 // überschriebe die Zeile ungeprüft. vals sind die Werte des Inserts, current die
 // für eine vorhandene Zeile.
-func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any) error {
+func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any, check bool) error {
 	d, m := r.h.db(), r.m
 	pk := rv.FieldByIndex(m.pk.index).Interface().(ID).String()
 	if !r.h.inTx() {
@@ -298,7 +298,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			row, seen, err := d.readForSwap(ctx, m, pk, tenant)
 			switch {
 			case errors.Is(err, ErrNotFound):
-				done, err = r.insertNew(ctx, r.h, rv, vals)
+				done, err = r.insertIfFree(ctx, r.h, rv, vals, check)
 			case err == nil && seen != nil:
 				done, err = r.rewrite(ctx, r.h, rv, row, tenant, current, seen)
 			}
@@ -323,7 +323,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			if done, err := r.insertNew(ctx, h, rv, vals); done || err != nil {
+			if done, err := r.insertIfFree(ctx, h, rv, vals, check); done || err != nil {
 				return err
 			}
 		}
