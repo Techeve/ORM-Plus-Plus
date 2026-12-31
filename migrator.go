@@ -539,7 +539,7 @@ func (d *DB) retireOldTables(ctx context.Context) error {
 	}
 	for tbl := range d.replaces() {
 		// Trigger fallen mit der Tabelle.
-		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("DROP TABLE IF EXISTS %q", tbl)); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s entfernen: %w", tbl, err)
 		}
 		if err := d.dropLeftovers(ctx, tbl); err != nil {
@@ -638,10 +638,9 @@ func (d *DB) dropColumn(ctx context.Context, table, column string) error {
 		return err
 	}
 	for _, name := range indexes {
-		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %q", name)); err != nil {
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("DROP INDEX IF EXISTS %q", name)); err != nil {
 			return err
 		}
 	}
-	_, err = d.q().ExecContext(ctx, fmt.Sprintf("ALTER TABLE %q DROP COLUMN %q", table, column))
-	return err
+	return d.execDDL(ctx, d.q(), fmt.Sprintf("ALTER TABLE %q DROP COLUMN %q", table, column))
 }

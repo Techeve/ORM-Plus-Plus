@@ -80,6 +80,7 @@ type DB struct {
 	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
 	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
 	afterModelMove func(string)  // Testhaken: nach jedem umgezogenen Model
+	lockPatience   time.Duration // wie lange eine DDL auf ihre Sperre wartet; 0 = Standard
 	regionTimeout  time.Duration // Frist je Region und Aufgabe
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
@@ -732,10 +733,16 @@ func (d *DB) install(ctx context.Context, st schemaState, sum string) error {
 // Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
 // Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
 // legt diese das Objekt an.
+//
+// Eine Sperre, die nicht frei wird, hält den Aufruf höchstens ddlLockPatience auf.
 func (d *DB) execDDL(ctx context.Context, q queryer, stmt string) error {
+	return d.retryLocked(ctx, ddlObject(stmt), func() error { return d.applyDDL(ctx, q, stmt) })
+}
+
+func (d *DB) applyDDL(ctx context.Context, q queryer, stmt string) error {
 	deadline := time.Now().Add(ddlVisibleTimeout)
 	for conflicts := 0; ; {
-		_, err := q.ExecContext(ctx, stmt)
+		_, err := q.ExecContext(ctx, d.boundedDDL(stmt))
 		if err == nil {
 			return nil
 		}
