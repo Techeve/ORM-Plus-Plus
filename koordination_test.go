@@ -442,7 +442,7 @@ func TestMigrationWiederaufnahme(t *testing.T) {
 		MigrationTo(db, 2, ReplaceModel[CustomerV1, Account](func(_ context.Context, old CustomerV1) (Account, error) {
 			aufrufe++
 			if scheitern && aufrufe == 3 {
-				return Account{}, errors.New("abbruch")
+				return Account{}, context.Canceled
 			}
 			return Account{Name: old.Name}, nil
 		}))

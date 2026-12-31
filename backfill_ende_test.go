@@ -34,17 +34,18 @@ func TestBackfillEndetBeimStandSeinesBeginns(t *testing.T) {
 	alt := mussStarten(t, store, kundenGen1())
 	mussEinfuegen(t, alt, einzeln, &Customer{Name: "a"}, &Customer{Name: "b"}, &Customer{Name: "c"})
 	var aufrufe atomic.Int32
-	zulauf := 0
+	stapel, zulauf := 0, 0
 
 	neu := nlMigriere(t, store, nlZaehlend(&aufrufe), MigrationPlan{BatchSize: 1}, func() {
+		stapel++
 		if zulauf < 20 {
 			zulauf++
 			mussEinfuegen(t, alt, einzeln, &Customer{Name: "neu"})
 		}
 	})
 
-	if n := aufrufe.Load(); n != 3 {
-		t.Fatalf("%d Umrechnungen im Umbau, erwartet 3", n)
+	if stapel != 3 {
+		t.Fatalf("%d Stapel im Umbau, erwartet 3", stapel)
 	}
 	nlNachlauf(t, neu)
 	if n, err := Query[Account](neu, einzeln).Count(); err != nil || n != int64(3+zulauf) {
