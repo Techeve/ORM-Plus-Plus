@@ -45,7 +45,6 @@ type importSnapshot struct {
 type pending struct {
 	rows   []pendingRow
 	events []pendingEvent
-	snaps  []pendingSnap
 	bytes  int // Länge der gesammelten Sätze im Strom
 }
 
@@ -57,6 +56,8 @@ type pendingRow struct {
 
 type pendingEvent struct {
 	m        *model
+	agg      ID
+	event    Event // was Apply beim Falten bekommt
 	aggID    string
 	aggSeq   int64
 	eventID  string
@@ -65,15 +66,7 @@ type pendingEvent struct {
 	data     string
 }
 
-type pendingSnap struct {
-	m       *model
-	aggID   string
-	aggSeq  int64
-	takenAt string
-	state   []byte
-}
-
-func (p *pending) len() int { return len(p.rows) + len(p.events) + len(p.snaps) }
+func (p *pending) len() int { return len(p.rows) + len(p.events) }
 
 // importKey benennt ein Aggregat oder eine Zeile des Stroms.
 type importKey struct {
@@ -166,7 +159,7 @@ func (s *exportStream) add(p *pending, rec importRecord) error {
 	case "event":
 		return s.addEvent(p, m, rec.Data)
 	case "snapshot":
-		return s.addSnapshot(p, m, rec.Data)
+		return s.addSnapshot(m, rec.Data)
 	}
 	return invalidExport("unbekannter Satztyp %q", rec.Type)
 }
@@ -251,6 +244,9 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		}
 		vals = append(vals, v)
 	}
+	if err := checkImportRow(m, rv, vals); err != nil {
+		return pendingRow{}, id, fmt.Errorf("orm: Import: %w", err)
+	}
 	vals = append(vals, tenant.String(), geo)
 	if m.opts.geoMode == geoFlexible {
 		vals = append(vals, replicas)
@@ -264,6 +260,20 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		vals = append(vals, mac)
 	}
 	return pendingRow{m: m, vals: vals}, id, nil
+}
+
+// checkImportRow prüft, was das Einfügen ablehnte: enum und leere Pflichtverweise
+// mit Fremdschlüssel. vals beginnt mit den Feldern.
+func checkImportRow(m *model, rv reflect.Value, vals []any) error {
+	for i, f := range m.fields {
+		if err := checkEnum(m, f, rv.FieldByIndex(f.index)); err != nil {
+			return err
+		}
+		if f.hasFK && vals[i] == (ID{}).String() {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, m.name, f.name)
+		}
+	}
+	return nil
 }
 
 func decodeImportRow(m *model, raw json.RawMessage, hidden map[string]json.RawMessage) (reflect.Value, error) {
@@ -308,7 +318,7 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 	switch {
 	case aggErr != nil || agg.IsZero():
 		return invalidExport("Event %s: subject %q ist keine ID", m.name, ev.Subject)
-	case idErr != nil || s.eventIDs[eventID]:
+	case idErr != nil || eventID.IsZero() || s.eventIDs[eventID]:
 		return invalidExport("Event %s: ID %q ist ungültig oder doppelt", m.name, ev.ID)
 	case !storableTime(ev.Time):
 		return invalidExport("Event %s: Jahr außerhalb 0 bis 9999", m.name)
@@ -319,19 +329,27 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 	if problem := documentProblem(ev.Data); problem != "" {
 		return invalidExport("Event %s %s: %s", m.name, agg, problem)
 	}
-	if _, _, err := d.decodePayload(m, ev.Type, ev.Data); err != nil {
+	payload, decl, err := d.decodePayload(m, ev.Type, ev.Data)
+	if err != nil {
+		return invalidExport("Event %s %s: %w", m.name, agg, err)
+	}
+	occurred := ev.Time.UTC().Format(timeFormat)
+	at, err := time.Parse(time.RFC3339Nano, occurred) // wie später aus dem Log gelesen
+	if err != nil {
 		return invalidExport("Event %s %s: %w", m.name, agg, err)
 	}
 	s.eventIDs[eventID], s.lastSeq[importKey{m, agg}] = true, ev.AggregateSeq
 	p.events = append(p.events, pendingEvent{
-		m: m, aggID: agg.String(), aggSeq: ev.AggregateSeq, eventID: eventID.String(),
-		occurred: ev.Time.UTC().Format(timeFormat), typeID: typeID, data: string(ev.Data),
+		m: m, agg: agg, aggID: agg.String(), aggSeq: ev.AggregateSeq, eventID: eventID.String(),
+		event:    Event{Type: decl.name, Version: decl.version, Time: at, Seq: ev.AggregateSeq, Payload: payload},
+		occurred: occurred, typeID: typeID, data: string(ev.Data),
 	})
 	return nil
 }
 
-// Die Ereignisse eines Models stehen im Strom vor seinen Snapshots.
-func (s *exportStream) addSnapshot(p *pending, m *model, raw json.RawMessage) error {
+// Snapshots werden geprüft, aber nicht übernommen. Die Ereignisse eines Models
+// stehen im Strom vor ihnen.
+func (s *exportStream) addSnapshot(m *model, raw json.RawMessage) error {
 	if m.kind != kindEventSourced {
 		return invalidExport("Snapshot für %s, das Model ist nicht event-sourced", m.name)
 	}
@@ -351,30 +369,27 @@ func (s *exportStream) addSnapshot(p *pending, m *model, raw json.RawMessage) er
 	if err != nil || !storableTime(taken) {
 		return invalidExport("Snapshot %s %s: taken_at %q ist keine Zeit", m.name, agg, sn.TakenAt)
 	}
-	state, err := snapshotState(m, agg, sn)
-	if err != nil {
+	if err := checkSnapshotState(m, agg, sn); err != nil {
 		return invalidExport("Snapshot %s %s: Zustand nicht lesbar: %w", m.name, agg, err)
 	}
 	s.snapSeq[key] = sn.AggregateSeq
-	p.snaps = append(p.snaps, pendingSnap{m: m, aggID: agg.String(), aggSeq: sn.AggregateSeq,
-		takenAt: taken.UTC().Format(timeFormat), state: state})
 	return nil
 }
 
-// snapshotState liefert den zu speichernden Zustand, geprüft wie beim Laden.
-func snapshotState(m *model, id ID, sn importSnapshot) (state []byte, err error) {
+// checkSnapshotState prüft den Zustand wie beim Laden.
+func checkSnapshotState(m *model, id ID, sn importSnapshot) (err error) {
 	candidates := [][]byte{sn.State}
 	if sn.StateBase64 != nil {
 		candidates = [][]byte{sn.StateBase64}
 	} else if older := olderBinaryState(m, sn.State); older != nil {
 		candidates = [][]byte{older, sn.State}
 	}
-	for _, state = range candidates {
+	for _, state := range candidates {
 		if err = restores(m, id, state); err == nil {
-			return state, nil
+			return nil
 		}
 	}
-	return nil, err
+	return err
 }
 
 // olderBinaryState: ältere Exporte schrieben binäre Zustände als Base64-Text nach "state".

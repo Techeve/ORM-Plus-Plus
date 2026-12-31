@@ -22,6 +22,12 @@ func (w *wechselnderStrom) Seek(offset int64, whence int) (int64, error) {
 	return w.Reader.Seek(offset, whence)
 }
 
+// importiereHalb besteht die Prüfung und scheitert beim Einspielen ohne Schlusszeile.
+func importiereHalb(db *DB, tenant ID, strom []byte) error {
+	r := &wechselnderStrom{Reader: bytes.NewReader(strom), danach: ohneSchlusszeile(strom)}
+	return db.Tenants().Import(context.Background(), tenant, r)
+}
+
 // Bricht das Schreiben ab, bleiben keine Ereignisse des halben Imports im Log.
 func TestAbgebrochenerImportRaeumtEreignisseWeg(t *testing.T) {
 	t.Parallel()

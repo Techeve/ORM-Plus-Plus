@@ -277,6 +277,11 @@ func TestImportAbbruch(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = db.Tenants().Import(bg, mandant.ID, strings.NewReader(halb))
+	if info, getErr := db.Tenants().Get(bg, mandant.ID); getErr != nil || info.Status != "archived" {
+		t.Fatalf("abgeschnittener Strom: Status %q, %v", info.Status, getErr)
+	}
+	// Erst ein Abbruch beim Schreiben hinterlässt einen Teilstand.
+	err = db.Tenants().Import(bg, mandant.ID, &wechselnderStrom{Reader: bytes.NewReader(strom.Bytes()), danach: []byte(halb)})
 	if !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
 	}

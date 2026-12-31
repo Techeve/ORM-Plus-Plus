@@ -112,12 +112,6 @@ func TestImportBinaererSnapshot(t *testing.T) {
 		if err := importiere(db, tenant, []byte(s)); err != nil {
 			t.Fatalf("%s: Import: %v", name, err)
 		}
-		var state []byte
-		mussOk(t, db.q().QueryRowContext(bg, `SELECT state FROM bin_ticket_snapshots WHERE aggregate_id = ?`,
-			tk.ID().String()).Scan(&state))
-		if !bytes.HasPrefix(state, []byte{0xff, 0x00}) {
-			t.Fatalf("%s: Zustand %q", name, state)
-		}
 		geladen, err := Load[BinTicket](ctx, db, tk.ID())
 		if err != nil || geladen.Title != "binär" {
 			t.Fatalf("%s: Load: %v", name, err)

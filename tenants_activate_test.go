@@ -82,7 +82,7 @@ func TestActivateNachAbgebrochenemImport(t *testing.T) {
 	for range importBatch + 1 {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
-	if err := importiere(db, tenant, ohneSchlusszeile(sicherung(t, db, saetze...))); !errors.Is(err, ErrImportIncomplete) {
+	if err := importiereHalb(db, tenant, sicherung(t, db, saetze...)); !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("abgeschnittener Strom: %v", err)
 	}
 	for _, schritt := range []string{"abgebrochen", "danach archiviert"} {
