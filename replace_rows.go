@@ -202,7 +202,7 @@ func (d *DB) rowValues(cr *compiledReplace, n *newRow) (cols []string, vals []an
 		if err := checkEnum(m, f, fv); err != nil {
 			return nil, nil, err
 		}
-		v, err := encodeField(d, f, cell, fv)
+		v, err := encodeKept(d, f, cell, fv)
 		if err != nil {
 			return nil, nil, badRow(err)
 		}

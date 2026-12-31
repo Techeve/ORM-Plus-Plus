@@ -787,7 +787,7 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 	case !v.IsValid():
 		return one(nil, nil)
 	case f.json && !v.Type().AssignableTo(f.goType):
-		return one(encodeQueryValue(f, reflect.Indirect(v).Interface()))
+		return one(q.rawJSON(f, reflect.Indirect(v).Interface()))
 	case len(f.enum) > 0 && !slices.Contains(f.enum, v.String()):
 		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, v.String())
 	case f.ref != nil:
@@ -797,6 +797,25 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 		}
 	}
 	return one(encodeField(d, f, cell, v))
+}
+
+// rawJSON kodiert den fertigen Spaltenwert eines json-Felds wie encodeField:
+// ohne doppelte Schlüssel.
+func (q *queryBuilder[T]) rawJSON(f *field, value any) (any, error) {
+	stored, err := encodeQueryValue(f, value)
+	if err != nil {
+		return nil, err
+	}
+	var text []byte
+	switch v := reflect.ValueOf(stored); {
+	case v.Kind() == reflect.String:
+		text = []byte(v.String())
+	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
+		text = v.Bytes()
+	default:
+		return stored, nil
+	}
+	return stored, checkMembers(f.name, text)
 }
 
 // encryptedAssignment verschlüsselt für die Zeile cell; mit Suchindex sind es zwei Spalten.

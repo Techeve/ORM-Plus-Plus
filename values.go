@@ -70,17 +70,7 @@ const maxJSONDepth = 1000
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
 func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
-		if v.Kind() == reflect.Pointer && v.IsNil() {
-			return nil, nil // SQL-NULL statt JSON-null, damit IsNull greift
-		}
-		b, err := json.Marshal(v.Interface())
-		if err != nil {
-			return nil, fmt.Errorf("orm: %s als JSON: %w", f.name, err)
-		}
-		if err := checkJSON(f.name, b); err != nil {
-			return nil, err
-		}
-		return string(b), nil
+		return encodeJSON(f, v, checkJSON)
 	}
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
@@ -135,6 +125,29 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	default:
 		return v.Interface(), nil
 	}
+}
+
+func encodeJSON(f *field, v reflect.Value, check func(string, []byte) error) (any, error) {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil, nil // SQL-NULL statt JSON-null, damit IsNull greift
+	}
+	b, err := json.Marshal(v.Interface())
+	if err != nil {
+		return nil, fmt.Errorf("orm: %s als JSON: %w", f.name, err)
+	}
+	if err := check(f.name, b); err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+// encodeKept kodiert vorhandenen Bestand neu (Import, Umbau, Projektion):
+// Schon gespeicherte doppelte Schlüssel halten ihn nicht auf.
+func encodeKept(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
+	if f.dk == dJSON {
+		return encodeJSON(f, v, checkEncodable)
+	}
+	return encodeField(d, f, cell, v)
 }
 
 // checkStorable lehnt Werte ab, die eine Spalte nicht unverändert zurückgäbe.

@@ -2,6 +2,7 @@ package orm
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -18,8 +19,32 @@ func textProblem(s string) string {
 	return ""
 }
 
-// checkJSON prüft fertiges JSON, ehe es in ein json-Feld oder den Ereignis-Log geht.
+// checkJSON prüft neues JSON der Anwendung, ehe es in ein json-Feld oder den
+// Ereignis-Log geht.
 func checkJSON(name string, data []byte) error {
+	if err := checkEncodable(name, data); err != nil {
+		return err
+	}
+	return checkMembers(name, data)
+}
+
+// checkMembers lehnt doppelte Schlüssel ab: Welcher gilt, ist offen, und eine
+// Verified-Zeile ließe sich damit nicht versiegeln.
+func checkMembers(name string, data []byte) error {
+	if textMembers(data) < 2 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil || textMembers(data) == decodedMembers(v) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s: ein JSON-Schlüssel kommt doppelt vor", ErrInvalidValue, name)
+}
+
+// checkEncodable prüft, was auch für schon gespeichertes JSON gilt.
+func checkEncodable(name string, data []byte) error {
 	problem := documentProblem(data)
 	if problem == "" && escapedNUL(data) {
 		problem = "Text mit NUL-Byte lässt sich nicht speichern"

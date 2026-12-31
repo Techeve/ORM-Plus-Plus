@@ -253,7 +253,7 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 	vals := make([]any, 0, len(m.fields)+3)
 	cell := m.cell(tenant, id.String())
 	for _, f := range m.fields {
-		v, err := encodeField(d, f, cell, rv.FieldByIndex(f.index))
+		v, err := encodeKept(d, f, cell, rv.FieldByIndex(f.index))
 		if err != nil {
 			return pendingRow{}, id, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
 		}

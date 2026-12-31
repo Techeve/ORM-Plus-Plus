@@ -415,7 +415,7 @@ func readModelColumns(m *model) ([]string, []colKind) {
 func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) ([]any, error) {
 	row := []any{aggID}
 	for _, f := range m.fields {
-		v, err := encodeField(d, f, cellRef{}, rv.FieldByIndex(f.index))
+		v, err := encodeKept(d, f, cellRef{}, rv.FieldByIndex(f.index))
 		if err != nil {
 			return nil, aggregateFault(err)
 		}
