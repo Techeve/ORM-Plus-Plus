@@ -30,6 +30,7 @@ type appendJob struct {
 	state     []any     // Zeile des Read-Models
 	refs      []refLock // Ziele, die beim Schreiben noch bestehen müssen
 	top       int64     // Log-Spitze, die noch in der Region liegen muss; 0 = neu
+	topEvent  string    // ID des Events an der Spitze
 	lastSeq   int64     // Ergebnis: Geo-Sequenz des letzten Events
 	err       error
 	done      chan struct{} // geschlossen, wenn lastSeq oder err feststeht
@@ -189,18 +190,19 @@ func (d *DB) appendTogether(m *model, geo string, jobs []*appendJob) error {
 // insertAppends sperrt die Region, schreibt und liefert die Geo-Sequenz davor.
 func (d *DB) insertAppends(ctx context.Context, q queryer, m *model, geo string, jobs []*appendJob) (top int64, err error) {
 	var events, states [][]any
-	var pinned []string // Aggregate, die es schon gibt, und ihre Log-Spitzen
+	var pinned, topEvents []string // Aggregate, die es schon gibt, und ihre Log-Spitzen
 	var tops []int64
 	for _, j := range jobs {
 		events, states = append(events, j.events...), append(states, j.state)
-		if j.top > 0 && d.partModel(m) {
-			pinned, tops = append(pinned, j.aggregate), append(tops, j.top)
+		if j.top > 0 {
+			pinned, tops, topEvents = append(pinned, j.aggregate), append(tops, j.top), append(topEvents, j.topEvent)
 		}
 	}
 	inGeo, args := d.geoIs(geo, nil)
 	query := d.appendSQL(m, inGeo, len(pinned) > 0)
 	if len(pinned) > 0 {
-		args = append(args, pinned, tops, tops, pinned, len(pinned))
+		_, args = d.geoIs(geo, args)
+		args = append(args, pinned, tops, tops, pinned, topEvents, pinned, len(pinned))
 	}
 	args = append(append(args, columnArrays(events)...), columnArrays(states)...)
 
@@ -216,22 +218,24 @@ func (d *DB) insertAppends(ctx context.Context, q queryer, m *model, geo string,
 
 // appendSQL schreibt Events und Read-Model-Zeilen in einer Anweisung: Je weniger
 // Wege unter der Sperre liegen, desto früher ist die nächste Instanz dran. Mit
-// pinned schreibt sie nur, wenn jede Log-Spitze noch in der Region liegt; nach
-// einem Umzug bleibt pos leer und damit alles andere auch.
+// pinned schreibt sie nur, wenn jede Log-Spitze noch unverändert in der Region
+// liegt; nach einem Umzug oder ersetzten Log bleibt pos leer und damit alles
+// andere auch.
 func (d *DB) appendSQL(m *model, inGeo string, pinned bool) string {
 	logCols, logKinds := logColumns(m)
 	stateCols, stateKinds := readModelColumns(m)
 	atHome := ""
 	if pinned {
 		hold := "" // die Sperre der Region hält auch den Umzug auf
-		if !d.dial.serializesAppends() {
+		if !d.dial.serializesAppends() && d.partModel(m) {
 			hold = " FOR SHARE"
 		}
 		// Als Listen statt über unnest: Dessen Join bereitet YugabyteDB für
 		// 1024 Zeilen vor, das verdoppelte die Dauer eines Appends.
 		atHome = fmt.Sprintf(` WHERE (SELECT COUNT(*) FROM (SELECT 1 FROM %q WHERE %s
 	AND aggregate_id = ANY(?::text[]) AND aggregate_seq = ANY(?::bigint[])
-	AND aggregate_seq = (?::bigint[])[array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
+	AND aggregate_seq = (?::bigint[])[array_position(?::text[], aggregate_id)]
+	AND event_id = (?::text[])[array_position(?::text[], aggregate_id)]%s) AS held) = ?`,
 			esEventsTable(m), inGeo, hold)
 	}
 	return fmt.Sprintf(`WITH pos AS (SELECT (SELECT COALESCE(MAX(seq), 0) FROM %[1]q WHERE %[8]s) AS top%[9]s),

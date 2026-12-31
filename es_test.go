@@ -248,8 +248,8 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 	}
 
 	// Beweis, dass Load den Snapshot nutzt: alte Events entfernen (simuliert
-	// Archivierung) — der Zustand muss trotzdem vollständig sein.
-	if _, err := db.q().ExecContext(context.Background(), `DELETE FROM ticket_events WHERE aggregate_seq <= ?`, maxSeq); err != nil {
+	// Archivierung, die das jüngste Event stehen lässt) — der Zustand muss vollständig sein.
+	if _, err := db.q().ExecContext(context.Background(), `DELETE FROM ticket_events WHERE aggregate_seq < ?`, maxSeq); err != nil {
 		t.Fatalf("Events löschen: %v", err)
 	}
 	loaded, err := Load[Ticket](ctx, db, tk.ID())
