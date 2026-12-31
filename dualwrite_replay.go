@@ -122,6 +122,9 @@ func (d *DB) targetRows(ctx context.Context, tx Tx, m *model, pk, tenant, geo st
 // replayRow überträgt eine Alt-Zeile, wenn sich an ihr etwas geändert hat.
 func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueEntry, r oldRow,
 	origins map[oldKey]origin, st stepState) error {
+	if r.err != nil {
+		return r.err
+	}
 	o, known := origins[r.key()]
 	if known {
 		key, err := d.checkOrigin(cr.oldM.table, r.key(), o, st.complete)

@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -103,6 +104,9 @@ func encryptValue(p KeyProvider, plain []byte, cell cellRef, column string) ([]b
 	return sealValue(p, plain, cipherBound, aad)
 }
 
+// errKeyMissing: Der Wert lässt sich gerade nicht lesen, er kann heil sein.
+var errKeyMissing = errors.New("Schlüssel nicht verfügbar")
+
 func sealValue(p KeyProvider, plain []byte, version byte, aad []byte) ([]byte, error) {
 	id, key, err := p.CurrentKey()
 	if err != nil {
@@ -171,7 +175,7 @@ func decryptValue(p KeyProvider, blob []byte, cell cellRef, column string) ([]by
 	id := string(blob[2 : 2+idLen])
 	key, err := p.Key(id)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errKeyMissing, err)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {

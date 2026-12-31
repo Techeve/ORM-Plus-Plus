@@ -225,18 +225,42 @@ func claimEntry(ctx context.Context, q queryer, e *queueEntry) (bool, error) {
 	return err == nil, err
 }
 
+// queueRow legt eine Zeile, die der Umbau nicht übertragen kann, in die Warteschlange:
+// Der Nachlauf liest sie erneut, FinalizeMigration wartet auf sie.
+func (d *DB) queueRow(ctx context.Context, cr *compiledReplace, r oldRow, cause error) error {
+	return d.Tx(ctx, func(tx Tx) error {
+		// Nach einer Wiederaufnahme steht sie schon da.
+		if _, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue
+			WHERE tbl = ? AND pk = ? AND tenant_id = ? AND geo = ? AND op = 'insert' AND attempts > 0`,
+			cr.oldM.table, r.pk, r.tenant, r.geo); err != nil {
+			return err
+		}
+		now := nowUTC()
+		_, err := tx.q().ExecContext(ctx, `INSERT INTO ormpp_dualwrite_queue
+			(tbl, pk, op, changed_at, tenant_id, geo, attempts, last_error, retry_at)
+			VALUES (?, ?, 'insert', ?, ?, ?, 1, ?, ?)`,
+			cr.oldM.table, r.pk, now.Format(timeFormat), r.tenant, r.geo,
+			queueText(cause), now.Add(queueBackoff).Format(timeFormat))
+		return err
+	})
+}
+
+// queueText ist der Fehler, wie er am Eintrag steht.
+func queueText(cause error) string {
+	// PostgreSQL nimmt weder NUL noch zerschnittene Zeichen.
+	msg := strings.ReplaceAll(cause.Error(), "\x00", "")
+	return strings.ToValidUTF8(msg[:min(len(msg), queueErrorMax)], "")
+}
+
 // setAside vermerkt den Fehler am Eintrag; der nächste Versuch kommt später.
 func (d *DB) setAside(ctx context.Context, e queueEntry, cause error) error {
 	wait := min(queueBackoff<<min(e.attempts, 20), queueBackoffMax)
-	// PostgreSQL nimmt weder NUL noch zerschnittene Zeichen.
-	msg := strings.ReplaceAll(cause.Error(), "\x00", "")
-	msg = strings.ToValidUTF8(msg[:min(len(msg), queueErrorMax)], "")
 	slog.Error("orm: Änderung der alten Generation zurückgestellt",
 		"tabelle", e.tbl, "schluessel", e.pk, "versuche", e.attempts+1, "pause", wait, "fehler", cause)
 	_, err := d.q().ExecContext(ctx, `
 		UPDATE ormpp_dualwrite_queue SET attempts = attempts + 1, last_error = ?, retry_at = ?
 		WHERE id = ? AND tbl = ? AND pk = ?`,
-		msg, nowUTC().Add(wait).Format(timeFormat), e.id, e.tbl, e.pk)
+		queueText(cause), nowUTC().Add(wait).Format(timeFormat), e.id, e.tbl, e.pk)
 	return err
 }
 

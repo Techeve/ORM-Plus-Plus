@@ -247,6 +247,9 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 		if err := d.addMissingIndexes(ctx); err != nil {
 			return err
 		}
+		if err := d.warnQueued(ctx, pending); err != nil {
+			return err
+		}
 		if err := d.setPhase(ctx, &st, phaseDualWrite); err != nil {
 			return err
 		}
@@ -294,6 +297,7 @@ type oldRow struct {
 	geo    string
 	digest []byte // Stand der Zeile, für die Herkunft
 	size   int    // Bytes ihrer gelesenen Werte
+	err    error  // ungültig oder unlesbar: nur diese Zeile ist betroffen
 }
 
 // rawScopedCell liefert die Stelle einer Zeile, wenn tenant_id hinter den
@@ -311,6 +315,41 @@ func (m *model) rawScopedCell(raws []any) (cellRef, error) {
 		c.tenant, _ = rawString(raws[m.selectWidth()]) // wie versiegelt, nicht normalisiert
 	}
 	return c, nil
+}
+
+// readOldRow prüft und dekodiert eine gelesene Zeile. Ein Fehler steht an ihr, damit die
+// übrigen ankommen.
+func (d *DB) readOldRow(m *model, raws []any) oldRow {
+	i := m.selectWidth()
+	var r oldRow
+	r.pk, _ = rawString(raws[m.pkPos])
+	if m.tenanted() {
+		r.tenant, _ = rawString(raws[i])
+		i++
+	}
+	r.geo, _ = rawString(raws[i])
+
+	inst := reflect.New(m.goType)
+	rv := inst.Elem()
+	cell, err := m.rawScopedCell(raws)
+	// Alt-Struct einer Verified-Quelle: ungeprüft bekäme ein veränderter
+	// Wert in der neuen Tabelle einen gültigen Hash.
+	if err == nil && m.opts.verified {
+		_, err = d.verifyRow(m, cell, raws)
+	}
+	for i, f := range m.fields {
+		if err != nil {
+			break
+		}
+		err = decodeField(d, f, cell, rv.FieldByIndex(f.index), raws[i])
+	}
+	if err != nil {
+		r.err = badRow(err)
+		return r
+	}
+	r.ptr, r.pk = inst.Interface(), rv.FieldByIndex(m.pk.index).Interface().(ID).String()
+	r.digest = oldDigest(m, rv, raws, r.tenant, r.geo)
+	return r
 }
 
 // queryOldRows liest Zeilen der Alt-Tabelle (materialisiert, PK-sortiert), höchstens
@@ -339,32 +378,7 @@ func (d *DB) queryOldRows(ctx context.Context, q queryer, m *model, cond string,
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
-		inst := reflect.New(m.goType)
-		rv := inst.Elem()
-		cell, err := m.rawScopedCell(raws)
-		if err != nil {
-			return nil, badRow(err)
-		}
-		// Alt-Struct einer Verified-Quelle: ungeprüft bekäme ein veränderter
-		// Wert in der neuen Tabelle einen gültigen Hash.
-		if m.opts.verified {
-			if _, err := d.verifyRow(m, cell, raws); err != nil {
-				return nil, rowError(m, cell.pk, err)
-			}
-		}
-		for i, f := range m.fields {
-			if err := decodeField(d, f, cell, rv.FieldByIndex(f.index), raws[i]); err != nil {
-				return nil, rowError(m, cell.pk, badRow(err))
-			}
-		}
-		r := oldRow{ptr: inst.Interface(), pk: rv.FieldByIndex(m.pk.index).Interface().(ID).String()}
-		i := m.selectWidth()
-		if m.tenanted() {
-			r.tenant, _ = rawString(raws[i])
-			i++
-		}
-		r.geo, _ = rawString(raws[i])
-		r.digest = oldDigest(m, rv, raws, r.tenant, r.geo)
+		r := d.readOldRow(m, raws)
 		r.size = rawSize(raws)
 		total += r.size
 		out = append(out, r)

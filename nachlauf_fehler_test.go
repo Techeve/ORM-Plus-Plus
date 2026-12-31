@@ -121,25 +121,3 @@ func TestNachlaufVerbindungsfehlerIstKeinDatenfehler(t *testing.T) {
 
 	mussLesen[Account](t, neu, ctx, c.ID)
 }
-
-func TestBackfillFehlerNenntZeile(t *testing.T) {
-	t.Parallel()
-	for _, name := range []string{"kaputt", "leer", "panik"} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			store := newTestStore(t)
-			bg := context.Background()
-			var korrigiert atomic.Bool
-			var aufrufe atomic.Int32
-			alt := mussStarten(t, store, kundenGen1())
-			c := &Customer{Name: name}
-			mussEinfuegen(t, alt, WithTenant(bg, SingleTenant), c)
-
-			_, err := startDB(t, store, nlGen2(nlWaehlerisch(&korrigiert, &aufrufe)))
-
-			if err == nil || !strings.Contains(err.Error(), "customer "+c.ID.String()) {
-				t.Fatalf("Migrate: %v", err)
-			}
-		})
-	}
-}

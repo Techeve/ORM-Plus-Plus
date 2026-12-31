@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -68,16 +69,10 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 			break
 		}
 		started := time.Now()
-		err = d.Tx(ctx, func(tx Tx) error {
-			if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
-				return err
-			}
-			return d.writeProgress(ctx, tx.q(), version, cr.name, batch[len(batch)-1].pk, done+int64(len(batch)), "running")
-		})
-		if err != nil {
+		done += int64(len(batch))
+		if err := d.backfillBatch(ctx, cr, batch, complete, done); err != nil {
 			return fmt.Errorf("orm: Backfill %s: %w", cr.name, err)
 		}
-		done += int64(len(batch))
 		tail := batch[len(batch)-1]
 		last, after = tail.pk, &rowKey{pk: tail.pk, geo: tail.geo}
 		limit = nextLimit(batch, plan.BatchSize)
@@ -87,6 +82,46 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		throttleBatch(plan.Throttle, len(batch), started)
 	}
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
+}
+
+// backfillBatch überträgt einen Stapel und merkt, wie weit der Umbau ist. Scheitert er
+// an den Daten, geht er Zeile für Zeile.
+func (d *DB) backfillBatch(ctx context.Context, cr *compiledReplace, batch []oldRow, complete bool, done int64) error {
+	mark := func(q queryer) error {
+		return d.writeProgress(ctx, q, cr.version, cr.name, batch[len(batch)-1].pk, done, "running")
+	}
+	err := d.Tx(ctx, func(tx Tx) error {
+		if err := d.backfillRows(ctx, tx, cr, batch, complete); err != nil {
+			return err
+		}
+		return mark(tx.q())
+	})
+	if !queueable(ctx, err) {
+		return err
+	}
+	for _, r := range batch {
+		if err := d.backfillSingle(ctx, cr, r, complete); err != nil {
+			return err
+		}
+	}
+	return mark(d.q())
+}
+
+// backfillSingle legt eine Zeile, die scheitert, dem Nachlauf vor.
+func (d *DB) backfillSingle(ctx context.Context, cr *compiledReplace, r oldRow, complete bool) error {
+	err := d.Tx(ctx, func(tx Tx) error {
+		return d.backfillRows(ctx, tx, cr, []oldRow{r}, complete)
+	})
+	if !queueable(ctx, err) {
+		return err
+	}
+	return d.queueRow(ctx, cr, r, err)
+}
+
+// queueable: Liegt es an dieser Zeile, wartet sie. Ohne Schlüssel träfe es jede.
+func queueable(ctx context.Context, err error) bool {
+	return err != nil && isDataError(ctx, err) &&
+		!errors.Is(err, errNoMACKey) && !errors.Is(err, errKeyMissing)
 }
 
 // backfillRows rechnet den Stapel um, prüft die Verweise und schreibt dann.
@@ -101,6 +136,9 @@ func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch
 	}
 	rows := make([]*newRow, len(batch))
 	for i, r := range batch {
+		if r.err != nil {
+			return rowError(cr.oldM, r.pk, r.err)
+		}
 		if rows[i], err = d.convertKnown(ctx, cr, r, origins, complete); err != nil {
 			return rowError(cr.oldM, r.pk, err)
 		}
@@ -119,6 +157,24 @@ func (d *DB) backfillRows(ctx context.Context, tx Tx, cr *compiledReplace, batch
 	for _, n := range rows {
 		if err := d.writeRow(ctx, tx.q(), cr, n, nil); err != nil {
 			return rowError(cr.oldM, n.source.pk, err)
+		}
+	}
+	return nil
+}
+
+// warnQueued nennt je Tabelle, wie viele Zeilen auf den Nachlauf warten.
+func (d *DB) warnQueued(ctx context.Context, pending []versionSteps) error {
+	for _, vs := range pending {
+		for _, cr := range vs.replaces {
+			var n int
+			if err := d.q().QueryRowContext(ctx, `SELECT COUNT(*) FROM ormpp_dualwrite_queue
+				WHERE tbl = ? AND attempts > 0`, cr.oldM.table).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				slog.Warn("orm: Zeilen beim Umbau zurückgestellt, FinalizeMigration wartet auf sie",
+					"tabelle", cr.oldM.table, "anzahl", n)
+			}
 		}
 	}
 	return nil
