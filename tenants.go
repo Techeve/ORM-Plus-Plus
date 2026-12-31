@@ -452,6 +452,10 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor Export laufen")
 	}
+	layout, err := d.tableIDs(ctx)
+	if err != nil {
+		return err
+	}
 	// Ein gemeinsamer Lesestand für alle Tabellen: sonst enthielte der Auszug
 	// eine Zeile, deren Referenzziel erst nach dessen Tabelle entstand.
 	q, done, err := d.readSnapshot(ctx)
@@ -497,6 +501,9 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 				return err
 			}
 		}
+	}
+	if err := d.sameTables(ctx, layout); err != nil {
+		return err
 	}
 	// Schlusszeile: ohne sie ist ein abgeschnittener Strom von einem
 	// vollständigen nicht zu unterscheiden — ein halb geschriebener

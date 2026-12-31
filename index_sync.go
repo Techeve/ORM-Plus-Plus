@@ -150,6 +150,12 @@ func (x *indexSync) open(todo []indexSpec) []indexSpec {
 	return slices.DeleteFunc(todo, func(s indexSpec) bool { return x.hopeless[s.name] != "" })
 }
 
+func (x *indexSync) setWant(want []indexSpec) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.want = want
+}
+
 func (x *indexSync) note(err error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -171,9 +177,12 @@ func (x *indexSync) state() ([]indexSpec, string) {
 }
 
 // wantedIndexes sind die Indizes aller Models samt Event-Log und Archiv.
-func (d *DB) wantedIndexes() ([]indexSpec, error) {
+func (d *DB) wantedIndexes() ([]indexSpec, error) { return d.indexesOf(d.reg.ordered) }
+
+// indexesOf leitet die Indizes aus der tatsächlichen Ablage der Tabellen ab.
+func (d *DB) indexesOf(models []*model) ([]indexSpec, error) {
 	var want []indexSpec
-	for _, m := range d.reg.ordered {
+	for _, m := range models {
 		part, err := d.physicallyPartitioned(m)
 		if err != nil {
 			return nil, err
@@ -274,10 +283,10 @@ func (d *DB) syncStep(ctx context.Context, want []indexSpec) (fertig bool, err e
 
 // syncUntilDone wartet nach jedem Fehlschlag länger: ein Aufbau, der an Dubletten
 // scheitert, liest jedes Mal die ganze Tabelle.
-func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
+func (d *DB) syncUntilDone(ctx context.Context, models []*model) {
 	pause := d.indexRetry
 	for {
-		done, err := d.syncStep(ctx, want)
+		done, err := d.syncDeclared(ctx, models)
 		if ctx.Err() != nil {
 			return
 		}
@@ -298,10 +307,20 @@ func (d *DB) syncUntilDone(ctx context.Context, want []indexSpec) {
 	}
 }
 
+// syncDeclared leitet das Soll je Versuch neu ab: Ein Umbau kann die Tabellen
+// inzwischen anders abgelegt haben.
+func (d *DB) syncDeclared(ctx context.Context, models []*model) (bool, error) {
+	want, err := d.indexesOf(models)
+	if err != nil {
+		return false, err
+	}
+	d.indexes.setWant(want)
+	return d.syncStep(ctx, want)
+}
+
 // startIndexSync steht am Ende von Migrate. SQLite gleicht sofort ab, die
 // Server-Backends im Hintergrund.
 func (d *DB) startIndexSync(ctx context.Context) error {
-	// Vor der Goroutine gesammelt: danach werden die Models nicht mehr gelesen.
 	want, err := d.wantedIndexes()
 	if err != nil {
 		return err
@@ -314,7 +333,8 @@ func (d *DB) startIndexSync(ctx context.Context) error {
 	// Eigener Context: der von Migrate endet mit dem Aufruf.
 	bg, cancel := context.WithCancel(context.Background())
 	d.indexes.cancel = cancel
-	d.indexes.wg.Go(func() { d.syncUntilDone(bg, want) })
+	models := slices.Clone(d.reg.ordered) // eine Kopie: Register darf weiterlaufen
+	d.indexes.wg.Go(func() { d.syncUntilDone(bg, models) })
 	return nil
 }
 

@@ -134,14 +134,14 @@ func (d *DB) columnMissingWithRows(ctx context.Context, table, column string) (b
 
 // physicallyPartitioned: wie partModel, nur nach der Bestands-Tabelle statt der Deklaration.
 func (d *DB) physicallyPartitioned(m *model) (bool, error) {
-	if d.partModel(m) || !d.geoPartitioned() {
+	if !d.geoPartitioned() {
 		return d.partModel(m), nil
 	}
 	kind, err := d.dial.tableKind(d.q(), m.table)
 	if err != nil {
 		return false, fmt.Errorf("orm: Ablage von %s lesen: %w", m.table, err)
 	}
-	return kind == 'p', nil
+	return kind == 'p' || kind == 0 && d.partModel(m), nil
 }
 
 // ensureESTables legt Event-Log (partitioniert, wo nativ), Archiv- und
@@ -245,7 +245,7 @@ func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 	if m.tenanted() {
 		// FK von partitionierter Tabelle auf normale Tabelle ist erlaubt —
 		// der Tenant-FK bleibt in beiden Formen erhalten.
-		cols = append(cols, `tenant_id TEXT NOT NULL REFERENCES ormpp_tenants (tenant_id)`)
+		cols = append(cols, `tenant_id TEXT NOT NULL`+tenantReference)
 	}
 	cols = append(cols, `geo TEXT NOT NULL DEFAULT 'local'`)
 	if m.opts.geoMode == geoFlexible {
@@ -256,14 +256,8 @@ func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 		constraints = append(constraints, fmt.Sprintf("PRIMARY KEY (%s)", quoteAll(m.pk.column, "geo")))
 	}
 
-	for _, f := range m.fields {
-		// Kein FK auf ES-Read-Models (rebuildbare Artefakte) und keiner auf
-		// partitionierte Ziele — Prüfung dort engine-seitig.
-		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) && (keepFK == nil || keepFK(f.column)) {
-			constraints = append(constraints, fmt.Sprintf(
-				"FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s",
-				f.column, f.ref.table, f.ref.pkColumn(), f.refOn.sql()))
-		}
+	for _, f := range d.foreignKeyFields(m, keepFK) {
+		constraints = append(constraints, foreignKeyClause(f))
 	}
 
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table,
@@ -272,6 +266,26 @@ func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 		create += dial.partitionClause()
 	}
 	return d.withIndexes(m, create, part)
+}
+
+const tenantReference = ` REFERENCES ormpp_tenants (tenant_id)`
+
+// foreignKeyFields: die Verweise, für die die Tabelle eines CRUD-Models einen
+// Fremdschlüssel trägt. Keiner auf ES-Read-Models (rebuildbare Artefakte) und
+// keiner auf partitionierte Ziele — Prüfung dort engine-seitig.
+func (d *DB) foreignKeyFields(m *model, keepFK func(column string) bool) []*field {
+	var out []*field
+	for _, f := range m.fields {
+		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) && (keepFK == nil || keepFK(f.column)) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func foreignKeyClause(f *field) string {
+	return fmt.Sprintf("FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s",
+		f.column, f.ref.table, f.ref.pkColumn(), f.refOn.sql())
 }
 
 // withIndexes hängt an CREATE TABLE die Indizes und dann die Partitionen:
@@ -343,7 +357,7 @@ func esReadModelSQL(d *DB, m *model) []string {
 		cols = append(cols, esColumnDDL(dial, f))
 	}
 	if m.tenanted() {
-		cols = append(cols, `tenant_id TEXT NOT NULL REFERENCES ormpp_tenants (tenant_id)`)
+		cols = append(cols, `tenant_id TEXT NOT NULL`+tenantReference)
 	}
 	cols = append(cols,
 		`geo TEXT NOT NULL DEFAULT 'local'`,
