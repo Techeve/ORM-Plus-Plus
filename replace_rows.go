@@ -43,7 +43,30 @@ func rowError(m *model, pk string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if m.hasEncrypted {
+		err = redacted{err}
+	}
 	return fmt.Errorf("orm: Zeile %s %s: %w", m.table, pk, err)
+}
+
+// redacted nennt nur die Art eines Fehlers: Sein Text kann entschlüsselte Werte zitieren,
+// und er landet in Log und Warteschlange.
+type redacted struct{ cause error }
+
+func (e redacted) Unwrap() error { return e.cause }
+
+func (e redacted) Error() string {
+	for _, known := range []error{errNoMACKey, errKeyMissing, ErrRequiredField, ErrInvalidValue,
+		ErrInvalidReference, ErrReferenceInUse, ErrUniqueConflict, ErrIntegrity} {
+		if errors.Is(e.cause, known) {
+			return known.Error()
+		}
+	}
+	inner := e.cause
+	for next := errors.Unwrap(inner); next != nil; next = errors.Unwrap(inner) {
+		inner = next
+	}
+	return fmt.Sprintf("Fehler der Art %T", inner)
 }
 
 // convertKnown prüft den Eintrag zur Alt-Zeile, bevor dessen ID gilt.
