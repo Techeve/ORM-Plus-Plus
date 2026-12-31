@@ -84,6 +84,9 @@ func closeImport(ctx context.Context, q queryer, tenant ID, mark importMark) (bo
 // Import gilt; ein Archive während des Imports bleibt so erkennbar.
 func (j *importJob) mark(ctx context.Context) error {
 	err := j.t.d.Tx(ctx, func(tx Tx) error {
+		if err := j.checkStatus(ctx, tx.q()); err != nil {
+			return err
+		}
 		if j.previous != "active" {
 			if err := setTenantStatus(ctx, tx.q(), j.id, "active"); err != nil {
 				return err
@@ -97,6 +100,20 @@ func (j *importJob) mark(ctx context.Context) error {
 	})
 	if err == nil {
 		j.t.set(j.id, "importing")
+	}
+	return err
+}
+
+// checkStatus sperrt die Zeile des Tenants: Seit dem ersten Lesen darf sich sein
+// Status nicht geändert haben, die Prüfung dazwischen kann lange dauern.
+func (j *importJob) checkStatus(ctx context.Context, q queryer) error {
+	if _, err := q.ExecContext(ctx,
+		`UPDATE ormpp_tenants SET status = status WHERE tenant_id = ?`, j.id.String()); err != nil {
+		return err
+	}
+	info, err := scanTenant(q.QueryRowContext(ctx, tenantSelect+` WHERE t.tenant_id = ?`, j.id.String()))
+	if err == nil && info.Status != j.previous {
+		err = fmt.Errorf("%w: %s — der Status ist jetzt %q", ErrTenantBusy, j.id, info.Status)
 	}
 	return err
 }

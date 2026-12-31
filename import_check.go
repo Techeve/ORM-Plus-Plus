@@ -3,32 +3,9 @@ package orm
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"slices"
 )
-
-// checkStream prüft den ganzen Strom und was der Bestand anderer Tenants dagegen
-// hat, ohne zu schreiben: erst danach darf gelöscht werden.
-func (j *importJob) checkStream(ctx context.Context, r io.Reader) error {
-	seen := map[string]bool{} // Model/ID aller Zeilen und Aggregate des Stroms
-	var selfs []selfLink
-	err := j.stream(r).batches(func(p *pending) error {
-		links, err := j.checkBatch(ctx, p, seen)
-		selfs = append(selfs, links...)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	unseen := map[*model][]rowRef{}
-	for _, l := range selfs {
-		if !seen[l.m.name+"/"+l.target] {
-			unseen[l.m] = append(unseen[l.m], rowRef{f: l.f, target: l.target})
-		}
-	}
-	return j.judgeUnseen(ctx, unseen)
-}
 
 // judgeUnseen beurteilt Ziele, die der Strom nicht enthält.
 func (j *importJob) judgeUnseen(ctx context.Context, unseen map[*model][]rowRef) error {
@@ -40,49 +17,12 @@ func (j *importJob) judgeUnseen(ctx context.Context, unseen map[*model][]rowRef)
 	return nil
 }
 
-// checkBatch liefert die Selbstverweise des Stapels; sie sind erst am Ende prüfbar.
-func (j *importJob) checkBatch(ctx context.Context, p *pending, seen map[string]bool) ([]selfLink, error) {
-	d := j.t.d
-	if err := j.checkAggregateOwners(ctx, d.qr(), p); err != nil {
-		return nil, err
-	}
-	if err := j.checkRowOwners(ctx, d.qr(), p.rows); err != nil {
-		return nil, err
-	}
-	for _, e := range p.events {
-		seen[e.m.name+"/"+e.aggID] = true
-	}
-	var selfs []selfLink
-	free := map[*model]*refBatch{} // TenantFree-Ziele stehen nur in der Datenbank
-	unseen := map[*model][]rowRef{}
-	for _, row := range p.rows {
-		for _, ref := range row.refs() {
-			switch {
-			case ref.f.ref == row.m:
-			case !ref.f.ref.tenanted():
-				j.refBatch(free, row.m).add(row.m, ref.f, ref.target)
-			case !seen[ref.f.ref.name+"/"+ref.target]:
-				unseen[row.m] = append(unseen[row.m], ref)
-			}
-		}
-		selfs = append(selfs, row.takeSelfLinks()...)
-		seen[row.m.name+"/"+row.pk()] = true
-	}
-	if err := j.judgeUnseen(ctx, unseen); err != nil {
-		return nil, err
-	}
-	_, err := j.lookupRefs(ctx, d, free)
-	return selfs, err
-}
-
-// checkRowOwners: ohne Partitionen gilt der Schlüssel über alle Tenants, das
-// Einfügen scheiterte erst nach dem Leeren.
+// checkRowOwners lehnt Zeilen ab, deren ID schon einem anderen Tenant gehört, gleich
+// in welcher Region.
 func (j *importJob) checkRowOwners(ctx context.Context, q queryer, rows []pendingRow) error {
 	ids := map[*model][]string{}
 	for _, row := range rows {
-		if !j.t.d.partModel(row.m) {
-			ids[row.m] = append(ids[row.m], row.pk())
-		}
+		ids[row.m] = append(ids[row.m], row.pk())
 	}
 	for m, list := range ids {
 		found, err := foreignID(ctx, q, m.table, m.pkColumn(), j.id, list)
@@ -112,15 +52,61 @@ func foreignID(ctx context.Context, q queryer, table, column string, tenant ID, 
 	return "", nil
 }
 
-// claimAggregates sperrt und prüft die Aggregate eines Stapels in dessen Transaktion.
-func (j *importJob) claimAggregates(ctx context.Context, q queryer, p *pending) error {
-	if len(p.events)+len(p.snaps) == 0 {
+// claimIDs sperrt und prüft in der Transaktion eines Stapels die Schlüssel, die die
+// Datenbank nicht selbst über alle Tenants eindeutig hält.
+func (j *importJob) claimIDs(ctx context.Context, q queryer, p *pending) error {
+	var regional []pendingRow
+	for _, row := range p.rows {
+		if j.t.d.partModel(row.m) {
+			regional = append(regional, row)
+		}
+	}
+	if len(p.events)+len(regional) == 0 {
 		return nil
 	}
 	if err := lockAggregateIDs(ctx, q); err != nil {
 		return err
 	}
+	if err := j.checkRowOwners(ctx, q, regional); err != nil {
+		return err
+	}
 	return j.checkAggregateOwners(ctx, q, p)
+}
+
+// checkEventIDs: Kein anderer Tenant darf eine Ereignis-ID des Stroms tragen. Ein
+// Durchgang durch Log und Archiv, einen Index darauf gibt es nicht.
+func (j *importJob) checkEventIDs(ctx context.Context, ids map[ID]bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, m := range j.t.d.reg.ordered {
+		if m.kind != kindEventSourced || !m.tenanted() {
+			continue
+		}
+		if err := j.checkLogIDs(ctx, m, ids); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (j *importJob) checkLogIDs(ctx context.Context, m *model, ids map[ID]bool) error {
+	rows, err := j.t.d.qr().QueryContext(ctx,
+		fmt.Sprintf(`SELECT event_id FROM %s WHERE tenant_id <> ?`, esEventsFrom(m, true)), j.id.String())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id ID
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if ids[id] {
+			return fmt.Errorf("orm: Import: Ereignis %s gehört einem anderen Tenant: %w", id, ErrUniqueConflict)
+		}
+	}
+	return rows.Err()
 }
 
 // keyColumns nennt, wo die Schlüssel eines Models stehen.
@@ -167,9 +153,6 @@ func (p *pending) aggregates() map[*model][]string {
 	for _, e := range p.events {
 		out[e.m] = append(out[e.m], e.aggID)
 	}
-	for _, s := range p.snaps {
-		out[s.m] = append(out[s.m], s.aggID)
-	}
 	for m, ids := range out {
 		slices.Sort(ids)
 		out[m] = slices.Compact(ids)
@@ -192,6 +175,12 @@ type rowRef struct {
 }
 
 func (p pendingRow) pk() string { return p.vals[p.m.pkPos].(string) }
+
+// streamKey ist der Schlüssel einer Zeile oder eines Aggregats; id ist eine geprüfte ID.
+func streamKey(m *model, id string) importKey {
+	parsed, _ := ParseID(id)
+	return importKey{m, parsed}
+}
 
 // refs nennt die gesetzten Verweise der Zeile.
 func (p pendingRow) refs() []rowRef {
@@ -267,16 +256,20 @@ func (j *importJob) lookupRefs(ctx context.Context, h Handle, batches map[*model
 // checkRefs prüft vor dem Einfügen die Verweise eines Stapels auf andere
 // Models. Ziele stehen im Strom vor den Zeilen, die auf sie zeigen. Geliefert
 // wird je Model.Feld die Zahl der übernommenen Verweise ohne Ziel.
-func (j *importJob) checkRefs(ctx context.Context, tx Tx, rows []pendingRow) (map[string]int, error) {
+func (j *importJob) checkRefs(ctx context.Context, tx Tx, p *pending) (map[string]int, error) {
 	batches := map[*model]*refBatch{}
-	inBatch := map[string]bool{}
+	inBatch := map[importKey]bool{}
+	for _, e := range p.events {
+		inBatch[importKey{e.m, e.agg}] = true
+	}
+	rows := p.rows
 	for _, row := range rows {
 		for _, ref := range row.refs() {
-			if ref.f.ref != row.m && !inBatch[ref.f.ref.name+"/"+ref.target] {
+			if ref.f.ref != row.m && !inBatch[streamKey(ref.f.ref, ref.target)] {
 				j.refBatch(batches, row.m).add(row.m, ref.f, ref.target)
 			}
 		}
-		inBatch[row.m.name+"/"+row.pk()] = true
+		inBatch[streamKey(row.m, row.pk())] = true
 	}
 	orphans, err := j.lookupRefs(ctx, tx, batches)
 	count := map[string]int{}
@@ -308,23 +301,31 @@ func (j *importJob) reportOrphans() {
 type selfLink struct {
 	m          *model
 	f          *field
-	pk, target string
+	pk, target ID
 	detached   bool // die Zeile steht noch ohne den Verweis in der Datenbank
+	early      bool // Probelauf: das Ziel stand noch nicht im Strom
 }
 
-// takeSelfLinks merkt sich die Selbstverweise der Zeile und nimmt die
-// wahlfreien bis zum Ende aus ihr heraus.
+// takeSelfLinks merkt sich die Selbstverweise der Zeile und nimmt sie bis zum Ende
+// aus ihr heraus. Ein Pflichtverweis zeigt solange auf die Zeile selbst, außer er
+// zählt für eine unique-Regel.
 func (p pendingRow) takeSelfLinks() []selfLink {
 	var links []selfLink
+	pk := streamKey(p.m, p.pk()).id
 	for _, ref := range p.refs() {
-		if ref.f.ref == p.m {
-			links = append(links, selfLink{m: p.m, f: ref.f, pk: p.pk(), target: ref.target, detached: ref.f.nullable})
+		if ref.f.ref != p.m {
+			continue
 		}
-	}
-	for i, f := range p.m.fields {
-		if f.ref == p.m && f.nullable {
-			p.vals[i] = nil
+		unique := slices.ContainsFunc(p.m.uniqueRules(), func(rule []*field) bool { return slices.Contains(rule, ref.f) })
+		l := selfLink{m: p.m, f: ref.f, pk: pk, target: streamKey(p.m, ref.target).id, detached: ref.f.nullable || !unique}
+		if l.detached {
+			var placeholder any
+			if !ref.f.nullable {
+				placeholder = p.pk()
+			}
+			p.vals[slices.Index(p.m.fields, ref.f)] = placeholder
 		}
+		links = append(links, l)
 	}
 	return links
 }
@@ -336,7 +337,7 @@ func (j *importJob) checkKeptSelfLinks(ctx context.Context, q queryer, links []s
 		if l.detached {
 			continue
 		}
-		found, err := foreignID(ctx, q, l.m.table, l.m.pk.column, j.id, []string{l.target})
+		found, err := foreignID(ctx, q, l.m.table, l.m.pk.column, j.id, []string{l.target.String()})
 		if err != nil {
 			return err
 		}
@@ -352,7 +353,7 @@ func (j *importJob) checkKeptSelfLinks(ctx context.Context, q queryer, links []s
 func (j *importJob) restoreSelfLinks(ctx context.Context, tx Tx, links []selfLink) (map[string]int, error) {
 	batches := map[*model]*refBatch{}
 	for _, l := range links {
-		j.refBatch(batches, l.m).add(l.m, l.f, l.target)
+		j.refBatch(batches, l.m).add(l.m, l.f, l.target.String())
 	}
 	orphans, err := j.lookupRefs(ctx, tx, batches)
 	if err != nil {
@@ -360,7 +361,7 @@ func (j *importJob) restoreSelfLinks(ctx context.Context, tx Tx, links []selfLin
 	}
 	count := map[string]int{}
 	for _, l := range links {
-		if orphans[rowRef{f: l.f, target: l.target}] {
+		if orphans[rowRef{f: l.f, target: l.target.String()}] {
 			count[l.m.name+"."+l.f.name]++
 		}
 		if err := j.setSelfLink(ctx, tx.q(), l); err != nil {
@@ -374,7 +375,7 @@ func (j *importJob) setSelfLink(ctx context.Context, q queryer, l selfLink) erro
 	if !l.detached {
 		return nil
 	}
-	region, args := j.t.d.geoIs(j.geo, []any{l.target, l.pk, j.id.String()})
+	region, args := j.t.d.geoIs(j.geo, []any{l.target.String(), l.pk.String(), j.id.String()})
 	if _, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET %q = ? WHERE %q = ? AND tenant_id = ? AND %s`,
 		l.m.table, l.f.column, l.m.pk.column, region), args...); err != nil {
 		return fmt.Errorf("orm: Import: %s.%s setzen: %w", l.m.name, l.f.column, err)

@@ -177,7 +177,7 @@ func TestLookupSurvivesExportImportWithKeyChange(t *testing.T) {
 	if _, err := dst.Tenants().Create(bg, TenantInfo{ID: tenant.ID, Name: "acme"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := dst.Tenants().Import(bg, tenant.ID, bytes.NewReader(strom.Bytes())); err != nil {
+	if err := dst.Tenants().Import(bg, tenant.ID, bytes.NewReader(strom.Bytes()), AllowUnsigned()); err != nil {
 		t.Fatalf("Import: %v", err)
 	}
 	ctxDst := WithTenant(bg, tenant.ID)

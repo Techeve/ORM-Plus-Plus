@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"time"
@@ -40,7 +41,12 @@ func TestReaktorWartetAufImport(t *testing.T) {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
 	strom := sicherung(t, db, saetze...)
-	if importiere(db, tenant, ohneSchlusszeile(strom)) == nil {
+	// Verschwindet die Instanz mitten im Schreiben, räumt niemand auf.
+	job, err := db.Tenants().newImportJob(bg, tenant, nil)
+	mussOk(t, err)
+	job.previous = "active"
+	mussOk(t, job.mark(bg))
+	if job.load(bg, bytes.NewReader(ohneSchlusszeile(strom))) == nil {
 		t.Fatal("abgeschnittener Strom angenommen")
 	}
 	if zaehle(t, db, "ticket_events", tenant) == 0 {

@@ -64,6 +64,9 @@ func decKindOf(f *field) decKind {
 	}
 }
 
+// maxJSONDepth ist die größte Verschachtelung in json-Feldern und Payloads.
+const maxJSONDepth = 1000
+
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
 func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
@@ -74,6 +77,9 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: %s als JSON: %w", f.name, err)
 		}
+		if err := checkJSON(f.name, b); err != nil {
+			return nil, err
+		}
 		return string(b), nil
 	}
 	if v.Kind() == reflect.Pointer {
@@ -82,8 +88,10 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 		}
 		v = v.Elem()
 	}
-	if err := checkStorable(f.name, v); err != nil {
-		return nil, err
+	if f.dk != dEncrypted { // Chiffrat ist kein Text
+		if err := checkStorable(f.name, v); err != nil {
+			return nil, err
+		}
 	}
 	switch f.dk {
 	case dEncrypted:
@@ -140,6 +148,8 @@ func checkStorable(field string, v reflect.Value) error {
 // unstorable nennt, warum sich v nicht speichern lässt; "" wenn es geht.
 func unstorable(v reflect.Value) string {
 	switch {
+	case v.Kind() == reflect.String:
+		return textProblem(v.String())
 	case v.CanFloat():
 		if x := v.Float(); math.IsNaN(x) || math.IsInf(x, 0) {
 			return "NaN und ±Inf lassen sich nicht speichern"

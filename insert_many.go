@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 )
 
@@ -25,12 +26,48 @@ func insertRows(ctx context.Context, h Handle, p insertPlan, rows [][]any) error
 		return execEach(ctx, h, p.one(), rows)
 	}
 	many := fmt.Sprintf("INSERT INTO %q (%s) SELECT * FROM %s", p.table, quoteAll(p.cols...), h.db().dial.unnest(p.kinds))
-	for batch := range slices.Chunk(rows, rowsPerInsert) {
+	for batch := range insertBatches(rows) {
 		if _, err := h.q().ExecContext(ctx, many, columnArrays(batch)...); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// insertBatches teilt nach Zeilen und Bytes: Eine Nachricht an die Datenbank hat
+// eine Obergrenze. Eine Zeile kommt immer durch.
+func insertBatches(rows [][]any) iter.Seq[[][]any] {
+	return func(yield func([][]any) bool) {
+		start, size := 0, 0
+		for i, row := range rows {
+			next := rowBytes(row)
+			if i > start && (i-start == rowsPerInsert || size+next > batchBytes) {
+				if !yield(rows[start:i]) {
+					return
+				}
+				start, size = i, 0
+			}
+			size += next
+		}
+		if start < len(rows) {
+			yield(rows[start:])
+		}
+	}
+}
+
+// rowBytes schätzt, was eine Zeile in der Anweisung belegt.
+func rowBytes(row []any) (size int) {
+	for _, v := range row {
+		switch v := v.(type) {
+		case string:
+			size += len(v)
+		case []byte:
+			size += len(v)
+		default:
+			size += 8
+		}
+	}
+	return size
 }
 
 // writesInBulk: Jenseits eines Netzes spart jede Anweisung mit vielen Zeilen

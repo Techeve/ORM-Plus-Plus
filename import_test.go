@@ -280,6 +280,14 @@ func TestImportAbbruch(t *testing.T) {
 	if !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
 	}
+	if info, getErr := db.Tenants().Get(bg, mandant.ID); getErr != nil || info.Status != "archived" {
+		t.Fatalf("abgeschnittener Strom: Status %q, %v", info.Status, getErr)
+	}
+	// Erst ein Abbruch beim Schreiben hinterlässt einen Teilstand.
+	err = db.Tenants().Import(bg, mandant.ID, &wechselnderStrom{Reader: bytes.NewReader(strom.Bytes()), danach: []byte(halb)})
+	if !errors.Is(err, ErrImportIncomplete) {
+		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
+	}
 
 	if n := countVaults(); n == 0 || n == zeilenzahl {
 		t.Fatalf("%d Zeilen nach dem Abbruch, erwartet einen Teilstand", n)
@@ -378,7 +386,7 @@ func TestImportFremderSchemastand(t *testing.T) {
 		t.Fatalf("Export ohne Schemaangabe: %v, erwartet ErrExportSchemaMismatch", err)
 	}
 	// Bewusst zugelassen: geht durch.
-	if err := db.Tenants().Import(bg, mandant.ID, strings.NewReader(fremd), AllowSchemaDrift()); err != nil {
+	if err := db.Tenants().Import(bg, mandant.ID, bytes.NewReader(unterschreiben(t, db, []byte(fremd))), AllowSchemaDrift()); err != nil {
 		t.Fatalf("Import mit AllowSchemaDrift: %v", err)
 	}
 }

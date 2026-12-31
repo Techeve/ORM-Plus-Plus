@@ -37,23 +37,32 @@ func TestLeerenMitSelbstverweisen(t *testing.T) {
 	}
 }
 
-// haltenderLeser hält den Import beim ersten Lesen an, bis weiter geschlossen ist.
+// haltenderLeser hält den Import beim Einspielen an, also beim ersten Lesen nach dem
+// Zurückspulen, bis weiter geschlossen ist.
 type haltenderLeser struct {
-	r             io.Reader
+	*bytes.Reader
+	zurueck       bool
 	liest, weiter chan struct{}
 	once          sync.Once
 }
 
 func haltend(strom []byte) *haltenderLeser {
-	return &haltenderLeser{r: bytes.NewReader(strom), liest: make(chan struct{}), weiter: make(chan struct{})}
+	return &haltenderLeser{Reader: bytes.NewReader(strom), liest: make(chan struct{}), weiter: make(chan struct{})}
 }
 
 func (a *haltenderLeser) Read(p []byte) (int, error) {
-	a.once.Do(func() { close(a.liest); <-a.weiter })
-	return a.r.Read(p)
+	if a.zurueck {
+		a.once.Do(func() { close(a.liest); <-a.weiter })
+	}
+	return a.Reader.Read(p)
 }
 
-// importiereAngehalten startet einen Import und kehrt zurück, sobald er liest.
+func (a *haltenderLeser) Seek(offset int64, whence int) (int64, error) {
+	a.zurueck = a.zurueck || whence == io.SeekStart
+	return a.Reader.Seek(offset, whence)
+}
+
+// importiereAngehalten startet einen Import und kehrt zurück, sobald er einspielt.
 func importiereAngehalten(t *testing.T, db *DB, tenant ID, strom []byte) (r *haltenderLeser, ende chan error) {
 	t.Helper()
 	r, ende = haltend(strom), make(chan error, 1)
@@ -152,7 +161,7 @@ func TestImportWartetAufAlteCaches(t *testing.T) {
 }
 
 func ohneSchlusszeile(strom []byte) []byte {
-	return bytes.TrimSuffix(strom, []byte(`{"type":"end"}`+"\n"))
+	return strom[:bytes.LastIndex(strom, []byte("\n{"))+1]
 }
 
 // Ein fehlerhafter Strom löscht nichts, gleich wo der Fehler steht.
@@ -268,7 +277,7 @@ func TestImportStand(t *testing.T) {
 	for range importBatch + 1 {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
-	err := importiere(db, halb, ohneSchlusszeile(sicherung(t, db, saetze...)))
+	err := importiereHalb(db, halb, sicherung(t, db, saetze...))
 	if !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("abgeschnittener Strom: %v", err)
 	}

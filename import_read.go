@@ -1,9 +1,12 @@
 package orm
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"reflect"
 	"time"
@@ -19,6 +22,7 @@ type importRecord struct {
 
 	// Kopfzeile (seit v1.2.0; ältere Exporte tragen sie nicht).
 	SchemaVersion *int   `json:"schema_version"`
+	exportSeal           // nur in der Schlusszeile
 	Models        string `json:"models"`
 }
 
@@ -45,7 +49,7 @@ type importSnapshot struct {
 type pending struct {
 	rows   []pendingRow
 	events []pendingEvent
-	snaps  []pendingSnap
+	bytes  int // Länge der gesammelten Sätze im Strom
 }
 
 // pendingRow ist eine Zeile in der Spaltenreihenfolge von m.sqlc.rows.
@@ -56,6 +60,8 @@ type pendingRow struct {
 
 type pendingEvent struct {
 	m        *model
+	agg      ID
+	event    Event // was Apply beim Falten bekommt
 	aggID    string
 	aggSeq   int64
 	eventID  string
@@ -64,15 +70,7 @@ type pendingEvent struct {
 	data     string
 }
 
-type pendingSnap struct {
-	m       *model
-	aggID   string
-	aggSeq  int64
-	takenAt string
-	state   []byte
-}
-
-func (p *pending) len() int { return len(p.rows) + len(p.events) + len(p.snaps) }
+func (p *pending) len() int { return len(p.rows) + len(p.events) }
 
 // importKey benennt ein Aggregat oder eine Zeile des Stroms.
 type importKey struct {
@@ -84,11 +82,16 @@ type importKey struct {
 // jemand schreibt.
 type exportStream struct {
 	j   *importJob
+	src *recordReader
 	dec *json.Decoder
 
 	header     bool
 	terminated bool // ab v1.2.0 endet der Strom mit einer Schlusszeile
 	ended      bool
+
+	digest hash.Hash  // über alle Bytes vor der Schlusszeile
+	tenant ID         // der Tenant der Datei, geht in die Unterschrift ein
+	seal   exportSeal // die Unterschrift aus der Schlusszeile
 
 	rows     map[importKey]bool
 	eventIDs map[ID]bool
@@ -97,11 +100,12 @@ type exportStream struct {
 }
 
 func (j *importJob) stream(r io.Reader) *exportStream {
-	return &exportStream{j: j, dec: json.NewDecoder(r), rows: map[importKey]bool{},
+	src := &recordReader{r: r}
+	return &exportStream{j: j, src: src, dec: json.NewDecoder(src), digest: sha256.New(), rows: map[importKey]bool{},
 		eventIDs: map[ID]bool{}, lastSeq: map[importKey]int64{}, snapSeq: map[importKey]int64{}}
 }
 
-// batches ruft flush mit je höchstens importBatch geprüften Sätzen.
+// batches ruft flush mit je höchstens importBatch geprüften Sätzen oder batchBytes.
 func (s *exportStream) batches(flush func(*pending) error) error {
 	p := &pending{}
 	for {
@@ -111,10 +115,11 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 		} else if err != nil {
 			return fmt.Errorf("orm: Import: Strom lesen: %w", err)
 		}
+		p.bytes += s.consume(rec.Type)
 		if err := s.add(p, rec); err != nil {
 			return err
 		}
-		if p.len() >= importBatch {
+		if p.len() >= importBatch || p.bytes >= batchBytes {
 			if err := flush(p); err != nil {
 				return err
 			}
@@ -133,6 +138,18 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 	return flush(p)
 }
 
+// consume nimmt die Bytes des Satzes ab und rechnet sie in die Prüfsumme; von der
+// Schlusszeile nur den Umbruch davor.
+func (s *exportStream) consume(typ string) int {
+	segment := s.src.take(s.dec.InputOffset())
+	if typ == "end" {
+		s.digest.Write(segment[:len(segment)-len(bytes.TrimLeft(segment, " \t\r\n"))])
+	} else {
+		s.digest.Write(segment)
+	}
+	return len(segment)
+}
+
 func invalidExport(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidExport}, args...)...)
 }
@@ -143,11 +160,11 @@ func (s *exportStream) add(p *pending, rec importRecord) error {
 		return s.readHeader(rec)
 	case rec.Type == "tenant":
 		return invalidExport("zweite Kopfzeile im Strom")
-	case rec.Type == "end":
-		s.ended = true
-		return nil
 	case s.ended:
 		return invalidExport("Sätze nach der Schlusszeile")
+	case rec.Type == "end":
+		s.ended, s.seal = true, rec.exportSeal
+		return nil
 	}
 	m := s.j.t.d.reg.byName[rec.Model]
 	if m == nil {
@@ -162,7 +179,7 @@ func (s *exportStream) add(p *pending, rec importRecord) error {
 	case "event":
 		return s.addEvent(p, m, rec.Data)
 	case "snapshot":
-		return s.addSnapshot(p, m, rec.Data)
+		return s.addSnapshot(m, rec.Data)
 	}
 	return invalidExport("unbekannter Satztyp %q", rec.Type)
 }
@@ -172,6 +189,10 @@ func (s *exportStream) readHeader(rec importRecord) error {
 		return invalidExport("erste Zeile ist %q, erwartet die Kopfzeile \"tenant\"", rec.Type)
 	}
 	s.header, s.terminated = true, rec.SchemaVersion != nil
+	var info struct{ ID ID }
+	if json.Unmarshal(rec.Data, &info) == nil { // ohne lesbare ID passt keine Unterschrift
+		s.tenant = info.ID
+	}
 	return s.j.t.d.checkExportSchema(rec, s.j.cfg)
 }
 
@@ -247,6 +268,9 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		}
 		vals = append(vals, v)
 	}
+	if err := checkImportRow(m, rv, vals); err != nil {
+		return pendingRow{}, id, fmt.Errorf("orm: Import: %w", err)
+	}
 	vals = append(vals, tenant.String(), geo)
 	if m.opts.geoMode == geoFlexible {
 		vals = append(vals, replicas)
@@ -260,6 +284,20 @@ func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.Raw
 		vals = append(vals, mac)
 	}
 	return pendingRow{m: m, vals: vals}, id, nil
+}
+
+// checkImportRow prüft, was das Einfügen ablehnte: enum und leere Pflichtverweise
+// mit Fremdschlüssel. vals beginnt mit den Feldern.
+func checkImportRow(m *model, rv reflect.Value, vals []any) error {
+	for i, f := range m.fields {
+		if err := checkEnum(m, f, rv.FieldByIndex(f.index)); err != nil {
+			return err
+		}
+		if f.hasFK && vals[i] == (ID{}).String() {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, m.name, f.name)
+		}
+	}
+	return nil
 }
 
 func decodeImportRow(m *model, raw json.RawMessage, hidden map[string]json.RawMessage) (reflect.Value, error) {
@@ -304,7 +342,7 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 	switch {
 	case aggErr != nil || agg.IsZero():
 		return invalidExport("Event %s: subject %q ist keine ID", m.name, ev.Subject)
-	case idErr != nil || s.eventIDs[eventID]:
+	case idErr != nil || eventID.IsZero() || s.eventIDs[eventID]:
 		return invalidExport("Event %s: ID %q ist ungültig oder doppelt", m.name, ev.ID)
 	case !storableTime(ev.Time):
 		return invalidExport("Event %s: Jahr außerhalb 0 bis 9999", m.name)
@@ -312,19 +350,30 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 		return invalidExport("Event %s %s: aggregateseq %d, erwartet %d",
 			m.name, agg, ev.AggregateSeq, s.lastSeq[importKey{m, agg}]+1)
 	}
-	if _, _, err := d.decodePayload(m, ev.Type, ev.Data); err != nil {
+	if problem := documentProblem(ev.Data); problem != "" {
+		return invalidExport("Event %s %s: %s", m.name, agg, problem)
+	}
+	payload, decl, err := d.decodePayload(m, ev.Type, ev.Data)
+	if err != nil {
+		return invalidExport("Event %s %s: %w", m.name, agg, err)
+	}
+	occurred := ev.Time.UTC().Format(timeFormat)
+	at, err := time.Parse(time.RFC3339Nano, occurred) // wie später aus dem Log gelesen
+	if err != nil {
 		return invalidExport("Event %s %s: %w", m.name, agg, err)
 	}
 	s.eventIDs[eventID], s.lastSeq[importKey{m, agg}] = true, ev.AggregateSeq
 	p.events = append(p.events, pendingEvent{
-		m: m, aggID: agg.String(), aggSeq: ev.AggregateSeq, eventID: eventID.String(),
-		occurred: ev.Time.UTC().Format(timeFormat), typeID: typeID, data: string(ev.Data),
+		m: m, agg: agg, aggID: agg.String(), aggSeq: ev.AggregateSeq, eventID: eventID.String(),
+		event:    Event{Type: decl.name, Version: decl.version, Time: at, Seq: ev.AggregateSeq, Payload: payload},
+		occurred: occurred, typeID: typeID, data: string(ev.Data),
 	})
 	return nil
 }
 
-// Die Ereignisse eines Models stehen im Strom vor seinen Snapshots.
-func (s *exportStream) addSnapshot(p *pending, m *model, raw json.RawMessage) error {
+// Snapshots werden geprüft, aber nicht übernommen. Die Ereignisse eines Models
+// stehen im Strom vor ihnen.
+func (s *exportStream) addSnapshot(m *model, raw json.RawMessage) error {
 	if m.kind != kindEventSourced {
 		return invalidExport("Snapshot für %s, das Model ist nicht event-sourced", m.name)
 	}
@@ -344,30 +393,27 @@ func (s *exportStream) addSnapshot(p *pending, m *model, raw json.RawMessage) er
 	if err != nil || !storableTime(taken) {
 		return invalidExport("Snapshot %s %s: taken_at %q ist keine Zeit", m.name, agg, sn.TakenAt)
 	}
-	state, err := snapshotState(m, agg, sn)
-	if err != nil {
+	if err := checkSnapshotState(m, agg, sn); err != nil {
 		return invalidExport("Snapshot %s %s: Zustand nicht lesbar: %w", m.name, agg, err)
 	}
 	s.snapSeq[key] = sn.AggregateSeq
-	p.snaps = append(p.snaps, pendingSnap{m: m, aggID: agg.String(), aggSeq: sn.AggregateSeq,
-		takenAt: taken.UTC().Format(timeFormat), state: state})
 	return nil
 }
 
-// snapshotState liefert den zu speichernden Zustand, geprüft wie beim Laden.
-func snapshotState(m *model, id ID, sn importSnapshot) (state []byte, err error) {
+// checkSnapshotState prüft den Zustand wie beim Laden.
+func checkSnapshotState(m *model, id ID, sn importSnapshot) (err error) {
 	candidates := [][]byte{sn.State}
 	if sn.StateBase64 != nil {
 		candidates = [][]byte{sn.StateBase64}
 	} else if older := olderBinaryState(m, sn.State); older != nil {
 		candidates = [][]byte{older, sn.State}
 	}
-	for _, state = range candidates {
+	for _, state := range candidates {
 		if err = restores(m, id, state); err == nil {
-			return state, nil
+			return nil
 		}
 	}
-	return nil, err
+	return err
 }
 
 // olderBinaryState: ältere Exporte schrieben binäre Zustände als Base64-Text nach "state".
