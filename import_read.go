@@ -46,6 +46,7 @@ type pending struct {
 	rows   []pendingRow
 	events []pendingEvent
 	snaps  []pendingSnap
+	bytes  int // Länge der gesammelten Sätze im Strom
 }
 
 // pendingRow ist eine Zeile in der Spaltenreihenfolge von m.sqlc.rows.
@@ -84,6 +85,7 @@ type importKey struct {
 // jemand schreibt.
 type exportStream struct {
 	j   *importJob
+	src *recordReader
 	dec *json.Decoder
 
 	header     bool
@@ -97,11 +99,12 @@ type exportStream struct {
 }
 
 func (j *importJob) stream(r io.Reader) *exportStream {
-	return &exportStream{j: j, dec: json.NewDecoder(r), rows: map[importKey]bool{},
+	src := &recordReader{r: r}
+	return &exportStream{j: j, src: src, dec: json.NewDecoder(src), rows: map[importKey]bool{},
 		eventIDs: map[ID]bool{}, lastSeq: map[importKey]int64{}, snapSeq: map[importKey]int64{}}
 }
 
-// batches ruft flush mit je höchstens importBatch geprüften Sätzen.
+// batches ruft flush mit je höchstens importBatch geprüften Sätzen oder batchBytes.
 func (s *exportStream) batches(flush func(*pending) error) error {
 	p := &pending{}
 	for {
@@ -111,10 +114,11 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 		} else if err != nil {
 			return fmt.Errorf("orm: Import: Strom lesen: %w", err)
 		}
+		p.bytes += len(s.src.take(s.dec.InputOffset()))
 		if err := s.add(p, rec); err != nil {
 			return err
 		}
-		if p.len() >= importBatch {
+		if p.len() >= importBatch || p.bytes >= batchBytes {
 			if err := flush(p); err != nil {
 				return err
 			}
@@ -311,6 +315,9 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 	case ev.AggregateSeq != s.lastSeq[importKey{m, agg}]+1:
 		return invalidExport("Event %s %s: aggregateseq %d, erwartet %d",
 			m.name, agg, ev.AggregateSeq, s.lastSeq[importKey{m, agg}]+1)
+	}
+	if problem := documentProblem(ev.Data); problem != "" {
+		return invalidExport("Event %s %s: %s", m.name, agg, problem)
 	}
 	if _, _, err := d.decodePayload(m, ev.Type, ev.Data); err != nil {
 		return invalidExport("Event %s %s: %w", m.name, agg, err)
