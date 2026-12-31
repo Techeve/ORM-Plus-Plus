@@ -61,37 +61,58 @@ func (d *DB) openEncrypt(ctx context.Context, version int, ce *compiledEncrypt, 
 		return err
 	}
 	for _, f := range ce.fields {
-		released, err := d.released(ctx, version, ce.m, f)
-		if err != nil {
-			return err
-		}
-		if released {
-			continue
-		}
-		plain, err := d.stillPlain(ctx, ce.m, f, batch)
-		if err == nil && plain {
-			err = d.release(ctx, version, ce.m, f)
-		}
-		if err != nil {
+		if err := d.openColumn(ctx, version, ce, f, p.state != "", batch); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// openColumn gibt die Spalte frei, wenn ihre Umstellung nachweislich noch nicht begonnen hat.
+// started: der Schritt hat schon einen Fortschritt.
+func (d *DB) openColumn(ctx context.Context, version int, ce *compiledEncrypt, f *field, started bool, batch int) error {
+	closed, err := d.releaseClosed(ctx, ce.m, f)
+	if err != nil || closed {
+		return err
+	}
+	released, err := d.released(ctx, version, ce.m, f)
+	if err != nil || released && started {
+		return err
+	}
+	plain, err := d.stillPlain(ctx, ce.m, f, batch)
+	switch {
+	case err != nil:
+		return err
+	case released && !plain:
+		// Eine Freigabe ohne Fortschritt neben Ciphertext stammt nicht aus diesem Lauf.
+		return fmt.Errorf("%w: %s.%s trägt eine Freigabe, aber keinen Fortschritt", errPlaintextClosed, ce.m.table, f.column)
+	case plain && !released:
+		if err := d.release(ctx, version, ce.m, f); err != nil {
+			return err
+		}
+	}
+	return d.markStarted(ctx, version, ce)
+}
+
+// markStarted: mit dem Fortschritt neben der Freigabe lässt sich ein Abbruch von einer
+// eingespielten Zeile unterscheiden.
+func (d *DB) markStarted(ctx context.Context, version int, ce *compiledEncrypt) error {
+	p, err := d.readProgress(ctx, version, ce.name)
+	if err != nil || p.state != "" {
+		return err
+	}
+	return d.writeProgress(ctx, d.q(), version, ce.name, "", 0, "running")
+}
+
+// released: eine beglaubigte Freigabe gilt, solange kein Vermerk die Spalte geschlossen hat.
 func (d *DB) released(ctx context.Context, version int, m *model, f *field) (bool, error) {
 	step := releaseStep(m, f)
 	p, err := d.readProgress(ctx, version, step)
-	if err != nil {
+	if err != nil || !d.genuine(version, step, p.lastKey) {
 		return false, err
 	}
-	// Ungebundener Ciphertext öffnet überall und taugt nicht als Nachweis.
-	blob, err := base64.StdEncoding.DecodeString(p.lastKey)
-	if err != nil || len(blob) == 0 || blob[0] != cipherBound {
-		return false, nil
-	}
-	plain, err := decryptValue(d.opts.keys, blob, releaseCell(version, step), "last_key")
-	return err == nil && string(plain) == step, nil
+	closed, err := d.releaseClosed(ctx, m, f)
+	return !closed, err
 }
 
 // release vermerkt die Spalte als offen. Sie hat damit wieder Klartext und
@@ -171,17 +192,4 @@ func (d *DB) guardEncrypt(ctx context.Context, version int, ce *compiledEncrypt)
 	states, err := d.reformatStates(ctx, d.fillReformat())
 	ce.guard.rejectEmpty = states[ce.m.table].done
 	return err
-}
-
-// finishEncrypt schließt den Schritt ab und zieht seine Freigaben zurück.
-func (d *DB) finishEncrypt(ctx context.Context, version int, ce *compiledEncrypt, last string, done int64) error {
-	return d.Tx(ctx, func(tx Tx) error {
-		for _, f := range ce.fields {
-			if _, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_migration_progress WHERE version = ? AND step = ?`,
-				version, releaseStep(ce.m, f)); err != nil {
-				return err
-			}
-		}
-		return d.writeProgress(ctx, tx.q(), version, ce.name, last, done, "done")
-	})
 }

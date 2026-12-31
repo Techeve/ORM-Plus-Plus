@@ -649,6 +649,14 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	// Auch ohne neue Schema-Version: nachgelaufener Klartext und Vermerke früherer Stände.
+	if err := d.closeTrailing(ctx, plan.BatchSize, false); err != nil {
+		return err
+	}
+	if err := d.adoptClosed(ctx); err != nil {
+		return err
+	}
+
 	// Bewusst außerhalb der Versions-Fallunterscheidung: ES-Nebentabellen
 	// (inkl. der geo-Spalte der Snapshots) müssen auch bei unveränderter
 	// Schema-Version entstehen — Bibliotheks-Upgrades ändern die
