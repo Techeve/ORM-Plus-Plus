@@ -605,14 +605,21 @@ func TestVertauschterSuchindex(t *testing.T) {
 			}
 		}
 	}
-	// Andere Wege zur Zeile bleiben offen, sonst ließe sie sich nicht reparieren.
+	// Jede Bedingung auf das Suchfeld rechnet den Index aus dem Wert nach.
+	for _, c := range []Cond{Or(Eq("Name", "admin"), Eq("Email", "x@example.org")), Not(Eq("Email", "x@example.org"))} {
+		if _, err := repo.Query(ctx).Where(c).All(); err == nil {
+			t.Errorf("%+v: fremder Index fällt nicht auf", c)
+		}
+	}
+	// Wege ohne das Suchfeld bleiben offen, sonst ließe sich die Zeile nicht reparieren.
 	if x, err := repo.Get(ctx, opfer.ID); err != nil || x.Email != "admin@example.org" {
 		t.Errorf("Get: %+v, %v", x, err)
 	}
-	for _, c := range []Cond{Or(Eq("Name", "admin"), Eq("Email", "x@example.org")), Not(Eq("Email", "x@example.org"))} {
-		if _, err := repo.Query(ctx).Where(c).First(); err != nil {
-			t.Errorf("andere Bedingung: %v", err)
-		}
+	if _, err := repo.Query(ctx).Where(Eq("Name", "admin")).UpdateSet(Set("Email", "admin@example.org")); err != nil {
+		t.Errorf("reparieren: %v", err)
+	}
+	if x, err := repo.Query(ctx).Where(Eq("Email", "admin@example.org")).First(); err != nil || x.ID != opfer.ID {
+		t.Errorf("nach der Reparatur: %+v, %v", x, err)
 	}
 }
 
