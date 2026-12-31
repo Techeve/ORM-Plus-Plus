@@ -65,19 +65,6 @@ func guarded[T named](item T, fn func(T) error) error {
 	return nil
 }
 
-// keepGoing führt fn je Aggregat aus; ein kaputtes hält die übrigen nicht auf.
-func keepGoing[T named](items []T, fn func(T) error) error {
-	var broken []error
-	for _, item := range items {
-		err := guarded(item, fn)
-		if err != nil && !isAggregateError(err) {
-			return err
-		}
-		broken = append(broken, err)
-	}
-	return errors.Join(broken...)
-}
-
 // eachAggregate führt write je Aggregat in der Transaktion h aus und nimmt nur
 // zurück, was ein kaputtes geschrieben hat; deren Fehler stehen in broken.
 // Erst der Fehlerfall kostet einen Sicherungspunkt je Aggregat.

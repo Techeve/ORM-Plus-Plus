@@ -106,8 +106,8 @@ func TestProjektionUeberspringtKaputteAggregate(t *testing.T) {
 			if cp, top := checkpointVon(t, r.db, "projection:messreihe", "local"), maxSeq(t, r.db); cp != top {
 				t.Errorf("Checkpoint %d, erwartet %d", cp, top)
 			}
-			if w.reconciled[r.m] {
-				t.Error("keine Nachprojektion vorgemerkt")
+			if n := len(r.db.work.deferred[workKey{"project", "messreihe", "local"}]); n != 1 {
+				t.Errorf("%d Aggregate zum Nachholen vorgemerkt", n)
 			}
 			r.meldetB(t, r.db.reconcileProjection(ctx, r.m, ""))
 
