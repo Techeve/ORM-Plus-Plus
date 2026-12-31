@@ -80,6 +80,7 @@ type DB struct {
 	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
 	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
 	afterModelMove func(string)  // Testhaken: nach jedem umgezogenen Model
+	afterMoveBatch func() error  // Testhaken: nach jedem Stapel des Event-Logs
 	lockPatience   time.Duration // wie lange eine DDL auf ihre Sperre wartet; 0 = Standard
 	regionTimeout  time.Duration // Frist je Region und Aufgabe
 	regionPause    time.Duration // Pause einer scheiternden Region

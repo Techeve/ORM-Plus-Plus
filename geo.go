@@ -730,11 +730,51 @@ func (d *DB) MoveTenant(ctx context.Context, tenant ID, toRegion string) error {
 	if err := d.refuseDuringReplace(ctx); err != nil {
 		return err
 	}
+	if err := d.refuseTakenIDs(ctx, tenant, toRegion); err != nil {
+		return err
+	}
 	if err := d.moveTenantRows(ctx, tenant, toRegion); err != nil {
 		return err
 	}
 	// Eine währenddessen begonnene Migration hat Alt-Tabellen, die niemand mitgenommen hat.
 	return d.refuseDuringReplace(ctx)
+}
+
+// refuseTakenIDs: Der Schlüssel partitionierter Tabellen trägt keinen
+// Mandanten. Gehört eine ID am Ziel schon einem anderen, bliebe der Umzug
+// mittendrin stecken und der Mandant auf zwei Regionen verteilt.
+func (d *DB) refuseTakenIDs(ctx context.Context, tenant ID, to string) error {
+	for _, m := range d.reg.ordered {
+		if !m.tenanted() || m.opts.geoMode == geoGlobal {
+			continue
+		}
+		for _, table := range movedTables(m) {
+			column := "aggregate_id"
+			if table == m.table {
+				column = m.pkColumn()
+			}
+			id, err := takenAt(ctx, d.q(), table, column, tenant, to)
+			if err != nil {
+				return fmt.Errorf("orm: %s in %s prüfen: %w", m.name, to, err)
+			}
+			if id != "" {
+				return fmt.Errorf("orm: %s %s gehört in %s einem anderen Mandanten, nichts verlegt: %w",
+					m.name, id, to, ErrUniqueConflict)
+			}
+		}
+	}
+	return nil
+}
+
+// takenAt liefert eine ID des Mandanten, die in der Region geo ein anderer belegt ("" = keine).
+func takenAt(ctx context.Context, q queryer, table, column string, tenant ID, geo string) (string, error) {
+	found, err := queryStrings(ctx, q, fmt.Sprintf(`SELECT t.%[2]q FROM %[1]q t WHERE t.tenant_id = ? AND t.geo <> ?
+		AND EXISTS (SELECT 1 FROM %[1]q o WHERE o.%[2]q = t.%[2]q AND o.geo = ? AND o.tenant_id <> ?) LIMIT 1`, table, column),
+		[]any{tenant.String(), geo, geo, tenant.String()})
+	if err != nil || len(found) == 0 {
+		return "", err
+	}
+	return found[0], nil
 }
 
 // moveTenantRows zieht in Durchgängen um, bis nichts mehr außerhalb der
@@ -941,22 +981,37 @@ func dropOutdated(ctx context.Context, q queryer, table string, key []string, f 
 // eigene Transaktion aufzumachen wäre auf SQLite (eine Schreibverbindung)
 // ein Deadlock und anderswo ein Schreibzugriff am Aufrufer vorbei.
 func (d *DB) moveEvents(ctx context.Context, h Handle, m *model, f geoFilter, to string) error {
-	for attempt := 1; ; {
+	ids, err := movingAggregates(ctx, h.q(), esEventsTable(m), f, to)
+	for err == nil && len(ids) > 0 {
+		var n int
+		n, err = d.moveRetried(ctx, h, m, f, to, ids[:min(len(ids), geoMoveBatch)])
+		ids = ids[n:]
+		if err == nil && d.afterMoveBatch != nil {
+			err = d.afterMoveBatch()
+		}
+	}
+	return err
+}
+
+// movingAggregates sind die Aggregate mit Events außerhalb des Ziels, die
+// ältesten zuerst. Sie stehen vor den Sperren fest: Was danach entsteht, holt der
+// nächste Durchgang, sonst käme ein Umzug gegen neue Aggregate nie ans Ende.
+func movingAggregates(ctx context.Context, q queryer, ev string, f geoFilter, to string) ([]string, error) {
+	return queryStrings(ctx, q, fmt.Sprintf(`SELECT "aggregate_id" FROM %q WHERE %s AND "geo" <> ?
+		GROUP BY "aggregate_id" ORDER BY MIN("geo"), MIN("seq")`, ev, f.cond), append(slices.Clone(f.args), to))
+}
+
+// moveRetried verlegt einen Stapel und nennt, wie viele ids damit erledigt sind.
+func (d *DB) moveRetried(ctx context.Context, h Handle, m *model, f geoFilter, to string, ids []string) (int, error) {
+	for attempt := 1; ; attempt++ {
 		var n int
 		err := inTransaction(ctx, h, func(h Handle) (err error) {
-			n, err = d.moveEventBatch(ctx, h, m, f, to)
+			n, err = d.moveEventBatch(ctx, h, m, f, to, ids)
 			return err
 		})
-		switch {
-		case err == nil && n == 0:
-			return nil
-		case err == nil:
-			attempt = 1
 		// Ohne Advisory-Sperren kann ein Append am Ziel dieselbe Nummer ziehen.
-		case h.inTx() || attempt > appendRetries || !isSeqCollision(err, esEventsTable(m)):
-			return err
-		default:
-			attempt++
+		if err == nil || h.inTx() || attempt > appendRetries || !isSeqCollision(err, esEventsTable(m)) {
+			return n, err
 		}
 	}
 }
@@ -970,59 +1025,62 @@ type eventRef struct {
 // moveEventBatch verlegt ganze Aggregate samt Archiv und Snapshots: So steht in
 // keiner Region ein Anfang ohne Ende. In derselben Transaktion sinken die
 // Lesezeiger der Quellregionen, deren Sequenzen der nächste Append neu vergibt.
-func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter, to string) (int, error) {
+func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter, to string, ids []string) (int, error) {
 	ev := esEventsTable(m)
-	outside := append(append([]any{}, f.args...), to)
-	from, err := queryStrings(ctx, h.q(), fmt.Sprintf(
-		`SELECT DISTINCT "geo" FROM %q WHERE %s AND "geo" <> ?`, ev, f.cond), outside)
+	from, err := sourceRegions(ctx, h.q(), ev, f, to, ids)
 	if err != nil || len(from) == 0 {
+		return len(ids), err
+	}
+	if ids, err = fittingAggregates(ctx, h.q(), m, f, from, ids); err != nil {
 		return 0, err
 	}
 	if err := d.lockRegions(ctx, h.q(), ev, append(slices.Clone(from), to)); err != nil {
 		return 0, err
 	}
-	// Nur gesperrte Regionen: Eine inzwischen dazugekommene folgt im nächsten Stapel.
-	ids, err := nextAggregates(ctx, h.q(), ev, f, from)
-	if err != nil || len(ids) == 0 {
-		return 0, err
-	}
 	batch, err := d.lockAggregates(ctx, h.q(), ev, f, from, ids)
-	if err != nil || len(batch) == 0 {
-		return 0, err
+	if err != nil || len(batch) == 0 { // leer: inzwischen verlegt
+		return len(ids), err
 	}
 	archived, err := archivedRefs(ctx, h.q(), m, ids, f, from, to)
 	if err != nil {
 		return 0, err
 	}
-	if err := renumber(ctx, h.q(), ev, append(batch, archived...), to); err != nil {
+	if err := d.renumber(ctx, h.q(), ev, append(batch, archived...), to); err != nil {
 		return 0, err
 	}
 	if err := d.moveSnapshots(ctx, h.q(), m, f, ids, to); err != nil {
 		return 0, err
 	}
-	return len(batch), d.capCheckpoints(ctx, h.q(), m, from...)
+	return len(ids), d.capCheckpoints(ctx, h.q(), m, from...)
 }
 
-// nextAggregates wählt die Aggregate des nächsten Stapels: zusammen höchstens
-// geoMoveBatch Events, ein größeres Aggregat geht allein.
-func nextAggregates(ctx context.Context, q queryer, ev string, f geoFilter, from []string) ([]string, error) {
-	where := fmt.Sprintf(`%s AND "geo" IN (%s)`, f.cond, sqlLits(from))
-	oldest, err := queryStrings(ctx, q, fmt.Sprintf(
-		`SELECT "aggregate_id" FROM %q WHERE %s ORDER BY "geo", "seq" LIMIT %d`, ev, where, geoMoveBatch), f.args)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	seen := map[string]bool{}
-	for _, id := range oldest {
-		if !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
+// sourceRegions nennt die Regionen außerhalb des Ziels, in denen die Aggregate Events haben.
+func sourceRegions(ctx context.Context, q queryer, ev string, f geoFilter, to string, ids []string) ([]string, error) {
+	var from []string
+	for in, args := range inIDs(ids) {
+		found, err := queryStrings(ctx, q, fmt.Sprintf(
+			`SELECT DISTINCT "geo" FROM %q WHERE %s AND "geo" <> ? AND "aggregate_id"%s`, ev, f.cond, in),
+			append(append(slices.Clone(f.args), to), args...))
+		if err != nil {
+			return nil, err
 		}
+		from = append(from, found...)
 	}
-	sizes, err := aggregateSizes(ctx, q, ev, where, f.args, ids)
-	if err != nil {
-		return nil, err
+	slices.Sort(from)
+	return slices.Compact(from), nil
+}
+
+// fittingAggregates kürzt ids auf den nächsten Stapel: zusammen höchstens
+// geoMoveBatch Events samt Archiv, ein größeres Aggregat geht allein. Geteilt
+// wird keines: Seine Nummern am Ziel müssen unter denen des Hot-Logs bleiben,
+// sonst übergingen die Reaktoren den nächsten Append.
+func fittingAggregates(ctx context.Context, q queryer, m *model, f geoFilter, from, ids []string) ([]string, error) {
+	where := fmt.Sprintf(`%s AND "geo" IN (%s)`, f.cond, sqlLits(from))
+	sizes := map[string]int{}
+	for _, table := range []string{esEventsTable(m), esArchiveTable(m)} {
+		if err := aggregateSizes(ctx, q, sizes, table, where, f.args, ids); err != nil {
+			return nil, err
+		}
 	}
 	events := 0
 	for i, id := range ids {
@@ -1033,16 +1091,15 @@ func nextAggregates(ctx context.Context, q queryer, ev string, f geoFilter, from
 	return ids, nil
 }
 
-func aggregateSizes(ctx context.Context, q queryer, ev, where string, args []any, ids []string) (map[string]int, error) {
-	sizes := map[string]int{}
+func aggregateSizes(ctx context.Context, q queryer, sizes map[string]int, table, where string, args []any, ids []string) error {
 	for in, more := range inIDs(ids) {
 		query := fmt.Sprintf(`SELECT "aggregate_id", COUNT(*) FROM %q WHERE %s AND "aggregate_id"%s GROUP BY "aggregate_id"`,
-			ev, where, in)
+			table, where, in)
 		if err := addSizes(ctx, q, sizes, query, append(slices.Clone(args), more...)); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return sizes, nil
+	return nil
 }
 
 func addSizes(ctx context.Context, q queryer, sizes map[string]int, query string, args []any) error {
@@ -1057,7 +1114,7 @@ func addSizes(ctx context.Context, q queryer, sizes map[string]int, query string
 		if err := rows.Scan(&id, &n); err != nil {
 			return err
 		}
-		sizes[id] = n
+		sizes[id] += n
 	}
 	return rows.Err()
 }
@@ -1141,7 +1198,7 @@ func queryEventRefs(ctx context.Context, q queryer, table, query string, args []
 
 // renumber hängt die Zeilen in ihrer bisherigen Reihenfolge ans Ende der
 // Sequenz von to.
-func renumber(ctx context.Context, q queryer, ev string, refs []eventRef, to string) error {
+func (d *DB) renumber(ctx context.Context, q queryer, ev string, refs []eventRef, to string) error {
 	slices.SortFunc(refs, func(a, b eventRef) int {
 		return cmp.Or(cmp.Compare(a.geo, b.geo), cmp.Compare(a.seq, b.seq))
 	})
@@ -1150,16 +1207,17 @@ func renumber(ctx context.Context, q queryer, ev string, refs []eventRef, to str
 		`SELECT COALESCE(MAX("seq"), 0) FROM %q WHERE "geo" = ?`, ev), to).Scan(&top); err != nil {
 		return err
 	}
-	var moved int
+	tables := map[string][][]any{}
 	for i, r := range refs {
-		res, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET "geo" = ?, "seq" = ?
-			WHERE "aggregate_id" = ? AND "aggregate_seq" = ? AND "geo" = ?`, r.table),
-			to, top+int64(i)+1, r.agg, r.aseq, r.geo)
+		tables[r.table] = append(tables[r.table], []any{r.agg, r.aseq, r.geo, top + int64(i) + 1})
+	}
+	var moved int64
+	for table, rows := range tables {
+		n, err := d.setSeqs(ctx, q, table, to, rows)
 		if err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		moved += int(n)
+		moved += n
 	}
 	// Ohne diese Prüfung liefe die Schleife endlos, wenn ein Nebenläufiger
 	// die Zeilen zwischen SELECT und UPDATE verändert hat.
@@ -1167,6 +1225,31 @@ func renumber(ctx context.Context, q queryer, ev string, refs []eventRef, to str
 		return fmt.Errorf("orm: %s: %d Zeilen zum Umzug gefunden, keine verändert — nebenläufige Änderung?", ev, len(refs))
 	}
 	return nil
+}
+
+// setSeqs verlegt die Zeilen (Aggregat, Version, Quelle, neue Nummer), wo es geht
+// in einer Anweisung: Solange warten alle Appends beider Regionen.
+func (d *DB) setSeqs(ctx context.Context, q queryer, table, to string, rows [][]any) (int64, error) {
+	if d.writesInBulk() {
+		res, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q AS t SET "geo" = ?, "seq" = v.seq FROM %s AS v(agg, aseq, geo, seq)
+			WHERE t.aggregate_id = v.agg AND t.aggregate_seq = v.aseq AND t.geo = v.geo`,
+			table, d.dial.unnest([]colKind{kText, kInt, kText, kInt})), append([]any{to}, columnArrays(rows)...)...)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	var moved int64
+	for _, r := range rows {
+		res, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET "geo" = ?, "seq" = ?
+			WHERE "aggregate_id" = ? AND "aggregate_seq" = ? AND "geo" = ?`, table), to, r[3], r[0], r[1], r[2])
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		moved += n
+	}
+	return moved, nil
 }
 
 // lockRegions sperrt die Geo-Sequenz mehrerer Regionen in fester Reihenfolge:

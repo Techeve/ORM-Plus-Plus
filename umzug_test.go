@@ -215,18 +215,20 @@ func TestUmzugVerlegtGanzeAggregate(t *testing.T) {
 	ticketMitEreignissen(t, db, alt, tickets[3], 400) // größer als ein Stapel
 
 	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}
-	for stapel := 1; ; stapel++ {
+	ids, err := movingAggregates(bg, db.q(), esEventsTable(m), f, "na")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stapel := 1; len(ids) > 0; stapel++ {
 		var n int
 		err := db.Tx(bg, func(tx Tx) (err error) {
-			n, err = db.moveEventBatch(bg, tx, m, f, "na")
+			n, err = db.moveEventBatch(bg, tx, m, f, "na", ids)
 			return err
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n == 0 {
-			break
-		}
+		ids = ids[n:]
 		for i, tk := range tickets {
 			erwarteGanz(t, db, tenant, tk, stapel, i)
 		}
