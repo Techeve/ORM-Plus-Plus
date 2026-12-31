@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 )
 
@@ -94,6 +95,7 @@ type importJob struct {
 	orphans  map[string]int // übernommene Verweise ohne Ziel je Model.Feld
 	token    string         // kennzeichnet die eigene Marke
 	previous string         // Status vor dem Import
+	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
 	changed  bool           // es wurde schon gelöscht oder geschrieben
 }
 
@@ -144,6 +146,7 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 		return err
 	}
 	if err := j.write(ctx, r); err != nil {
+		j.discardEvents(ctx)
 		j.abandon(ctx)
 		return err
 	}
@@ -162,7 +165,26 @@ func (j *importJob) write(ctx context.Context, r io.Reader) error {
 	if err := j.clear(ctx); err != nil {
 		return err
 	}
+	j.cleared = true
 	return j.load(ctx, r)
+}
+
+// discardEvents nimmt nach einem Abbruch die geschriebenen Ereignisse samt
+// Abgeleitetem wieder heraus: Im gemeinsamen Log falteten Worker sie sonst weiter.
+func (j *importJob) discardEvents(ctx context.Context) {
+	if !j.cleared {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	err := j.t.d.Tx(ctx, func(tx Tx) error {
+		if err := j.fence(ctx, tx.q()); err != nil {
+			return err
+		}
+		return j.t.d.deleteEventData(ctx, tx.q(), j.id)
+	})
+	if err != nil {
+		slog.Warn("orm: Import: Ereignisse des Abbruchs bleiben liegen", "tenant", j.id, "error", err)
+	}
 }
 
 // clear leert den Tenant. Ein aktiver muss noch leer sein: bis hierhin konnte
@@ -389,9 +411,14 @@ func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo strin
 	}
 }
 
-// tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält.
+// tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält; es
+// zählt alles, was deleteTenantData löscht.
 func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
-	for _, tbl := range d.tenantTables() {
+	tables := d.tenantTables()
+	for tbl := range d.replacedTables() {
+		tables = append(tables, tbl)
+	}
+	for _, tbl := range append(tables, dualWriteTables...) {
 		var n int
 		if err := d.qr().QueryRowContext(ctx,
 			fmt.Sprintf(`SELECT COUNT(*) FROM %q WHERE "tenant_id" = ?`, tbl), id.String()).Scan(&n); err != nil {
@@ -402,6 +429,39 @@ func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// dualWriteTables halten je Tenant, was ein laufender Umbau noch nachzieht.
+var dualWriteTables = []string{"ormpp_dualwrite_queue", "ormpp_dualwrite_ids"}
+
+// replacedTables sind die Alt-Tabellen mit Tenants eines laufenden Umbaus.
+func (d *DB) replacedTables() map[string]*model {
+	tables := map[string]*model{}
+	for tbl, cr := range d.replaces() {
+		if cr.oldM.tenanted() {
+			tables[tbl] = cr.oldM
+		}
+	}
+	return tables
+}
+
+// deleteEventData löscht Ereignisse, Snapshots und Read-Models eines Tenants.
+func (d *DB) deleteEventData(ctx context.Context, q queryer, id ID) error {
+	for _, m := range d.reg.ordered {
+		if m.kind != kindEventSourced || !m.tenanted() {
+			continue
+		}
+		for _, tbl := range []string{m.table, esEventsTable(m), esArchiveTable(m), esSnapsTable(m)} {
+			if _, err := q.ExecContext(ctx,
+				fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), id.String()); err != nil {
+				return fmt.Errorf("orm: %s leeren: %w", tbl, err)
+			}
+		}
+		if err := d.capCheckpoints(ctx, q, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // tenantTables listet alle Tabellen mit tenant_id — in Löschreihenfolge
@@ -449,14 +509,8 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 			}
 		}
 	}
-	d.dwMu.Lock()
-	active := d.activeReplace
-	d.dwMu.Unlock()
-	for tbl, cr := range active {
-		if !cr.oldM.tenanted() {
-			continue
-		}
-		if err := unlinkSelfRefs(ctx, tx.q(), cr.oldM, tbl, tid); err != nil {
+	for tbl, oldM := range d.replacedTables() {
+		if err := unlinkSelfRefs(ctx, tx.q(), oldM, tbl, tid); err != nil {
 			return err
 		}
 		if _, err := tx.q().ExecContext(ctx,
@@ -465,7 +519,7 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 		}
 	}
 	// Zuletzt: Das Leeren der Alt-Tabellen trägt selbst noch Änderungen ein.
-	for _, tbl := range []string{"ormpp_dualwrite_queue", "ormpp_dualwrite_ids"} {
+	for _, tbl := range dualWriteTables {
 		if _, err := tx.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
 			return fmt.Errorf("orm: %s leeren: %w", tbl, err)
 		}
