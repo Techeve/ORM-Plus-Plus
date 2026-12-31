@@ -175,6 +175,10 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 		// FinalizeMigration setzt sie fort, hier ist nichts mehr zu tun.
 		return nil
 	}
+	// Vor der ersten Änderung, solange der alte Stand noch arbeitet.
+	if err := d.checkLookupDuplicates(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 	if st.phase == phaseIdle || st.phase == "" || st.target != target {
 		st.target = target
 		if err := d.setPhase(ctx, &st, phaseExpanding); err != nil {
@@ -237,6 +241,10 @@ func (d *DB) runUpgrade(ctx context.Context, st schemaState, plan MigrationPlan)
 					return err
 				}
 			}
+		}
+		// Vor den Indizes: unique gilt erst, wenn jeder Wert seinen Suchwert hat.
+		if err := d.reformat(ctx, d.lookupFillReformat(), plan.BatchSize); err != nil {
+			return err
 		}
 		if err := d.addMissingIndexes(ctx); err != nil {
 			return err

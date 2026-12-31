@@ -678,6 +678,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.bindEncrypted(ctx, plan.BatchSize); err != nil {
 		return err
 	}
+	if err := d.reformat(ctx, d.lookupFillReformat(), plan.BatchSize); err != nil {
+		return err
+	}
 	if err := d.convertLookups(ctx, plan.BatchSize); err != nil {
 		return err
 	}

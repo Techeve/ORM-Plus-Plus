@@ -70,6 +70,10 @@ func (u *rowUpdate) expect(column string, old any) {
 	u.conds, u.olds = append(u.conds, fmt.Sprintf(" AND %q = ?", column)), append(u.olds, old)
 }
 
+func (u *rowUpdate) expectNull(column string) {
+	u.conds = append(u.conds, fmt.Sprintf(" AND %q IS NULL", column))
+}
+
 // applyRowUpdates schreibt einen Stapel samt also in einer Transaktion.
 // changed: diese Zeile hat sich inzwischen geändert, geschrieben ist nichts.
 // skipped: Verified-Zeilen, deren Hash-Schlüssel fehlt; cause nennt die erste.
@@ -172,6 +176,9 @@ func (d *DB) compileEncrypt(es *encryptFieldsStep) (*compiledEncrypt, error) {
 // (expanding-Phase; idempotent — schon binäre Spalten sind ein No-op).
 func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) error {
 	for _, f := range ce.fields {
+		if err := d.dropOwnIndexes(ctx, ce.m.table, f.column); err != nil {
+			return fmt.Errorf("orm: Indizes auf %s.%s entfernen: %w", ce.m.table, f.column, err)
+		}
 		stmts, err := d.dial.blobColumnSQL(d.q(), ce.m.table, f.column)
 		if err != nil {
 			return err
@@ -180,6 +187,25 @@ func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) err
 			if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 				return fmt.Errorf("orm: %s.%s auf Binärtyp bringen: %w", ce.m.table, f.column, err)
 			}
+		}
+	}
+	return nil
+}
+
+// dropOwnIndexes entfernt die Indizes von ORM++ auf einer Spalte, die verschlüsselt wird: Ciphertext
+// bleibt ohne Index, und der alte nimmt lange Werte nicht mehr auf.
+func (d *DB) dropOwnIndexes(ctx context.Context, table, column string) error {
+	names, err := d.dial.columnIndexes(d.q(), table, column)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		own := slices.ContainsFunc([]string{"ix_", "ux_", "px_"}, func(p string) bool { return strings.HasPrefix(name, p) })
+		if !own {
+			continue
+		}
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("DROP INDEX IF EXISTS %q", name)); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -339,6 +365,8 @@ func (d *DB) encryptStored(u *rowUpdate, guard encryptGuard, f *field, cell cell
 	return nil
 }
 
+const unreadableStored = "weder zu öffnen noch sicher als Klartext erkennbar"
+
 // openStored liefert den Klartext eines gespeicherten Werts und ob er schon
 // Ciphertext ist.
 func (d *DB) openStored(f *field, cell cellRef, raw any) ([]byte, bool, error) {
@@ -355,8 +383,12 @@ func (d *DB) openStored(f *field, cell cellRef, raw any) ([]byte, bool, error) {
 		return plain, true, nil
 	}
 	// Ein fehlender Schlüssel darf nie doppelt verschlüsseln: Ciphertext trägt Zufallsbytes und ist praktisch nie UTF-8.
-	if d.opts.requireBound || macKind(f) != dString || !utf8.Valid(blob) {
-		return nil, false, fmt.Errorf("weder zu öffnen noch sicher als Klartext erkennbar: %w", err)
+	switch {
+	case macKind(f) == dString && !utf8.Valid(blob): // sicher Ciphertext
+		return nil, false, fmt.Errorf("%s: %w", unreadableStored, err)
+	case d.opts.requireBound || macKind(f) != dString:
+		// Kann Klartext sein: die Ursache nennte eine Key-ID, also Bytes des Werts.
+		return nil, false, errors.New(unreadableStored)
 	}
 	return blob, false, nil
 }

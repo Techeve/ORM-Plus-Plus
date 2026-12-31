@@ -73,15 +73,18 @@ func (d *DB) applySchema(ctx context.Context) error {
 					return fmt.Errorf("orm: Spalte %s.geo_replicas ergänzen: %w", m.table, err)
 				}
 			}
-			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
-			// Bestandszeilen füllt EncryptFields bzw. der nächste Schreibzugriff)
-			// additiv nachziehen; den Index legt addMissingIndexes an.
+			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable — Bestandszeilen
+			// füllt lookup_fill.go) additiv nachziehen; den Index legt addMissingIndexes an.
 			for _, f := range m.fields {
 				if !f.lookup {
 					continue
 				}
 				lc := f.lookupColumn()
 				if !have[lc] {
+					// Vor dem ALTER: nach einem Abbruch gälte die Tabelle sonst als vollständig.
+					if err := d.reopenLookupFill(ctx, m); err != nil {
+						return err
+					}
 					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, lc, d.dial.columnType(kBlob))
 					if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
