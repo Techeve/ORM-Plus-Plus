@@ -1,8 +1,11 @@
 package orm
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"reflect"
@@ -787,7 +790,11 @@ func (q *queryBuilder[T]) assignment(f *field, cell cellRef, value any) (setPart
 	case !v.IsValid():
 		return one(nil, nil)
 	case f.json && !v.Type().AssignableTo(f.goType):
-		return one(encodeQueryValue(f, reflect.Indirect(v).Interface()))
+		decoded, err := q.jsonValue(f, v)
+		if err != nil {
+			return setPart{}, err
+		}
+		return one(encodeField(d, f, cell, decoded))
 	case len(f.enum) > 0 && !slices.Contains(f.enum, v.String()):
 		return setPart{}, fmt.Errorf("%w: %s.%s = %q", ErrInvalidValue, q.r.m.name, f.name, v.String())
 	case f.ref != nil:
@@ -818,6 +825,48 @@ func (q *queryBuilder[T]) encryptedAssignment(f *field, cell cellRef, v reflect.
 		}
 	}
 	return setPart{columns: []string{f.column, f.lookupColumn()}, values: []any{stored, index}}, nil
+}
+
+// jsonValue liest einen JSON-Text oder einen Wert anderen Typs in den Typ des
+// Felds; gespeichert wird so nur, was sich auch wieder lesen lässt.
+func (q *queryBuilder[T]) jsonValue(f *field, v reflect.Value) (reflect.Value, error) {
+	out, err := decodeJSONValue(f.goType, reflect.Indirect(v))
+	if err != nil {
+		return out, fmt.Errorf("%w: %s.%s ist kein JSON für %s: %w", ErrInvalidValue, q.r.m.name, f.name, f.goType, err)
+	}
+	if f.required && out.IsZero() {
+		return out, fmt.Errorf("%w: %s.%s", ErrRequiredField, q.r.m.name, f.name)
+	}
+	return out, nil
+}
+
+func decodeJSONValue(t reflect.Type, v reflect.Value) (reflect.Value, error) {
+	if v.Type().AssignableTo(t) {
+		return v, nil
+	}
+	text, err := jsonText(v)
+	if err != nil {
+		return reflect.Value{}, err
+	}
+	if !json.Valid(text) {
+		return reflect.Value{}, errors.New("ungültiges JSON")
+	}
+	out := reflect.New(t)
+	dec := json.NewDecoder(bytes.NewReader(text))
+	dec.UseNumber() // sonst rundete ein any-Ziel große Zahlen
+	err = dec.Decode(out.Interface())
+	return out.Elem(), err
+}
+
+// jsonText: Zeichenketten und Bytes sind schon JSON-Text, alles andere wird dazu.
+func jsonText(v reflect.Value) ([]byte, error) {
+	switch {
+	case v.Kind() == reflect.String:
+		return []byte(v.String()), nil
+	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
+		return v.Bytes(), nil
+	}
+	return json.Marshal(v.Interface())
 }
 
 // assignedValue prüft den Wert gegen das Feld und wandelt ihn auf dessen Typ;
