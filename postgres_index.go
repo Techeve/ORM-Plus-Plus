@@ -36,14 +36,14 @@ func (pgDialect) indexes(q queryer) (map[string]indexState, error) {
 				JOIN pg_class ct ON ct.oid = cx.indrelid
 				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
 			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
-			x.indpred IS NOT NULL OR COALESCE((to_jsonb(x)->>'indnullsnotdistinct')::boolean, false),
+			x.indpred IS NOT NULL OR COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct'::pg_catalog.text)::boolean, false),
 			COALESCE(a.attname, '')
 		FROM pg_index x
 		JOIN pg_class c ON c.oid = x.indexrelid
 		JOIN pg_class t ON t.oid = x.indrelid
-		CROSS JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		CROSS JOIN LATERAL pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
 		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
-		WHERE t.relnamespace = current_schema()::regnamespace AND k.ord <= x.indnkeyatts
+		WHERE t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND k.ord <= x.indnkeyatts
 		ORDER BY c.relname, k.ord`)
 }
 
@@ -54,14 +54,15 @@ func (pgDialect) columnIndexes(q queryer, table, column string) ([]string, error
 		SELECT DISTINCT c.relname FROM pg_depend d
 		JOIN pg_class c ON c.oid = d.objid AND c.relkind IN ('i', 'I')
 		JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
-		WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
-			AND d.refobjid = to_regclass(format('%I', ?::text)) AND a.attname = ?
+		WHERE d.classid = 'pg_class'::pg_catalog.regclass::pg_catalog.oid
+			AND d.refclassid = 'pg_class'::pg_catalog.regclass::pg_catalog.oid
+			AND d.refobjid = pg_catalog.to_regclass(pg_catalog.format('%I', ?::text))::pg_catalog.oid AND a.attname = ?
 			AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = c.oid)`, []any{table, column})
 }
 
 func (pgDialect) blobColumns(q queryer, table string) ([]string, error) {
-	return queryStrings(bgCtx(), q, `SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(format('%I', ?::text))
-		AND atttypid = 'bytea'::regtype AND NOT attisdropped`, []any{table})
+	return queryStrings(bgCtx(), q, `SELECT attname FROM pg_attribute WHERE attrelid = pg_catalog.to_regclass(pg_catalog.format('%I', ?::text))::pg_catalog.oid
+		AND atttypid = 'bytea'::pg_catalog.regtype::pg_catalog.oid AND NOT attisdropped`, []any{table})
 }
 
 // swapIndex baut den Ersatz unter einem Zwischennamen und tauscht ihn ein, alles
@@ -242,7 +243,7 @@ func partitionsWithout(q queryer, table, parent string) ([]tablePartition, error
 		JOIN pg_class c ON c.oid = h.inhrelid
 		JOIN pg_class t ON t.oid = h.inhparent
 		LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
-		WHERE t.relname = ? AND t.relnamespace = current_schema()::regnamespace
+		WHERE t.relname = ? AND t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
 			AND NOT EXISTS (SELECT 1 FROM pg_inherits ih
 				JOIN pg_class i ON i.oid = ih.inhparent
 				JOIN pg_index x ON x.indexrelid = ih.inhrelid

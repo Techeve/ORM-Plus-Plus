@@ -211,7 +211,7 @@ func advisoryLocksAvailable(ctx context.Context, sdb *sql.DB) (bool, error) {
 		}
 		defer func() { _ = tx.Rollback() }()
 		// try: Die Probe wartet nicht, hält gerade jemand die Sperre.
-		_, err = tx.ExecContext(ctx, `SELECT pg_try_advisory_xact_lock(0)`)
+		_, err = tx.ExecContext(ctx, `SELECT pg_catalog.pg_try_advisory_xact_lock(0)`)
 		return err
 	})
 }
@@ -257,7 +257,7 @@ func (pgDialect) rebind(query string) string { return rebindDollar(query) }
 func (pgDialect) tableColumns(q queryer, table string) ([]string, error) {
 	return readCatalog(bgCtx(), q, scanString,
 		`SELECT column_name FROM information_schema.columns
-		 WHERE table_name = ? AND table_schema = current_schema()`, table)
+		 WHERE table_name = ? AND table_schema = pg_catalog.current_schema()`, table)
 }
 
 func (pgDialect) columnType(k colKind) string {
@@ -283,7 +283,7 @@ func (pgDialect) columnType(k colKind) string {
 func (pgDialect) blobColumnSQL(q queryer, table, col string) ([]string, error) {
 	var udt string
 	err := q.QueryRowContext(bgCtx(), `SELECT udt_name FROM information_schema.columns
-		WHERE table_name = ? AND column_name = ? AND table_schema = current_schema()`, table, col).Scan(&udt)
+		WHERE table_name = ? AND column_name = ? AND table_schema = pg_catalog.current_schema()`, table, col).Scan(&udt)
 	if err != nil {
 		return nil, fmt.Errorf("orm: Spaltentyp %s.%s lesen: %w", table, col, err)
 	}
@@ -322,7 +322,12 @@ func (d pgDialect) unnest(kinds []colKind) string {
 	for i, k := range kinds {
 		lists[i] = "?::" + d.columnType(k) + "[]"
 	}
-	return "unnest(" + strings.Join(lists, ", ") + ")"
+	// Mit mehreren Listen ist unnest eine Schreibweise, die immer pg_catalog meint.
+	name := "unnest("
+	if len(lists) == 1 {
+		name = "pg_catalog.unnest("
+	}
+	return name + strings.Join(lists, ", ") + ")"
 }
 
 func (pgDialect) forUpdate() string { return " FOR UPDATE" }
@@ -408,18 +413,20 @@ func (pgDialect) placementExists(q queryer, name string) (bool, error) {
 	return err == nil, err
 }
 
+// Katalogabfragen nennen ihre Funktionen mit pg_catalog und vergleichen oid mit
+// oid: Gleichnamiges aus dem eigenen Schema greift so nicht ein.
 func (pgDialect) geoPartitions(q queryer, table string) (map[string]string, error) {
 	type partition struct{ bound, space string }
 	found, err := readCatalog(bgCtx(), q, func(rows *sql.Rows) (p partition, err error) {
 		err = rows.Scan(&p.bound, &p.space)
 		return p, err
 	}, `
-		SELECT pg_get_expr(c.relpartbound, c.oid), COALESCE(ts.spcname, '')
+		SELECT pg_catalog.pg_get_expr(c.relpartbound, c.oid), COALESCE(ts.spcname, '')
 		FROM pg_class p
 		JOIN pg_inherits i ON i.inhparent = p.oid
 		JOIN pg_class c ON c.oid = i.inhrelid
 		LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
-		WHERE p.relname = ? AND p.relnamespace = current_schema()::regnamespace`, table)
+		WHERE p.relname = ? AND p.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -458,7 +465,7 @@ func (pgDialect) tableKind(q queryer, table string) (byte, error) {
 	var kind string
 	err := q.QueryRowContext(bgCtx(), `
 		SELECT relkind FROM pg_class
-		WHERE relname = ? AND relnamespace = current_schema()::regnamespace
+		WHERE relname = ? AND relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
 		  AND relkind IN ('r', 'p')`, table).Scan(&kind)
 	if err == sql.ErrNoRows {
 		return 0, nil
@@ -479,7 +486,7 @@ func (pgDialect) incomingFKs(q queryer, table string) ([][2]string, error) {
 		JOIN pg_class cl ON cl.oid = c.conrelid
 		JOIN pg_class tg ON tg.oid = c.confrelid
 		WHERE c.contype = 'f' AND tg.relname = ?
-		  AND tg.relnamespace = current_schema()::regnamespace
+		  AND tg.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
 		  AND cl.relname <> tg.relname`, table)
 }
 
@@ -491,14 +498,14 @@ func (pgDialect) foreignKeys(ctx ctxType, q queryer) ([]foreignKeyInfo, error) {
 		JOIN pg_class cl ON cl.oid = c.conrelid
 		JOIN pg_class tg ON tg.oid = c.confrelid
 		JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-		WHERE c.contype = 'f' AND array_length(c.conkey, 1) = 1
-		  AND cl.relnamespace = current_schema()::regnamespace
+		WHERE c.contype = 'f' AND pg_catalog.array_length(c.conkey, 1) = 1
+		  AND cl.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
 		  AND tg.relnamespace = cl.relnamespace`)
 }
 
 func (pgDialect) tableIndexes(q queryer, table string) ([]string, error) {
 	return readCatalog(bgCtx(), q, scanString,
-		`SELECT indexname FROM pg_indexes WHERE tablename = ? AND schemaname = current_schema()`, table)
+		`SELECT indexname FROM pg_indexes WHERE tablename = ? AND schemaname = pg_catalog.current_schema()`, table)
 }
 
 // lockGeoSeq nimmt eine Advisory-Sperre auf (Tabelle, Geo) bis zum Ende der
@@ -520,7 +527,7 @@ func (d pgDialect) lockGeoSeq(ctx ctxType, q queryer, table, geo string) error {
 	if !d.advisory {
 		return nil
 	}
-	_, err := q.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, advisoryKey(table, geo))
+	_, err := q.ExecContext(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(?)`, advisoryKey(table, geo))
 	return err
 }
 
@@ -583,7 +590,7 @@ func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, 
 	if err := d.q().QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM pg_trigger t
 		JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = current_schema() AND c.relname = ? AND t.tgname = ?`,
+		WHERE n.nspname = pg_catalog.current_schema() AND c.relname = ? AND t.tgname = ?`,
 		table, pgName(trigger)).Scan(&n); err != nil || n > 0 {
 		return err
 	}
@@ -598,7 +605,7 @@ func replacePGFunction(ctx ctxType, d *DB, name, body string) error {
 	var have string
 	err := d.q().QueryRowContext(ctx, `
 		SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		WHERE n.nspname = current_schema() AND p.proname = ?`, pgName(name)).Scan(&have)
+		WHERE n.nspname = pg_catalog.current_schema() AND p.proname = ?`, pgName(name)).Scan(&have)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
