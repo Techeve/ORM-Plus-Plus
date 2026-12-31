@@ -68,7 +68,8 @@ Danach nimmt ORM++ ungebundene Werte von selbst nicht mehr an
 bleiben, warnt `Migrate`, und sie bleiben lesbar. Schreibt wieder eine ältere
 Instanz, gilt die Ablehnung so lange nicht. Steht derselbe alte Ciphertext in
 mehreren Spalten oder bei mehreren Tenants, bleibt er ungebunden; den Wert dann
-über die Anwendung neu setzen.
+über die Anwendung neu setzen. Wer in die Datenbank schreiben kann, kann diese
+selbsttätige Ablehnung aufheben; die feste Einstellung ist `orm.RequireBound()`.
 
 `orm.RequireBound()` schaltet die Ablehnung fest ein, frühestens einen Tag nach
 Schritt 2:

@@ -121,7 +121,7 @@ own key. Then introduce the protection again as described above.
 
 `Insert` and `Get` need no extra query. `Update` and `Upsert` first read the row
 and take longer by that one query. `UpdateSet` reads and checks all
-matching rows and writes them in batches of 100, which takes several times as
+matching rows and writes them in batches of at most 100, which takes several times as
 long for large numbers of rows.
 `Verified` makes sense for tables that permissions depend on, such as users,
 logins and memberships, not for tables with very many writes.

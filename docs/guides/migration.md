@@ -104,7 +104,8 @@ wachsendem Abstand (bis 10 Minuten) erneut versucht. Nur spätere Änderungen
 derselben Zeile warten, alle anderen laufen weiter. Das Log meldet Tabelle,
 Schlüssel und Fehler, `MigrationStatus` zählt sie in `Deferred`.
 `FinalizeMigration` versucht sie sofort erneut und endet mit
-`ErrMigrationPending`, solange welche bleiben.
+`ErrMigrationPending`, solange welche bleiben. Zeilen, die schon beim
+[Umbau](#umbau-mit-replacemodel) abgelehnt wurden, warten auf demselben Weg.
 
 ## Rollout im Cluster
 

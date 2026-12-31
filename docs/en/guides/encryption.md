@@ -66,7 +66,8 @@ older instance is running and no unbound value is left. As long as some remain,
 `Migrate` warns and they stay readable. If an older instance writes again, the
 rejection is suspended for that time. If the same old ciphertext sits in several
 columns or under several tenants, it stays unbound; set the value again through
-the application.
+the application. Someone who can write to the database can lift this automatic
+rejection; the fixed setting is `orm.RequireBound()`.
 
 `orm.RequireBound()` turns the rejection on for good, no earlier than one day
 after step 2:

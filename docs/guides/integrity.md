@@ -130,7 +130,7 @@ oben neu einführen.
 `Insert` und `Get` brauchen keine zusätzliche Abfrage. `Update` und `Upsert`
 lesen die Zeile vorher und dauern um diese eine Abfrage länger.
 `UpdateSet` liest und prüft alle getroffenen Zeilen und schreibt sie in Stapeln
-von 100, es dauert bei vielen Zeilen ein Mehrfaches.
+von höchstens 100, es dauert bei vielen Zeilen ein Mehrfaches.
 Sinnvoll ist `Verified` für Tabellen, an denen Rechte
 hängen, etwa Benutzer, Anmeldungen und Mitgliedschaften, nicht für Tabellen mit
 sehr vielen Schreibzugriffen.

@@ -102,7 +102,8 @@ panic in the transformation, it is set aside and retried with a growing delay (u
 to 10 minutes). Only later changes of the same row wait, all others continue. The
 log reports table, key and error, `MigrationStatus` counts them in `Deferred`.
 `FinalizeMigration` retries them right away and returns `ErrMigrationPending` as
-long as any remain.
+long as any remain. Rows already rejected during the
+[rebuild](#rebuilding-with-replacemodel) wait the same way.
 
 ## Cluster rollout
 
