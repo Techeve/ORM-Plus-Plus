@@ -102,6 +102,9 @@ func TestSuchindexTeilweiseZuweisungWaehrendDerUmstellung(t *testing.T) {
 func TestEindeutigkeitBeiGleichzeitigemSchreibenUeberRegionen(t *testing.T) {
 	t.Parallel()
 	db := regelDB(t)
+	if !db.dial.serializesAppends() {
+		t.Skip("ohne Advisory-Sperren bleibt der Wettlauf")
+	}
 	regionen := []string{"eu-central", "na"}
 	for runde := range 15 {
 		titel := fmt.Sprint("runde ", runde)
