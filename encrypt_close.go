@@ -17,7 +17,7 @@ func (d *DB) finishEncrypt(ctx context.Context, version int, ce *compiledEncrypt
 	if err != nil {
 		return err
 	}
-	return d.Tx(ctx, func(tx Tx) error {
+	err = d.Tx(ctx, func(tx Tx) error {
 		for _, f := range ce.fields {
 			var err error
 			if old == "" {
@@ -32,6 +32,10 @@ func (d *DB) finishEncrypt(ctx context.Context, version int, ce *compiledEncrypt
 		}
 		return d.writeProgress(ctx, tx.q(), version, ce.name, last, done, "done")
 	})
+	if err != nil || old != "" {
+		return err
+	}
+	return d.dropPlainUniques(ctx, ce.m, ce.fields)
 }
 
 func columnMark(prefix, table, column string) string { return prefix + table + "." + column }
@@ -142,7 +146,10 @@ func (d *DB) closeColumn(ctx context.Context, r trailingRelease, batch int) erro
 	if err := d.convertRows(ctx, ce, batch); err != nil {
 		return fmt.Errorf("orm: nachgelaufener Klartext in %s.%s: %w", r.m.table, r.f.column, err)
 	}
-	return d.Tx(ctx, func(tx Tx) error { return d.closeRelease(ctx, tx.q(), r.m, r.f) })
+	if err := d.Tx(ctx, func(tx Tx) error { return d.closeRelease(ctx, tx.q(), r.m, r.f) }); err != nil {
+		return err
+	}
+	return d.dropPlainUniques(ctx, r.m, []*field{r.f})
 }
 
 // convertRows rechnet die Zeilen einmal durch, ohne Fortschritt zu führen.
@@ -154,7 +161,7 @@ func (d *DB) convertRows(ctx context.Context, ce *compiledEncrypt, batch int) er
 		if err != nil || b.rows == 0 {
 			return err
 		}
-		changed, _, err := d.applyRowUpdates(ctx, ce.m, b.updates, func(_ Tx, cause error) error { return cause })
+		changed, err := d.writeEncrypted(ctx, ce, b.updates, func(_ Tx, cause error) error { return cause })
 		if err != nil {
 			return err
 		}
@@ -211,8 +218,11 @@ func (d *DB) adoptColumn(ctx context.Context, version int, done bool, m *model, 
 		return err
 	}
 	closed, err := d.releaseClosed(ctx, m, f)
-	if err != nil || closed {
+	if err != nil {
 		return err
+	}
+	if closed { // ein Abbruch kann zwischen Vermerk und Index liegen
+		return d.dropPlainUniques(ctx, m, []*field{f})
 	}
 	if !done {
 		// Ohne Fortschritt belegt nur die Spalte selbst, dass sie umgestellt ist.
@@ -220,7 +230,10 @@ func (d *DB) adoptColumn(ctx context.Context, version int, done bool, m *model, 
 			return nil
 		}
 	}
-	return d.writeMark(ctx, d.q(), columnMark(closedMark, m.table, f.column))
+	if err := d.writeMark(ctx, d.q(), columnMark(closedMark, m.table, f.column)); err != nil {
+		return err
+	}
+	return d.dropPlainUniques(ctx, m, []*field{f})
 }
 
 // dropColumnMarks: eine entfernte Spalte darf später neu angelegt und umgestellt werden.

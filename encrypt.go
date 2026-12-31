@@ -177,8 +177,9 @@ func (d *DB) compileEncrypt(es *encryptFieldsStep) (*compiledEncrypt, error) {
 // (expanding-Phase; idempotent — schon binäre Spalten sind ein No-op).
 func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) error {
 	for _, f := range ce.fields {
-		if err := d.dropOwnIndexes(ctx, ce.m.table, f.column); err != nil {
-			return fmt.Errorf("orm: Indizes auf %s.%s entfernen: %w", ce.m.table, f.column, err)
+		// Die eindeutigen bleiben, solange ältere Instanzen Klartext schreiben: Sie haben sonst keine Prüfung.
+		if err := d.dropOwnIndexes(ctx, ce.m.table, f.column, "ix_", "px_"); err != nil {
+			return err
 		}
 		stmts, err := d.dial.blobColumnSQL(d.q(), ce.m.table, f.column)
 		if err != nil {
@@ -194,22 +195,48 @@ func (d *DB) convertEncryptColumns(ctx context.Context, ce *compiledEncrypt) err
 }
 
 // dropOwnIndexes entfernt die Indizes von ORM++ auf einer Spalte, die verschlüsselt wird: Ciphertext
-// bleibt ohne Index, und der alte nimmt lange Werte nicht mehr auf.
-func (d *DB) dropOwnIndexes(ctx context.Context, table, column string) error {
+// bleibt ohne Index, und der alte nimmt lange Werte nicht mehr auf. prefixes nennt ihre Arten.
+func (d *DB) dropOwnIndexes(ctx context.Context, table, column string, prefixes ...string) error {
 	names, err := d.dial.columnIndexes(d.q(), table, column)
 	if err != nil {
-		return err
+		return fmt.Errorf("orm: Indizes auf %s.%s lesen: %w", table, column, err)
 	}
 	for _, name := range names {
-		own := slices.ContainsFunc([]string{"ix_", "ux_", "px_"}, func(p string) bool { return strings.HasPrefix(name, p) })
-		if !own {
+		if !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(name, p) }) {
 			continue
 		}
 		if err := d.execDDL(ctx, d.q(), "DROP INDEX IF EXISTS "+quoteIdent(name)); err != nil {
+			return fmt.Errorf("orm: Index %s auf %s entfernen: %w", name, table, err)
+		}
+	}
+	return nil
+}
+
+// dropPlainUniques entfernt die eindeutigen Indizes über dem früheren Klartext.
+func (d *DB) dropPlainUniques(ctx context.Context, m *model, fields []*field) error {
+	for _, f := range fields {
+		if err := d.dropOwnIndexes(ctx, m.table, f.column, "ux_"); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// writeEncrypted schreibt einen Stapel. Fasst der eindeutige Index über dem Klartext einen
+// Ciphertext nicht, fällt er vorzeitig weg: Ein langer Wert hält die Umstellung nicht auf.
+func (d *DB) writeEncrypted(ctx context.Context, ce *compiledEncrypt, updates []rowUpdate,
+	also func(tx Tx, cause error) error) (*rowKey, error) {
+	changed, _, err := d.applyRowUpdates(ctx, ce.m, updates, also)
+	if !entryTooLarge(err) {
+		return changed, err
+	}
+	slog.Warn("orm: ein langer Wert passt verschlüsselt in keinen Index, die Eindeutigkeit gilt für ältere Instanzen nicht mehr",
+		"tabelle", ce.m.table)
+	if err := d.dropPlainUniques(ctx, ce.m, ce.fields); err != nil {
+		return nil, err
+	}
+	changed, _, err = d.applyRowUpdates(ctx, ce.m, updates, also)
+	return changed, err
 }
 
 // backfillEncrypt verschlüsselt die Bestandszeilen in Batches — checkpointed
@@ -306,7 +333,7 @@ func (d *DB) readEncryptBatch(ctx context.Context, ce *compiledEncrypt, after *r
 
 // writeEncryptBatch schreibt Werte und Fortschritt zusammen.
 func (d *DB) writeEncryptBatch(ctx context.Context, version int, ce *compiledEncrypt, b encryptBatch, done int64) (*rowKey, error) {
-	changed, _, err := d.applyRowUpdates(ctx, ce.m, b.updates, func(tx Tx, cause error) error {
+	changed, err := d.writeEncrypted(ctx, ce, b.updates, func(tx Tx, cause error) error {
 		if cause != nil {
 			return cause // sonst bliebe Klartext zurück
 		}

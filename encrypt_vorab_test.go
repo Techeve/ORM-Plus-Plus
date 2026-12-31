@@ -1,6 +1,7 @@
 package orm
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -125,4 +126,37 @@ func schliessfachVerschluesseln(t *testing.T, store func() Driver) error {
 		MigrationTo(db, 2, EncryptFields[Schliessfach]("Daten"))
 	}, siegelSchluessel)
 	return err
+}
+
+// Eine ältere Instanz prüft nur über ihren Index: Er bleibt, bis sie weg ist.
+func TestEncryptFieldsLaesstAelterenInstanzenDieEindeutigkeit(t *testing.T) {
+	t.Parallel()
+	type Briefkasten struct {
+		ID    ID     `orm:"pk"`
+		Mail  string `orm:"unique"`
+		Stich string `orm:"index"`
+	}
+	bg := context.Background()
+	store := newTestStore(t)
+	alt := mussStarten(t, store, func(db *DB) { Register[Briefkasten](db, CRUD()) })
+	mussEinfuegen(t, alt, einzelTenant, &Briefkasten{Mail: "a@b.de"})
+	neu, err := briefkastenNeu(t, store)
+	mussOk(t, err)
+
+	spaeter := &Briefkasten{Mail: "c@d.de"}
+	mussOk(t, retryConflicts(bg, func() error { return Repo[Briefkasten](alt).Insert(einzelTenant, spaeter) }))
+	err = Repo[Briefkasten](alt).Insert(einzelTenant, &Briefkasten{Mail: "c@d.de"})
+	if !errors.Is(err, ErrUniqueConflict) {
+		t.Fatalf("zweite gleiche Adresse über die ältere Instanz: %v", err)
+	}
+
+	mussOk(t, alt.Close())
+	mussOk(t, neu.FinalizeMigration(bg, 2))
+	got, err := neu.dial.columnIndexes(neu.q(), "briefkasten", "mail")
+	if err != nil || len(got) != 0 {
+		t.Errorf("Indizes nach dem Abschluss: %v (%v)", got, err)
+	}
+	if wert := rohwert(t, neu, "briefkasten", "mail", spaeter.ID.String()); !looksEncrypted(wert) {
+		t.Errorf("Wert der älteren Instanz blieb Klartext")
+	}
 }
