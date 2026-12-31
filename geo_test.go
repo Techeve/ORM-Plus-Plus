@@ -1372,6 +1372,7 @@ func TestUmzugNebenWorkernUndAppends(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := umzugsDB(t)
+	db.aggregateTimeout = time.Minute // hier geht es um Umzüge, nicht um das Tempo des Rechners
 	var gesehen sync.Map
 	merke := func(_ context.Context, ce CloudEvent, _ Tx) error {
 		gesehen.Store(ce.ID, true)
