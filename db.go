@@ -84,6 +84,8 @@ type DB struct {
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
 
+	afterBackfillBatch func() // Testhaken: nach jedem Stapel eines ReplaceModel
+
 	beatCancel   context.CancelFunc
 	beatWG       sync.WaitGroup
 	workerCancel context.CancelFunc
@@ -868,7 +870,8 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			schema_version INTEGER NOT NULL,
 			started_at TEXT NOT NULL,
 			last_heartbeat TEXT NOT NULL,
-			format INTEGER NOT NULL DEFAULT 0
+			format INTEGER NOT NULL DEFAULT 0,
+			origins INTEGER NOT NULL DEFAULT 0
 		)`,
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_leases (
 			name TEXT PRIMARY KEY,
@@ -909,6 +912,8 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			tenant_id TEXT NOT NULL,
 			old_id TEXT NOT NULL,
 			new_id TEXT NOT NULL,
+			old_state TEXT NOT NULL DEFAULT '',
+			mac TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (tbl, tenant_id, old_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS ormpp_tenants (
@@ -960,6 +965,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
 		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_instances", "origins", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_dualwrite_ids", "old_state", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_ids", "mac", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
 		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_dualwrite_queue", "tenant_id", "TEXT NOT NULL DEFAULT ''"},

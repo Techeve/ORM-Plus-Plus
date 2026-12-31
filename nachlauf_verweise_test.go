@@ -2,7 +2,6 @@ package orm
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 )
@@ -50,10 +49,12 @@ func TestBackfillVerweisNurImEigenenTenant(t *testing.T) {
 	falsch := &Customer{Name: "falsch", City: fremd.String()}
 	mussEinfuegen(t, alt, a, &Customer{Name: "gut", City: eigen.String()}, falsch)
 
-	_, err := startDB(t, store, nlVerweise)
+	neu := mussStarten(t, store, nlVerweise)
 
-	if !errors.Is(err, ErrInvalidReference) || !strings.Contains(err.Error(), "customer "+falsch.ID.String()) {
-		t.Fatalf("Migrate: %v", err)
+	nlFehlt[NlVerweis](t, neu, a, falsch.ID)
+	if wartend := nlWartend(t, neu); !strings.Contains(wartend, falsch.ID.String()+": ") ||
+		!strings.Contains(wartend, ErrInvalidReference.Error()) {
+		t.Fatalf("Warteschlange: %q", wartend)
 	}
 }
 

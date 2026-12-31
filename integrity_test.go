@@ -1199,11 +1199,17 @@ func TestSiegelReplaceModelVerweigert(t *testing.T) {
 		a := &Customer{Name: "a"}
 		mussEinfuegen(t, alt, ctx, a)
 		setzeSpalte(t, alt, "customer", "street", a.ID, "fremd")
-		neu, err := startDB(t, store, kundenGen2(Verified()), siegelSchluessel)
-		mussIntegritaet(t, "Backfill", err)
+		neu := mussStarten(t, store, kundenGen2(Verified()), siegelSchluessel)
 		ids, err := queryStrings(bg, neu.q(), `SELECT "id" FROM "account"`, nil)
 		if err != nil || len(ids) != 0 {
 			t.Fatalf("Zielzeilen: %v %v", ids, err)
+		}
+		if wartend := nlWartend(t, neu); !strings.Contains(wartend, ErrIntegrity.Error()) {
+			t.Fatalf("Warteschlange: %q", wartend)
+		}
+		mussOk(t, alt.Close())
+		if err := neu.FinalizeMigration(bg, 2); !errors.Is(err, ErrMigrationPending) {
+			t.Fatalf("Abschluss mit veränderter Zeile: %v", err)
 		}
 	})
 

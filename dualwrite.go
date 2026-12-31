@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -103,12 +104,16 @@ func (b blockedRows) add(e queueEntry) {
 // drainQueue ist der Rumpf von drainDualWrite; der Aufrufer hält drainMu.
 // retryAll versucht Zurückgestelltes sofort erneut.
 func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) error {
-	active := d.replaces()
+	return d.drainSteps(ctx, d.replaces(), keep, retryAll)
+}
+
+// drainSteps arbeitet die Einträge der genannten Alt-Tabellen ab.
+func (d *DB) drainSteps(ctx context.Context, active map[string]*compiledReplace, keep func() bool, retryAll bool) error {
 	if len(active) == 0 {
 		return nil
 	}
 	blocked := blockedRows{}
-	backfilled, err := d.backfilledTables(ctx, active)
+	states, err := d.stepStates(ctx, active)
 	if err != nil {
 		return err
 	}
@@ -123,7 +128,7 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 			if blocked.holds(e) {
 				continue
 			}
-			if err := d.drainEntry(ctx, active[e.tbl], e, backfilled[e.tbl], blocked); err != nil {
+			if err := d.drainEntry(ctx, active[e.tbl], e, states[e.tbl], blocked); err != nil {
 				return err
 			}
 		}
@@ -131,21 +136,35 @@ func (d *DB) drainQueue(ctx context.Context, keep func() bool, retryAll bool) er
 	return nil
 }
 
-func (d *DB) backfilledTables(ctx context.Context, active map[string]*compiledReplace) (map[string]bool, error) {
-	done := map[string]bool{}
+// stepState ist, was der Nachlauf über den Schritt einer Alt-Tabelle weiß.
+type stepState struct {
+	backfilled bool // fehlt eine geänderte Zeile, hat die neue Generation sie gelöscht
+	complete   bool // jede übertragene Zeile hat einen Eintrag ihrer Herkunft
+}
+
+func (d *DB) stepStates(ctx context.Context, active map[string]*compiledReplace) (map[string]stepState, error) {
+	// Vor dem Anwenden, nicht erst beim nächsten Herzschlag.
+	if err := d.followOrigins(ctx); err != nil {
+		return nil, err
+	}
+	states := map[string]stepState{}
 	for tbl, cr := range active {
 		p, err := d.readProgress(ctx, cr.version, cr.name)
 		if err != nil {
 			return nil, err
 		}
-		done[tbl] = p.state == "done"
+		complete, err := d.keepsOrigins(ctx, cr)
+		if err != nil {
+			return nil, err
+		}
+		states[tbl] = stepState{backfilled: p.state == "done", complete: complete}
 	}
-	return done, nil
+	return states, nil
 }
 
 // drainEntry stellt einen Eintrag zurück, der an seinen Daten scheitert.
-func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool, blocked blockedRows) error {
-	err := d.applyEntry(ctx, cr, e, backfilled)
+func (d *DB) drainEntry(ctx context.Context, cr *compiledReplace, e queueEntry, st stepState, blocked blockedRows) error {
+	err := d.applyEntry(ctx, cr, e, st)
 	if err == nil || !isDataError(ctx, err) {
 		return err
 	}
@@ -189,13 +208,13 @@ func (d *DB) queuePage(ctx context.Context, active map[string]*compiledReplace, 
 }
 
 // applyEntry wendet einen Eintrag in einer Transaktion an.
-func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry, backfilled bool) error {
+func (d *DB) applyEntry(ctx context.Context, cr *compiledReplace, e queueEntry, st stepState) error {
 	return d.Tx(ctx, func(tx Tx) error {
 		claimed := e
 		if ok, err := claimEntry(ctx, tx.q(), &claimed); err != nil || !ok {
 			return err
 		}
-		return d.replay(ctx, tx, cr, claimed, backfilled)
+		return d.replay(ctx, tx, cr, claimed, st)
 	})
 }
 
@@ -211,18 +230,42 @@ func claimEntry(ctx context.Context, q queryer, e *queueEntry) (bool, error) {
 	return err == nil, err
 }
 
+// queueRow legt eine Zeile, die der Umbau nicht übertragen kann, in die Warteschlange:
+// Der Nachlauf liest sie erneut, FinalizeMigration wartet auf sie.
+func (d *DB) queueRow(ctx context.Context, cr *compiledReplace, r oldRow, cause error) error {
+	return d.Tx(ctx, func(tx Tx) error {
+		// Nach einer Wiederaufnahme steht sie schon da.
+		if _, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_dualwrite_queue
+			WHERE tbl = ? AND pk = ? AND tenant_id = ? AND geo = ? AND op = 'insert' AND attempts > 0`,
+			cr.oldM.table, r.pk, r.tenant, r.geo); err != nil {
+			return err
+		}
+		now := nowUTC()
+		_, err := tx.q().ExecContext(ctx, `INSERT INTO ormpp_dualwrite_queue
+			(tbl, pk, op, changed_at, tenant_id, geo, attempts, last_error, retry_at)
+			VALUES (?, ?, 'insert', ?, ?, ?, 1, ?, ?)`,
+			cr.oldM.table, r.pk, now.Format(timeFormat), r.tenant, r.geo,
+			queueText(cause), now.Add(queueBackoff).Format(timeFormat))
+		return err
+	})
+}
+
+// queueText ist der Fehler, wie er am Eintrag steht.
+func queueText(cause error) string {
+	// PostgreSQL nimmt weder NUL noch zerschnittene Zeichen.
+	msg := strings.ReplaceAll(cause.Error(), "\x00", "")
+	return strings.ToValidUTF8(msg[:min(len(msg), queueErrorMax)], "")
+}
+
 // setAside vermerkt den Fehler am Eintrag; der nächste Versuch kommt später.
 func (d *DB) setAside(ctx context.Context, e queueEntry, cause error) error {
 	wait := min(queueBackoff<<min(e.attempts, 20), queueBackoffMax)
-	// PostgreSQL nimmt weder NUL noch zerschnittene Zeichen.
-	msg := strings.ReplaceAll(cause.Error(), "\x00", "")
-	msg = strings.ToValidUTF8(msg[:min(len(msg), queueErrorMax)], "")
 	slog.Error("orm: Änderung der alten Generation zurückgestellt",
 		"tabelle", e.tbl, "schluessel", e.pk, "versuche", e.attempts+1, "pause", wait, "fehler", cause)
 	_, err := d.q().ExecContext(ctx, `
 		UPDATE ormpp_dualwrite_queue SET attempts = attempts + 1, last_error = ?, retry_at = ?
 		WHERE id = ? AND tbl = ? AND pk = ?`,
-		msg, nowUTC().Add(wait).Format(timeFormat), e.id, e.tbl, e.pk)
+		queueText(cause), nowUTC().Add(wait).Format(timeFormat), e.id, e.tbl, e.pk)
 	return err
 }
 
@@ -250,24 +293,64 @@ func (d *DB) catchUp(ctx context.Context) error {
 			}
 		}
 	}
-	if err := d.drainQueue(ctx, func() bool { return true }, true); err != nil {
+	if err := d.settle(ctx, active); err != nil {
 		return err
 	}
 	return d.pendingEntries(ctx, active)
+}
+
+func always() bool { return true }
+
+// settle arbeitet ab, solange es weniger wird: Ein Eintrag kann auf einen späteren warten.
+// Der Aufrufer hält drainMu.
+func (d *DB) settle(ctx context.Context, active map[string]*compiledReplace) error {
+	for last := math.MaxInt; len(active) > 0; {
+		if err := d.drainSteps(ctx, active, always, true); err != nil {
+			return err
+		}
+		n, err := d.pendingCount(ctx, active)
+		if err != nil || n == 0 || n >= last {
+			return err
+		}
+		last = n
+	}
+	return nil
+}
+
+// applyQueued wendet an, was zu übertragenen Tabellen wartet: Ein folgender Schritt kann
+// darauf verweisen.
+func (d *DB) applyQueued(ctx context.Context, filled map[string]*compiledReplace) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.settle(ctx, filled)
+}
+
+// applyDue ist applyQueued ohne das Zurückgestellte.
+func (d *DB) applyDue(ctx context.Context, filled map[string]*compiledReplace) error {
+	d.drainMu.Lock()
+	defer d.drainMu.Unlock()
+	return d.drainSteps(ctx, filled, always, false)
+}
+
+func (d *DB) pendingCount(ctx context.Context, active map[string]*compiledReplace) (int, error) {
+	marks, args := queueTables(active)
+	var n int
+	err := d.q().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_dualwrite_queue WHERE tbl IN (`+marks+`)`, args...).Scan(&n)
+	return n, err
 }
 
 func (d *DB) pendingEntries(ctx context.Context, active map[string]*compiledReplace) error {
 	if len(active) == 0 {
 		return nil
 	}
-	marks, args := queueTables(active)
-	var n int
-	if err := d.q().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM ormpp_dualwrite_queue WHERE tbl IN (`+marks+`)`, args...).Scan(&n); err != nil || n == 0 {
+	n, err := d.pendingCount(ctx, active)
+	if err != nil || n == 0 {
 		return err
 	}
+	marks, args := queueTables(active)
 	var tbl, pk, msg string
-	err := d.q().QueryRowContext(ctx, `SELECT tbl, pk, last_error FROM ormpp_dualwrite_queue
+	err = d.q().QueryRowContext(ctx, `SELECT tbl, pk, last_error FROM ormpp_dualwrite_queue
 		WHERE tbl IN (`+marks+`) ORDER BY attempts DESC, id LIMIT 1`, args...).Scan(&tbl, &pk, &msg)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err

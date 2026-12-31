@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -42,12 +43,46 @@ func rowError(m *model, pk string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if m.hasEncrypted {
+		err = redacted{err}
+	}
 	return fmt.Errorf("orm: Zeile %s %s: %w", m.table, pk, err)
 }
 
-// convertRow rechnet um. Die ID ist die früher zugeordnete, sonst die der
+// redacted nennt nur die Art eines Fehlers: Sein Text kann entschlüsselte Werte zitieren,
+// und er landet in Log und Warteschlange.
+type redacted struct{ cause error }
+
+func (e redacted) Unwrap() error { return e.cause }
+
+func (e redacted) Error() string {
+	for _, known := range []error{errNoMACKey, errKeyMissing, ErrRequiredField, ErrInvalidValue,
+		ErrInvalidReference, ErrReferenceInUse, ErrUniqueConflict, ErrIntegrity} {
+		if errors.Is(e.cause, known) {
+			return known.Error()
+		}
+	}
+	inner := e.cause
+	for next := errors.Unwrap(inner); next != nil; next = errors.Unwrap(inner) {
+		inner = next
+	}
+	return fmt.Sprintf("Fehler der Art %T", inner)
+}
+
+// convertKnown prüft den Eintrag zur Alt-Zeile, bevor dessen ID gilt.
+func (d *DB) convertKnown(ctx context.Context, cr *compiledReplace, r oldRow, origins map[oldKey]origin, complete bool) (*newRow, error) {
+	o, known := origins[r.key()]
+	if known {
+		if _, err := d.checkOrigin(cr.oldM.table, r.key(), o, complete); err != nil {
+			return nil, err
+		}
+	}
+	return convertRow(ctx, cr, r, o.newID)
+}
+
+// convertRow rechnet um. Die ID ist die früher zugeordnete (mapped), sonst die der
 // Transformation, sonst die alte.
-func convertRow(ctx context.Context, cr *compiledReplace, r oldRow, known map[oldKey]string) (*newRow, error) {
+func convertRow(ctx context.Context, cr *compiledReplace, r oldRow, mapped string) (*newRow, error) {
 	newPtr, err := transformRow(ctx, cr, r.ptr)
 	if err != nil {
 		return nil, err
@@ -55,7 +90,6 @@ func convertRow(ctx context.Context, cr *compiledReplace, r oldRow, known map[ol
 	m := cr.newM
 	n := &newRow{source: r, value: reflect.ValueOf(newPtr).Elem(), geo: r.geo}
 	pkv := n.value.FieldByIndex(m.pk.index)
-	mapped := known[r.key()]
 	if mapped == "" && pkv.Interface().(ID).IsZero() {
 		mapped = r.pk
 	}
@@ -95,7 +129,64 @@ func (d *DB) writeRow(ctx context.Context, q queryer, cr *compiledReplace, n *ne
 	} else if hit == 0 {
 		return fmt.Errorf("%w: %s(%s) gehört einem anderen Tenant", ErrUniqueConflict, m.name, n.id(m))
 	}
-	return rememberID(ctx, q, cr.oldM.table, n.source.key(), n.id(m))
+	return d.rememberOrigin(ctx, q, cr.oldM.table, n.source.key(), n.id(m), n.source.digest)
+}
+
+func notFromRow(m *model, id string) error {
+	return fmt.Errorf("%w: %s(%s) stammt nicht aus dieser Zeile", ErrUniqueConflict, m.name, id)
+}
+
+// checkTaken lehnt Zeilen ab, deren Ziel es gibt, ohne aus ihnen entstanden zu sein.
+func (d *DB) checkTaken(ctx context.Context, q queryer, cr *compiledReplace, rows []*newRow, origins map[oldKey]origin) error {
+	m := cr.newM
+	ids := make([]string, len(rows))
+	for i, n := range rows {
+		ids[i] = n.id(m)
+	}
+	taken, err := takenIDs(ctx, q, m, ids)
+	if err != nil {
+		return err
+	}
+	for _, n := range rows {
+		target := oldKey{id: n.id(m)}
+		if m.tenanted() {
+			target.tenant = n.source.tenant
+		}
+		if _, known := origins[n.source.key()]; !known && taken[target] {
+			return rowError(cr.oldM, n.source.pk, notFromRow(m, target.id))
+		}
+		taken[target] = true
+	}
+	return nil
+}
+
+// takenIDs liefert, welche der IDs es in der neuen Tabelle schon gibt, je Tenant.
+func takenIDs(ctx context.Context, q queryer, m *model, ids []string) (map[oldKey]bool, error) {
+	tenantCol := "''"
+	if m.tenanted() {
+		tenantCol = "tenant_id"
+	}
+	out := map[oldKey]bool{}
+	for in, args := range inIDs(ids) {
+		rows, err := q.QueryContext(ctx, fmt.Sprintf("SELECT %s, %q FROM %q WHERE %q",
+			tenantCol, m.pk.column, m.table, m.pk.column)+in, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k oldKey
+			if err := rows.Scan(&k.tenant, &k.id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[k] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // rowValues prüft die Zeile und kodiert sie samt Tenant, Geo und Hash.
@@ -130,6 +221,9 @@ func (d *DB) rowValues(cr *compiledReplace, n *newRow) (cols []string, vals []an
 	add("geo", n.geo)
 	if m.opts.verified {
 		mac, err := d.sealValues(m, cell, vals)
+		if errors.Is(err, errValueType) || errors.Is(err, errKind) {
+			err = badRow(err)
+		}
 		if err != nil {
 			return nil, nil, err
 		}

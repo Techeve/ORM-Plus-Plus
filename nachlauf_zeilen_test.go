@@ -277,7 +277,7 @@ func TestNachlaufEintragWirktEinmal(t *testing.T) {
 	mussOk(t, err)
 
 	for range 2 {
-		mussOk(t, neu.applyEntry(bg, neu.replaces()["customer"], seite[0], true))
+		mussOk(t, neu.applyEntry(bg, neu.replaces()["customer"], seite[0], stepState{backfilled: true, complete: true}))
 	}
 
 	if got := mussLesen[NlKonto](t, neu, ctx, c.ID); got.Stand != 1 {
