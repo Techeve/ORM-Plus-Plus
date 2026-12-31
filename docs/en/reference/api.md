@@ -369,7 +369,7 @@ type ProviderAccount struct {
 **Storable values:** these values cannot be stored ⇒ `orm.ErrInvalidValue`:
 
 - times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above `math.MaxInt64` — on writing, in query values and in `default`.
-- Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: `Update` accepts the row only once it has been cleaned, `Import` rejects it.
+- Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: it survives `Update`, rebuilds and `Import` as long as it does not change.
 - JSON with `\u0000` or nested deeper than 1000 levels.
 - Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
 

@@ -112,7 +112,8 @@ Ein späterer Start ohne sie verschlüsselt den Klartext, den sie nachgeschriebe
 haben. `FinalizeMigration` scheitert an einer Zeile, die sich nicht umstellen
 lässt.
 
-ORM++ entfernt dabei seine Indizes auf der Spalte. Auf SQLite läuft danach
+ORM++ entfernt dabei seine Indizes auf der Spalte. Ein eindeutiger bleibt, bis
+keine ältere Instanz mehr läuft: Solange weist er doppelte Klartextwerte ab. Auf SQLite läuft danach
 `VACUUM`, damit früherer Klartext nicht in der Datei stehen bleibt. Liest gerade
 jemand die Datenbank, steht eine Warnung im Log; dann `VACUUM` einmal von Hand
 ausführen. Sicherungen von vorher enthalten den Klartext weiterhin.

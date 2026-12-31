@@ -109,7 +109,8 @@ While instances with an older `SchemaVersion` are running, the conversion stays
 open. A later start without them encrypts the plain text they have written since.
 `FinalizeMigration` fails on a row that cannot be converted.
 
-ORM++ drops its indexes on the column. On SQLite `VACUUM` runs afterwards so that
+ORM++ drops its indexes on the column. A unique one stays until no older instance
+is running: until then it rejects duplicate plain text values. On SQLite `VACUUM` runs afterwards so that
 earlier plain text does not stay in the file. If something is reading the database
 at that moment, a warning is logged; then run `VACUUM` once by hand. Backups made
 before still contain the plain text.

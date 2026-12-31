@@ -379,7 +379,7 @@ type ProviderAccount struct {
 **Speicherbare Werte:** Diese Werte lassen sich nicht speichern ⇒ `orm.ErrInvalidValue`:
 
 - Zeiten mit einem Jahr außerhalb 0–9999 (UTC), `NaN`, `±Inf` und `uint64` über `math.MaxInt64` — beim Schreiben, in Query-Werten und in `default`.
-- Text mit NUL-Byte oder ungültigem UTF-8, auch in JSON und Event-Payloads. Ältere SQLite-Bestände können solchen Text enthalten: `Update` nimmt die Zeile erst an, wenn er bereinigt ist, `Import` lehnt ihn ab.
+- Text mit NUL-Byte oder ungültigem UTF-8, auch in JSON und Event-Payloads. Ältere SQLite-Bestände können solchen Text enthalten: Er bleibt bei `Update`, Umbau und `Import` stehen, solange er sich nicht ändert.
 - JSON mit `\u0000` oder tiefer als 1000 Ebenen.
 - Doppelte Schlüssel in neu geschriebenem JSON (etwa aus `any` oder eigenem `MarshalJSON`). Schon gespeicherte halten Import und Umbau nicht auf.
 
