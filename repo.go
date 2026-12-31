@@ -204,11 +204,11 @@ func (d *DB) locksRef(f *field) bool {
 	return f.ref != nil && f.ref.kind == kindCRUD && !f.hasFK
 }
 
-// holdingRefs führt write in einer Transaktion aus, wenn dabei Ziele zu sperren sind.
-func (r *repo[T]) holdingRefs(ctx context.Context, rv reflect.Value, fields []*field, write func(*repo[T]) error) error {
+// holdingLocks führt write in einer Transaktion aus, wenn dabei Ziele oder eindeutige Werte zu sperren sind.
+func (r *repo[T]) holdingLocks(ctx context.Context, rv reflect.Value, fields []*field, write func(*repo[T]) error) error {
 	d := r.h.db()
 	locks := slices.ContainsFunc(fields, func(f *field) bool { return d.locksRef(f) && !rv.FieldByIndex(f.index).IsZero() })
-	if r.h.inTx() || !locks {
+	if r.h.inTx() || !locks && !d.locksUniques(ctx, r.m) {
 		return write(r)
 	}
 	return d.Tx(ctx, func(tx Tx) error { return write(&repo[T]{h: tx, m: r.m}) })
@@ -219,7 +219,7 @@ func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
-	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
 		return r.insert(ctx, e, tenant, geo)
 	})
 }
@@ -229,7 +229,7 @@ func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error
 	if err != nil {
 		return err
 	}
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
+	if err := r.checkUniques(ctx, e, tenant, nil); err != nil {
 		return err
 	}
 	_, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
@@ -284,7 +284,7 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
-	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.updateFields, func(r *repo[T]) error {
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.updateFields, func(r *repo[T]) error {
 		return r.update(ctx, e, tenant)
 	})
 }
@@ -330,7 +330,7 @@ func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 		vals = append(vals, v)
 	}
 
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
+	if err := r.checkUniques(ctx, e, tenant, &rewrite{}); err != nil {
 		return err
 	}
 	if r.m.opts.verified {
@@ -455,7 +455,7 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
-	return r.holdingRefs(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
 		return r.upsert(ctx, e, tenant, geo)
 	})
 }
@@ -479,7 +479,7 @@ func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err 
 	if err != nil {
 		return err
 	}
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
+	if err := r.checkUniques(ctx, e, tenant, &rewrite{blank: blank}); err != nil {
 		return err
 	}
 	current, err := r.existingValues(vals, blank)

@@ -184,7 +184,7 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 		if err != nil {
 			return err
 		}
-		if err := r.checkUniques(ctx, e, tenant); err != nil {
+		if err := r.checkUniques(ctx, e, tenant, nil); err != nil {
 			return err
 		}
 		rows[i] = vals

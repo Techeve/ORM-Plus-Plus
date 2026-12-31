@@ -721,7 +721,7 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 		return q.writeSet(parts, fields, sets, where, args, encrypted)
 	}
 	return q.inTx(func(q *queryBuilder[T]) (int64, error) {
-		if err := q.checkSetUniques(rules, fields, sets, parts, where, args); err != nil {
+		if err := q.checkSetUniques(rules, setChange{fields, sets, parts, where, args}); err != nil {
 			return 0, err
 		}
 		return q.writeSet(parts, fields, sets, where, args, encrypted)
