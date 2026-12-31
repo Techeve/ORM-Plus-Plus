@@ -122,6 +122,9 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 		if err != nil {
 			return nil, err
 		}
+		if f.version {
+			v = int64(0) // die Engine zählt, eine neue Zeile beginnt bei 0
+		}
 		vals = append(vals, v)
 	}
 	for _, f := range r.m.lookups {
@@ -232,8 +235,18 @@ func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
-	_, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
-	return constraintErr(err, ErrInvalidReference)
+	if _, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...); err != nil {
+		return constraintErr(err, ErrInvalidReference)
+	}
+	r.startVersion(reflect.ValueOf(e).Elem())
+	return nil
+}
+
+// startVersion gibt dem Objekt einer angelegten Zeile deren Version.
+func (r *repo[T]) startVersion(rv reflect.Value) {
+	if r.m.version != nil {
+		setVersion(r.h, rv.FieldByIndex(r.m.version.index), 0)
+	}
 }
 
 func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
@@ -540,8 +553,12 @@ func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, 
 		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
 			return err
 		}
-		_, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...)
-		return constraintErr(err, ErrInvalidReference)
+		if _, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...); err != nil {
+			return constraintErr(err, ErrInvalidReference)
+		}
+		bound := repo[T]{h: h, m: m}
+		bound.startVersion(rv)
+		return nil
 	})
 }
 

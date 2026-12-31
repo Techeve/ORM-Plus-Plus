@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 )
 
@@ -194,5 +195,11 @@ func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo
 	if err := r.refs.check(ctx, r.h, r.m, tenant); err != nil {
 		return err
 	}
-	return constraintErr(insertRows(ctx, r.h, r.m.sqlc.rows, rows), ErrInvalidReference)
+	if err := insertRows(ctx, r.h, r.m.sqlc.rows, rows); err != nil {
+		return constraintErr(err, ErrInvalidReference)
+	}
+	for _, e := range entities {
+		r.startVersion(reflect.ValueOf(e).Elem())
+	}
+	return nil
 }

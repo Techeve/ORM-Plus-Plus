@@ -298,7 +298,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			row, seen, err := d.readForSwap(ctx, m, pk, tenant)
 			switch {
 			case errors.Is(err, ErrNotFound):
-				done, err = r.insertNew(ctx, r.h, vals)
+				done, err = r.insertNew(ctx, r.h, rv, vals)
 			case err == nil && seen != nil:
 				done, err = r.rewrite(ctx, r.h, rv, row, tenant, current, seen)
 			}
@@ -323,7 +323,7 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 			if !errors.Is(err, ErrNotFound) {
 				return err
 			}
-			if done, err := r.insertNew(ctx, h, vals); done || err != nil {
+			if done, err := r.insertNew(ctx, h, rv, vals); done || err != nil {
 				return err
 			}
 		}
@@ -332,12 +332,16 @@ func (r *repo[T]) upsertSealed(ctx context.Context, rv reflect.Value, tenant ID,
 }
 
 // insertNew legt die Zeile an, wenn kein Unique-Constraint sie belegt.
-func (r *repo[T]) insertNew(ctx context.Context, h Handle, vals []any) (bool, error) {
+func (r *repo[T]) insertNew(ctx context.Context, h Handle, rv reflect.Value, vals []any) (bool, error) {
 	res, err := h.q().ExecContext(ctx, r.m.sqlc.insert+" ON CONFLICT DO NOTHING", vals...)
 	if err != nil {
 		return false, constraintErr(err, ErrInvalidReference)
 	}
 	n, err := res.RowsAffected()
+	if n > 0 {
+		bound := repo[T]{h: h, m: r.m}
+		bound.startVersion(rv)
+	}
 	return n > 0, err
 }
 
