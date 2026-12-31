@@ -150,13 +150,22 @@ func (d *DB) replayRow(ctx context.Context, tx Tx, cr *compiledReplace, e queueE
 	case len(targets) != 1 && !e.creates(st):
 		return nil
 	}
-	if _, err := d.checkRefs(ctx, tx, m, []*newRow{n}); err != nil {
+	if err := d.checkReplayed(ctx, tx, m, n); err != nil {
 		return err
 	}
 	if len(targets) != 1 {
 		return d.writeRow(ctx, tx.q(), cr, n, nil)
 	}
 	return d.overwriteRow(ctx, tx, cr, e, n, targets[0])
+}
+
+// checkReplayed prüft wie beim Insert: Verweise und was der Index der Datenbank nicht sieht.
+func (d *DB) checkReplayed(ctx context.Context, tx Tx, m *model, n *newRow) error {
+	if _, err := d.checkRefs(ctx, tx, m, []*newRow{n}); err != nil {
+		return err
+	}
+	r := &repo[struct{}]{h: tx, m: m}
+	return r.checkValueUniques(rowScope(ctx, m, n.tenant, n.geo), n.value, n.tenant)
 }
 
 // creates: Darf dieser Eintrag eine Zeile anlegen, die noch keine Herkunft hat?

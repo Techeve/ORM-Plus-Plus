@@ -60,12 +60,16 @@ func ruleError(m *model, rule []*field) error {
 // Während der Umstellung der Suchwerte gilt dasselbe für Regeln über Suchfelder:
 // Der Index vergleicht alte nicht mit neuen.
 func (r *repo[T]) checkUniques(ctx context.Context, e *T, tenant ID) error {
+	return r.checkValueUniques(ctx, reflect.ValueOf(e).Elem(), tenant)
+}
+
+// checkValueUniques ist checkUniques für einen Wert, dessen Typ nur das Model kennt.
+func (r *repo[T]) checkValueUniques(ctx context.Context, rv reflect.Value, tenant ID) error {
 	d := r.h.db()
 	regions, both := d.geoEngine(r.m), d.searchesBoth(r.m)
 	if !regions && !both {
 		return nil
 	}
-	rv := reflect.ValueOf(e).Elem()
 	self := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
 	cell := r.m.cell(tenant, self)
 
