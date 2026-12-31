@@ -1041,15 +1041,15 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrNotFound` | Record/aggregate does not exist (within tenant/geo scope) |
 | `orm.ErrNoTenant` | Context without tenant (fail-closed) |
 | `orm.ErrUnknownTenant` | Tenant ID does not exist in the registry or is archived |
-| `orm.ErrRequiredField` | `required` field not set (zero value at insert, `nil` or empty in `UpdateSet`) |
+| `orm.ErrRequiredField` | `required` field not set (zero value at insert or first `Append`; empty in `Update`, `UpdateSet` or `Append`; an empty required reference at import) |
 | `orm.ErrInvalidReference` | `ref` target does not exist or belongs to another tenant |
 | `orm.ErrReferenceInUse` | Delete refused: record still referenced (`ondelete=restrict`) |
-| `orm.ErrInvalidValue` | Value outside the `enum` value set, not storable (Section 5.2), not matching the field type in `UpdateSet`; negative `Limit`/`Offset` |
+| `orm.ErrInvalidValue` | Value outside the `enum` value set, not storable (Section 5.2), not matching the field type in `UpdateSet`; negative `Limit`/`Offset`; text with a NUL byte or invalid UTF-8, above the limits for indexed text, JSON numbers, `In` and patterns |
 | `orm.ErrRequiresTx` | Operation (e.g. `GetForUpdate`) outside a transaction |
 | `orm.ErrTenantNotArchived` | `Purge` on a non-archived tenant |
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
 | `orm.ErrImportIncomplete` | Tenant from an aborted import (writes, `Export` and `Activate`); stream without terminator |
-| `orm.ErrInvalidExport` | Export stream is faulty |
+| `orm.ErrInvalidExport` | Export stream is faulty, altered, without a verifiable signature (without `orm.AllowUnsigned()`), or a record is larger than 64 MiB |
 | `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant (also returned by `Activate`) |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
 | `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
@@ -1058,13 +1058,13 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrPlacementNotFound` | `Placement(...)` names a tablespace the backend does not have |
 | `orm.ErrPlacementMismatch` | A partition is not in the declared tablespace (rebinding is an ops action) |
 | `orm.ErrRegionHasData` | `RemoveRegion` on a region that still holds rows; `MoveTenant` when rows remain outside the target after its passes |
-| `orm.ErrUniqueConflict` | Unique violated (with a topology per region, Section 3), or the ID belongs to another tenant |
-| `orm.ErrVersionConflict` | Optimistic locking: CRUD `version` or aggregate version stale |
+| `orm.ErrUniqueConflict` | Unique violated (with a topology per region, Section 3), or the ID belongs to another tenant; in a rebuild also a target row that did not come from the old row |
+| `orm.ErrVersionConflict` | Optimistic locking: CRUD `version` or aggregate version stale, also if the event log is shorter or replaced |
 | `orm.ErrWaitTimeout` | `WaitFor` deadline elapsed, projection lagged behind |
 | `orm.ErrSchemaDrift` | Models changed without a `SchemaVersion` bump |
-| `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes, a move during a `ReplaceModel`) |
+| `orm.ErrMigrationPending` | Operation requires a completed migration (e.g. `FinalizeMigration` called too early or with open changes, a move during a `ReplaceModel`); an export during which a table was rebuilt |
 | `orm.ErrUnboundCiphertext` | Encrypted value without a binding where only bound ones are accepted, or an empty cell under `orm.RequireBound()` (Section 5.5) |
-| `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value |
+| `orm.ErrIntegrity` | Row of a `Verified` model was changed outside ORM++ or has no valid check value; a primary key exists more than once; rows `SealExisting` cannot seal |
 | `orm.ErrReadOnlyReplica` | Deprecated: never returned, there are no read copies |
 
 ---
