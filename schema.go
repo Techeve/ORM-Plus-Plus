@@ -302,20 +302,28 @@ func (d *DB) addMissingIndexes(ctx context.Context) error {
 			todo = append(todo, s)
 		}
 	}
+	earlier, err := d.declaredEarlier(ctx)
+	if err != nil {
+		return err
+	}
 	for _, s := range newNamesFirst(todo, have) {
-		if err := d.addIndex(ctx, s); err != nil {
+		if err := d.addIndex(ctx, s, s.contested && earlier(s)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) addIndex(ctx context.Context, s indexSpec) error {
+// addIndex: tolerated heißt, Dubletten in vorhandenen Daten meldet der Abgleich,
+// statt den Start aufzuhalten. Das gilt für Regeln, die sich einen Namen teilen
+// und schon früher deklariert waren: Sie galten bisher nicht alle.
+func (d *DB) addIndex(ctx context.Context, s indexSpec, tolerated bool) error {
 	err := constraintErr(d.dial.swapIndex(ctx, d, s), ErrInvalidReference)
-	// Regeln, die sich einen Namen teilen, galten bisher nicht alle: Dubletten in
-	// vorhandenen Daten meldet der Abgleich, statt den Start aufzuhalten.
-	if err == nil || s.contested && errors.Is(err, ErrUniqueConflict) {
+	if err == nil || tolerated && errors.Is(err, ErrUniqueConflict) {
 		return nil
+	}
+	if entryTooLarge(err) {
+		return d.tooLongValues(ctx, s, err)
 	}
 	return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", s.table, err, s.createSQL(d.dial))
 }

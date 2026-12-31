@@ -42,6 +42,8 @@ const (
 // alles Verhaltens-Relevante lebt in der Engine.
 type dialect interface {
 	name() string
+	// scrub entfernt frühere Stände aus den Dateien, soweit die Anlage das kann.
+	scrub(ctx ctxType, d *DB) error
 	// maxConns ist die Größe des Verbindungspools.
 	maxConns() int
 	// tableColumns liefert die existierenden Spalten einer Tabelle
@@ -66,6 +68,10 @@ type dialect interface {
 	// Binärtyp der encrypted-Spalten bringt (EncryptFields) — nil, wenn
 	// nichts zu tun ist (Spalte schon binär; SQLite typisiert dynamisch).
 	blobColumnSQL(q queryer, table, col string) ([]string, error)
+	// maxIndexEntry ist die Länge in Byte, ab der ein Indexeintrag scheitern kann (0 = keine Grenze).
+	maxIndexEntry() int
+	// inList ist "Spalte unter diesen Werten" mit ihren Parametern.
+	inList(col string, kind colKind, vals []any) (string, []any)
 	// unnest macht aus einer Liste je Spalte wieder Zeilen, damit eine Anweisung
 	// beliebig viele aufnimmt ("" = Backend schreibt Zeile für Zeile).
 	unnest(kinds []colKind) string

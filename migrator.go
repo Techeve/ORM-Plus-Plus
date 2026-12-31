@@ -585,7 +585,7 @@ func (d *DB) dropColumn(ctx context.Context, table, column string) error {
 		return err
 	}
 	for _, name := range indexes {
-		if _, err := d.q().ExecContext(ctx, fmt.Sprintf("DROP INDEX IF EXISTS %q", name)); err != nil {
+		if _, err := d.q().ExecContext(ctx, "DROP INDEX IF EXISTS "+quoteIdent(name)); err != nil {
 			return err
 		}
 	}

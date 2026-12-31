@@ -651,6 +651,12 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	if d.schemaVersion >= max(st.current, st.target) {
+		if err := d.recordRules(ctx); err != nil {
+			return err
+		}
+	}
+
 	// Bewusst außerhalb der Versions-Fallunterscheidung: ES-Nebentabellen
 	// (inkl. der geo-Spalte der Snapshots) müssen auch bei unveränderter
 	// Schema-Version entstehen — Bibliotheks-Upgrades ändern die
@@ -964,6 +970,7 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 	for _, c := range []struct{ table, column, ddl string }{
 		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_schema_state", "unique_rules", "TEXT NOT NULL DEFAULT ''"},
 		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_instances", "origins", "INTEGER NOT NULL DEFAULT 0"},
 		{"ormpp_dualwrite_ids", "old_state", "TEXT NOT NULL DEFAULT ''"},

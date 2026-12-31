@@ -122,7 +122,7 @@ func (d *DB) workGeos(ctx context.Context, m *model, region string) ([]string, e
 	if region != "" {
 		return []string{region}, nil
 	}
-	return d.eventGeos(ctx, m)
+	return d.eventGeos(ctx, d.qr(), m)
 }
 
 // eventGeos liefert die Regionen, in denen ein Model Events führen kann.
@@ -132,7 +132,7 @@ func (d *DB) workGeos(ctx context.Context, m *model, region string) ([]string, e
 // Geos; das Archiv braucht es nicht, das Ende jedes Aggregats bleibt im Log.
 // Die Rekursion springt im Index (geo, seq) von Geo zu Geo, statt ihn ganz
 // zu lesen: die Frage stellt der Worker bei jedem Durchlauf.
-func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
+func (d *DB) eventGeos(ctx context.Context, q queryer, m *model) ([]string, error) {
 	if d.geoPartitioned() {
 		regs := d.regionPlacements()
 		out := make([]string, len(regs))
@@ -141,7 +141,7 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 		}
 		return out, nil
 	}
-	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`
 		WITH RECURSIVE g(geo) AS (
 			SELECT MIN(geo) FROM %[1]q
 			UNION ALL
@@ -1012,7 +1012,7 @@ func RebuildView(ctx context.Context, d *DB, name string) error {
 	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
 		return nil
 	}
-	geos, err := d.eventGeos(ctx, m)
+	geos, err := d.eventGeos(ctx, d.qr(), m)
 	if err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -226,6 +227,10 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 		stale, done = 0, done+int64(b.rows)
 		after, last = &b.last, b.last.pkText()
 		throttleBatch(plan.Throttle, b.rows, started)
+	}
+	if err := d.dial.scrub(ctx, d); err != nil {
+		slog.Warn("orm: früherer Klartext steht noch in der Datei, bitte einmal VACUUM ausführen",
+			"tabelle", ce.m.table, "fehler", err)
 	}
 	return d.finishEncrypt(ctx, version, ce, last, done)
 }

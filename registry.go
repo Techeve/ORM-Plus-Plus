@@ -114,6 +114,9 @@ type model struct {
 		returning    string // liefert nach einem Upsert die neue Version ("" ohne version-Feld)
 		deleteByPK   string
 	}
+	// textKeys: je Index die Felder mit begrenzter Länge (limits.go).
+	textKeys [][]*field
+
 	// updateFields: die Nicht-pk-/Nicht-immutable-Felder in SET-Reihenfolge.
 	updateFields []*field
 	hasEncrypted bool
@@ -587,6 +590,7 @@ func (r *registry) resolve() error {
 	r.markIndexClashes()
 	for _, m := range r.ordered {
 		m.buildSQL()
+		m.textKeys = textKeys(m)
 	}
 	return nil
 }

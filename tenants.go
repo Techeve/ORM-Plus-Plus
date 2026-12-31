@@ -21,6 +21,10 @@ const (
 	tenantMaxAge       = 15 * time.Second // noch älter: vor der Antwort neu laden
 	tenantLookupBurst  = 10               // Nachschlagen unbekannter IDs: Schub …
 	tenantLookupRate   = 5                // … und Dauerrate je Sekunde (Flutschutz)
+	// So lange gilt eine unbekannte ID ohne neue Abfrage als unbekannt, und so alt
+	// darf der Cache bei leerem Budget höchstens sein.
+	tenantRecheck = time.Second
+	tenantAbsent  = 1024 // höchstens so viele unbekannte IDs werden gemerkt
 )
 
 // TenantInfo beschreibt einen Tenant im eingebauten Register.
@@ -42,11 +46,12 @@ type TenantRegistry struct {
 	d *DB
 
 	mu       sync.RWMutex
-	cache    map[ID]string // tenant_id → status
-	loadedAt time.Time     // Beginn der letzten vollständigen Ladung
-	gen      uint64        // zählt lokale Änderungen
-	changed  map[ID]uint64 // gen der letzten lokalen Änderung je Tenant
-	loading  *registryLoad // laufende Ladung, höchstens eine
+	cache    map[ID]string    // tenant_id → status
+	absent   map[ID]time.Time // eben vergeblich nachgeschlagene IDs
+	loadedAt time.Time        // Beginn der letzten vollständigen Ladung
+	gen      uint64           // zählt lokale Änderungen
+	changed  map[ID]uint64    // gen der letzten lokalen Änderung je Tenant
+	loading  *registryLoad    // laufende Ladung, höchstens eine
 
 	lookupSem chan struct{} // ein Nachschlagen zugleich, Nachzügler lesen den Cache
 	claims    sync.Map      // Tenants mit laufendem Import oder Purge
@@ -74,6 +79,7 @@ func (t *TenantRegistry) set(id ID, status string) {
 	defer t.mu.Unlock()
 	t.gen++
 	t.changed[id] = t.gen
+	delete(t.absent, id)
 	if status == "" {
 		delete(t.cache, id)
 		return
@@ -251,11 +257,14 @@ func (t *TenantRegistry) verify(ctx context.Context, tenant ID) error {
 // lookup fragt den Status eines nicht aktiven (oder unbekannten) Tenants
 // einmal in der Datenbank nach: ein auf einer anderen Instanz angelegter
 // oder fertig importierter Tenant ist sofort nutzbar. Die Drosselung hält
-// Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt der Cache.
-// Gelesen wird wie in reload über q.
+// Fluten erfundener IDs von der Datenbank fern; gedrosselt gilt ein höchstens
+// tenantRecheck alter Cache. Gelesen wird wie in reload über q.
 func (t *TenantRegistry) lookup(ctx context.Context, tenant ID, cached string) (string, error) {
+	if cached == "" && t.knownAbsent(tenant) {
+		return "", nil
+	}
 	if !t.takeLookupToken(cached) {
-		return cached, nil
+		return t.recentStatus(ctx, tenant)
 	}
 	select {
 	case t.lookupSem <- struct{}{}:
@@ -291,8 +300,32 @@ func (t *TenantRegistry) remember(tenant ID, status string, since uint64) string
 	}
 	if status != "" {
 		t.cache[tenant] = status
+		return status
 	}
+	if t.absent == nil || len(t.absent) >= tenantAbsent {
+		t.absent = map[ID]time.Time{}
+	}
+	t.absent[tenant] = time.Now()
 	return status
+}
+
+// knownAbsent: Die ID gab es eben nicht.
+func (t *TenantRegistry) knownAbsent(tenant ID) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return time.Since(t.absent[tenant]) < tenantRecheck
+}
+
+// recentStatus antwortet ohne Einzelabfrage, aber nie aus einem älteren Stand
+// als tenantRecheck: Eine Flut fremder IDs sperrt so keinen neuen Tenant aus.
+func (t *TenantRegistry) recentStatus(ctx context.Context, tenant ID) (string, error) {
+	if _, age := t.cached(tenant); age > tenantRecheck {
+		if err := t.loadSince(ctx, time.Now().Add(-tenantRecheck)); err != nil {
+			return "", fmt.Errorf("orm: Tenant-Register nicht ladbar: %w", err)
+		}
+	}
+	status, _ := t.cached(tenant)
+	return status, nil
 }
 
 // takeLookupToken: Bekannte, aber inaktive Tenants haben ein eigenes Budget,
