@@ -220,18 +220,21 @@ err = tenants.Purge(ctx, id)
 // nur ein Import, Purge oder MoveTenant (sonst ErrTenantBusy).
 err = tenants.Import(ctx, id, r)
 err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
+err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // Auszug ohne prüfbare Unterschrift
 ```
 
 `orm.SingleTenant` ist ein beim Bootstrap automatisch angelegter Tenant für Single-Tenant-Apps.
 
 #### Sicherung & Wiederherstellung (`Import`)
 
-`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Der Vertrag:
+`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Ereignisse zählt `sequence` je Auszug ab 1. Der Vertrag:
 
 | Thema | Zusage |
 |---|---|
 | Semantik | **Ersetzen, nicht mischen.** Ziel muss `active` und leer sein (sonst `ErrTenantNotEmpty`) oder `archived` — dann ersetzt der Import den Bestand. Ein `Archive` während des Imports bleibt gültig. |
-| Prüfung | Jeder Satz wird geprüft, bevor er geschrieben wird: Kopfzeile, bekannte Modelle, eindeutige IDs, lückenlose Aggregat-Sequenzen, lesbare Payloads und Snapshots, Jahre 0–9999. Sonst `ErrInvalidExport`. Hält der Tenant Daten, prüft der Import den ganzen Strom samt Verweisen, **bevor er etwas löscht**. Ein leerer Tenant wird stapelweise geprüft und geschrieben. |
+| Prüfung | **Vor der ersten Änderung** prüft der Import den ganzen Strom, auch für einen leeren Tenant: Unterschrift, Kopfzeile, bekannte Modelle, eindeutige IDs, Ereignisse je Aggregat beieinander und lückenlos, `Apply` und Upcaster, lesbare Snapshots, speicherbare Werte (Abschnitt 5.2), `enum`, `unique` und Verweise. Aggregat-, Zeilen- und Ereignis-IDs dürfen in keiner Region einem anderen Tenant gehören. Scheitert etwas, bleibt der Tenant, wie er war (`ErrInvalidExport`, `ErrInvalidValue`, `ErrUniqueConflict`, `ErrInvalidReference`). `required` erzwingt der Import nicht; nur ein leerer Pflichtverweis mit Fremdschlüssel ist `ErrRequiredField`. |
+| Unterschrift | Mit `orm.Integrity` oder `orm.Encryption` unterschreibt `Export` den Auszug in der Schlusszeile. Einen veränderten Auszug lehnt `Import` immer ab (`ErrInvalidExport`). Einen ohne Unterschrift oder mit unbekanntem Schlüssel, etwa aus einer älteren Version oder einer Anlage mit anderem Schlüssel, nimmt er nur mit `orm.AllowUnsigned()`. Nach einem Schlüsselwechsel muss `Key(id)` den alten Schlüssel noch liefern. Eine Anlage ohne Schlüssel unterschreibt und prüft nicht. |
+| Größe | Ein Satz (eine Zeile, ein Event oder ein Snapshot) darf höchstens 64 MiB groß sein, sonst `ErrInvalidExport`. |
 | Zwischendatei | Für die Vorprüfung liest der Import den Strom zweimal. Ein `io.ReadSeeker` (Datei) wird zurückgespult, jeden anderen Strom legt der Import verschlüsselt in `os.TempDir()` ab und löscht ihn danach. |
 | Gleichzeitigkeit | Je Tenant läuft ein Import, `Purge` oder `MoveTenant`, auch über Instanzen hinweg; der zweite Aufruf bekommt `ErrTenantBusy`. Leben andere Instanzen, wartet der Import vor dem Schreiben rund 16,5 s, bis keine mehr den Tenant aus ihrem Cache für schreibbar hält. |
 | Abbruch | Kein stiller Halb-Zustand: der Tenant steht während des Imports auf `importing`, jeder Schreibzugriff scheitert mit `ErrImportIncomplete`, ebenso `Export`. Hat der Import noch nichts verändert, bekommt der Tenant seinen alten Status zurück, sonst bleibt er stehen. Ein erneuter Import verwirft den Rest und läuft von vorn. Lehnt der Import den Strom ab, ohne etwas zu verändern, macht `Activate` einen vorher archivierten Tenant mit seinen alten Daten wieder schreibbar. |
@@ -239,7 +242,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // fremder Schemastand
 | Verschlüsselung | Der Export enthält `encrypted`-Felder im Klartext; der Import verschlüsselt sie mit dem **aktuellen** Schlüssel der Zieldatenbank neu. Damit ist ein Import nebenbei der Weg für einen Schlüsselwechsel. |
 | Geo | Es gilt die Heimatregion des **Ziels**, nicht die des Exports — dieselbe Semantik wie `MoveTenant`. Bei mehreren Regionen ist `orm.WithGeo` Pflicht (`ErrNoGeo`). Ohne Topologie unverändert `local`. |
 | Verweise | Gelten nur innerhalb des Tenants (`ErrInvalidReference`). Fehlt ein Ziel ganz, auf das kein Fremdschlüssel zeigt (etwa event-sourced, geo-partitioniert oder ein nachträglich ergänztes Referenzfeld; ORM++ liest das aus der Datenbank), übernimmt der Import den Verweis wie im Bestand und meldet ihn als Warnung im Log. |
-| Read-Models | Werden **nicht** aus dem Strom übernommen, sondern aus den importierten Events neu projiziert — sie sind abgeleiteter Zustand. |
+| Read-Models | Read-Models und Snapshots werden **nicht** aus dem Strom übernommen: Die Read-Models entstehen aus den importierten Events, Snapshots legt der Worker an. |
 | Reaktoren | `OnEvent`-Reaktoren bekommen die Events erst nach dem Ende des Imports; solange er läuft, wartet der Reaktor der Region. Reste eines abgebrochenen Imports überspringt er. |
 | Weiterschreiben | Events landen am Ende der Geo-Sequenz der Zielregion. `Append` setzt nahtlos fort, `WaitFor` und Projektionen arbeiten wie auf gewachsenem Bestand. |
 | Schemastand | Die Kopfzeile trägt `schema_version` und die Modell-Prüfsumme. Weicht sie ab (oder fehlt sie, weil der Export vor v1.2.0 entstand), lehnt der Import mit `ErrExportSchemaMismatch` ab. `orm.AllowSchemaDrift()` lässt es bewusst zu: Event-Payloads laufen dann durch die Upcaster-Kette (unbekannte Typen ⇒ `ErrUnknownEventType`), Zeilen werden über Feldnamen zugeordnet. |
@@ -346,7 +349,12 @@ type ProviderAccount struct {
 
 **NULL-Fähigkeit** ergibt sich aus dem Go-Typ, nicht aus einem Tag: Nicht-Pointer-Felder sind `NOT NULL` (der Go-Zero-Value ist der Default), Pointer-Felder (`*string`, `*time.Time`) erlauben `NULL`. Ergänzt eine neue Version so ein Feld, erhalten Bestandszeilen den `default`-Wert oder sonst den Zero-Value, genau wie ein Insert mit leerem Feld. `required` verschärft das für Nicht-Pointer-Felder: Auch der Zero-Value ist beim Insert unzulässig — der Wert *muss* bewusst gesetzt werden.
 
-**Speicherbare Werte:** Zeiten mit einem Jahr außerhalb 0–9999 (UTC), `NaN`, `±Inf` und `uint64` über `math.MaxInt64` lassen sich nicht speichern — beim Schreiben, in Query-Werten und in `default` ⇒ `orm.ErrInvalidValue`.
+**Speicherbare Werte:** Diese Werte lassen sich nicht speichern ⇒ `orm.ErrInvalidValue`:
+
+- Zeiten mit einem Jahr außerhalb 0–9999 (UTC), `NaN`, `±Inf` und `uint64` über `math.MaxInt64` — beim Schreiben, in Query-Werten und in `default`.
+- Text mit NUL-Byte oder ungültigem UTF-8, auch in JSON und Event-Payloads. Ältere SQLite-Bestände können solchen Text enthalten: `Update` nimmt die Zeile erst an, wenn er bereinigt ist, `Import` lehnt ihn ab.
+- JSON mit `\u0000` oder tiefer als 1000 Ebenen.
+- Doppelte Schlüssel in neu geschriebenem JSON (etwa aus `any` oder eigenem `MarshalJSON`). Schon gespeicherte halten Import und Umbau nicht auf.
 
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit in jeder Tabelle vorhanden (außer bei `TenantFree`-Modellen) und werden ausschließlich über den Context gesteuert.
 

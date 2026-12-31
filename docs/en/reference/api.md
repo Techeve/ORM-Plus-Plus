@@ -220,18 +220,21 @@ err = tenants.Purge(ctx, id)
 // per tenant (else ErrTenantBusy).
 err = tenants.Import(ctx, id, r)
 err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema state
+err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // export without a verifiable signature
 ```
 
 `orm.SingleTenant` is a tenant created automatically at bootstrap for single-tenant apps.
 
 #### Backup & restore (`Import`)
 
-`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. The contract:
+`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. Events are numbered in `sequence` from 1 within each export. The contract:
 
 | Topic | Guarantee |
 |---|---|
 | Semantics | **Replace, don't merge.** The target must be `active` and empty (else `ErrTenantNotEmpty`) or `archived` — then the import replaces what is there. An `Archive` during the import stays in effect. |
-| Checking | Every record is checked before it is written: header, known models, unique IDs, gapless aggregate sequences, readable payloads and snapshots, years 0–9999. Else `ErrInvalidExport`. If the tenant holds data, the import checks the whole stream including references **before it deletes anything**. An empty tenant is checked and written batch by batch. |
+| Checking | **Before the first change** the import checks the whole stream, for an empty tenant too: signature, header, known models, unique IDs, events of each aggregate together and without gaps, `Apply` and upcasters, readable snapshots, storable values (Section 5.2), `enum`, `unique` and references. Aggregate, row and event IDs must not belong to another tenant in any region. If anything fails, the tenant stays as it was (`ErrInvalidExport`, `ErrInvalidValue`, `ErrUniqueConflict`, `ErrInvalidReference`). The import does not enforce `required`; only an empty required reference with a foreign key is `ErrRequiredField`. |
+| Signature | With `orm.Integrity` or `orm.Encryption`, `Export` signs the export in its terminator line. `Import` always refuses an altered export (`ErrInvalidExport`). An export without a signature or with an unknown key, for instance from an older version or from an installation with a different key, is accepted only with `orm.AllowUnsigned()`. After a key rotation `Key(id)` must still supply the old key. An installation without keys neither signs nor verifies. |
+| Size | A record (one row, event or snapshot) may be at most 64 MiB, otherwise `ErrInvalidExport`. |
 | Temporary file | The pre-check reads the stream twice. An `io.ReadSeeker` (file) is rewound; any other stream is stored encrypted in `os.TempDir()` and removed afterwards. |
 | Concurrency | One import, `Purge` or `MoveTenant` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
 | Abort | No silent half state: during the import the tenant sits at `importing` and every write fails with `ErrImportIncomplete`, as does `Export`. If the import has changed nothing yet, the tenant gets its previous status back, otherwise the status stays. Running it again discards the remains and starts over. If the import refuses the stream without changing anything, `Activate` makes a previously archived tenant writable again with its old data. |
@@ -239,7 +242,7 @@ err = tenants.Import(ctx, id, r, orm.AllowSchemaDrift())  // foreign schema stat
 | Encryption | The export carries `encrypted` fields in clear text; the import re-encrypts them with the target database's **current** key. An import is therefore also the path for a key rotation. |
 | Geo | The **target's** home region applies, not the export's — the same semantics as `MoveTenant`. With several regions `orm.WithGeo` is mandatory (`ErrNoGeo`). Without a topology it stays `local`. |
 | References | Apply within the tenant only (`ErrInvalidReference`). If a target is missing altogether and no foreign key points at it (for instance event-sourced, geo-partitioned or a reference field added later; ORM++ reads this from the database), the import takes over the reference as it was and reports it as a warning in the log. |
-| Read models | **Not** taken from the stream but re-projected from the imported events — they are derived state. |
+| Read models | Read models and snapshots are **not** taken from the stream: the read models come from the imported events, snapshots are created by the worker. |
 | Reactors | `OnEvent` reactors receive the events only after the import has ended; while it runs, the region's reactor waits. It skips the remains of an aborted import. |
 | Continuing | Events land at the end of the target region's geo sequence. `Append` continues seamlessly; `WaitFor` and projections behave as on grown data. |
 | Schema state | The header carries `schema_version` and the model checksum. If it differs (or is missing, because the export predates v1.2.0) the import refuses with `ErrExportSchemaMismatch`. `orm.AllowSchemaDrift()` allows it deliberately: event payloads then run through the upcaster chain (unknown types ⇒ `ErrUnknownEventType`), rows are matched by field name. |
@@ -346,7 +349,12 @@ type ProviderAccount struct {
 
 **Nullability** follows the Go type, not a tag: non-pointer fields are `NOT NULL` (the Go zero value is the default), pointer fields (`*string`, `*time.Time`) allow `NULL`. When a new version adds such a field, existing rows get the `default` value or otherwise the zero value, exactly like an insert with an empty field. `required` tightens this for non-pointer fields: even the zero value is disallowed at insert — the value *must* be deliberately set.
 
-**Storable values:** times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above `math.MaxInt64` cannot be stored — on writing, in query values and in `default` ⇒ `orm.ErrInvalidValue`.
+**Storable values:** these values cannot be stored ⇒ `orm.ErrInvalidValue`:
+
+- times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above `math.MaxInt64` — on writing, in query values and in `default`.
+- Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: `Update` accepts the row only once it has been cleaned, `Import` rejects it.
+- JSON with `\u0000` or nested deeper than 1000 levels.
+- Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
 
 You do **not** declare `tenant_id` or the geo columns — they are implicitly present in every table (except `TenantFree` models) and are controlled exclusively via the context.
 
