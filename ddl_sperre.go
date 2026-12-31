@@ -28,11 +28,15 @@ func (d *DB) boundedDDL(stmt string) string {
 // retryLocked wiederholt op mit Pausen, solange es an einer Sperre scheitert.
 func (d *DB) retryLocked(ctx context.Context, object string, op func() error) error {
 	patience := cmp.Or(d.lockPatience, ddlLockPatience)
-	start, warned := time.Now(), false
+	var start time.Time // erste vergebliche Sperre: die Arbeit davor zählt nicht
+	warned := false
 	for {
 		err := op()
 		if !isLockWait(err) {
 			return err
+		}
+		if start.IsZero() {
+			start = time.Now()
 		}
 		waited := time.Since(start)
 		if waited >= patience {
