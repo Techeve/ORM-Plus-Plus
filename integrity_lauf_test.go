@@ -78,6 +78,21 @@ func TestSiegelVersiegelnEndetBeiZulauf(t *testing.T) {
 	}
 }
 
+func TestSiegelBindenEndetBeiZulauf(t *testing.T) {
+	t.Parallel()
+	db, _ := buchungDB(t, 4)
+	blob, err := sealValue(db.opts.keys, []byte("alt"), cipherUnbound, nil)
+	mussOk(t, err)
+	_, err = db.q().ExecContext(context.Background(), `UPDATE "buchung" SET "geheim" = ?`, blob)
+	mussOk(t, err)
+	zulauf(t, db, "buchung")
+	_, err = db.bindTable(frist(t), modelVon[Buchung](db), 2)
+	mussOk(t, err)
+	if n := anzahl(t, db, "buchung", "1 = 1"); n != 8 {
+		t.Errorf("%d Zeilen, erwartet 8", n)
+	}
+}
+
 func TestSiegelZeitumstellungEndetBeiZulauf(t *testing.T) {
 	t.Parallel()
 	db, _ := buchungDB(t, 4)
@@ -86,6 +101,32 @@ func TestSiegelZeitumstellungEndetBeiZulauf(t *testing.T) {
 	mussOk(t, db.fixTimes(frist(t), modelVon[Buchung](db), 2))
 	if n := anzahl(t, db, "buchung", "1 = 1"); n != 8 {
 		t.Errorf("%d Zeilen, erwartet 8", n)
+	}
+}
+
+// Eine ständig geänderte Zeile bleibt liegen; der Rest wird gebunden.
+func TestSiegelUmkaempfteZeileHaeltDieBindungNichtAuf(t *testing.T) {
+	t.Parallel()
+	db, ctx := buchungDB(t, 0)
+	m := modelVon[Buchung](db)
+	alle := []*Buchung{{Name: "a"}, {Name: "umkaempft"}, {Name: "c"}}
+	mussEinfuegen(t, db, ctx, alle...)
+	blob, err := sealValue(db.opts.keys, []byte("alt"), cipherUnbound, nil)
+	mussOk(t, err)
+	for _, p := range alle {
+		setzeSpalte(t, db, "buchung", "geheim", p.ID, blob)
+	}
+	uebergehen(t, db, "buchung", alle[1].ID)
+	clean, err := db.bindTable(frist(t), m, 10)
+	mussOk(t, err)
+	if clean {
+		t.Error("Tabelle gilt als fertig, obwohl eine Zeile ungebunden ist")
+	}
+	for i, p := range alle {
+		gebunden := rohwert(t, db, "buchung", "geheim", p.ID.String())[0] == cipherBound
+		if gebunden == (i == 1) {
+			t.Errorf("Zeile %s: gebunden = %v", p.Name, gebunden)
+		}
 	}
 }
 

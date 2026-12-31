@@ -105,7 +105,7 @@ func (d *DB) checkAllBound(ctx context.Context) error {
 // verhindern.
 func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, err error) {
 	cond, condArgs, fields := unboundCond(m)
-	broken, err := d.rewriteTable(ctx, m, tableRewrite{
+	broken, contested, err := d.rewriteTable(ctx, m, tableRewrite{
 		cond: cond, args: condArgs, fields: fields,
 		row: func(key rowKey, values []any) (rowUpdate, int, error) { return d.bindRow(m, fields, key, values) },
 	}, batch)
@@ -115,7 +115,7 @@ func (d *DB) bindTable(ctx context.Context, m *model, batch int) (clean bool, er
 	if broken > 0 {
 		slog.Warn("orm: verschlüsselte Werte nicht lesbar, bleiben ungebunden", "tabelle", m.table, "werte", broken)
 	}
-	return broken == 0, nil
+	return broken == 0 && contested == 0, nil
 }
 
 // tableRewrite beschreibt eine Umstellung der Zeilen, die cond trifft.
@@ -129,42 +129,76 @@ type tableRewrite struct {
 	skipRejected bool
 }
 
-// rewriteTable schreibt stapelweise um; broken zählt, was liegen blieb.
-func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch int) (broken int, err error) {
+// rewriteTable schreibt stapelweise um, bis zum höchsten Schlüssel vom Beginn:
+// Spätere Zeilen nimmt der nächste Start. broken zählt, was sich nicht umstellen
+// lässt, contested, was sich währenddessen änderte.
+func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch int) (broken, contested int, err error) {
 	cols := m.keyColumns()
 	for _, f := range r.fields {
 		cols = append(cols, f.column)
 	}
-	var after *rowKey
-	var stale staleBatch
-	for {
-		where, args := m.pageWhere(r.cond, r.args, after)
+	top, err := highestKey(ctx, d.q(), m)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { warnContested(m, contested) }()
+	for after := (*rowKey)(nil); ; {
+		where, args := m.pageWhereUpTo(r.cond, r.args, after, top)
 		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
-			return broken, err
+			return broken, contested, err
 		}
 		updates, last, skipped, err := m.rewriteRows(r, rows)
 		if err != nil {
-			return broken, err
+			return broken, contested, err
 		}
-		changed, unsealed, err := d.applyRowUpdates(ctx, m, updates, nil)
+		rejected, lost, err := d.writeRewrite(ctx, m, r, updates)
 		if err != nil {
-			if !r.skipRejected || !isDataError(ctx, err) {
-				return broken, err
-			}
-			slog.Warn("orm: Zeilen lassen sich nicht umstellen", "tabelle", m.table, "fehler", err)
-			unsealed = len(updates)
+			return broken, contested, err
+		}
+		broken, contested = broken+skipped+rejected, contested+lost
+		if len(rows) < batch {
+			return broken, contested, nil
+		}
+		after = &last
+	}
+}
+
+func warnContested(m *model, rows int) {
+	if rows > 0 {
+		slog.Warn("orm: Zeilen wurden während der Umstellung geändert, der nächste Start nimmt sie mit",
+			"tabelle", m.table, "zeilen", rows)
+	}
+}
+
+// writeRewrite schreibt einen Stapel. Geht er an einer inzwischen geänderten
+// Zeile verloren, folgen seine Zeilen einzeln: Die umkämpfte hält nur sich auf.
+func (d *DB) writeRewrite(ctx context.Context, m *model, r tableRewrite, updates []rowUpdate) (rejected, lost int, err error) {
+	changed, rejected, err := d.tryRewrite(ctx, m, r, updates)
+	if err != nil || changed == nil {
+		return rejected, 0, err
+	}
+	for i := range updates {
+		changed, n, err := d.tryRewrite(ctx, m, r, updates[i:i+1])
+		if err != nil {
+			return rejected, lost, err
 		}
 		if changed != nil {
-			if err := stale.wait(ctx, m, *changed); err != nil {
-				return broken, err
-			}
-			continue // Stapel mit dem neuen Stand noch einmal lesen
+			lost++
 		}
-		stale, after = 0, &last
-		broken += skipped + unsealed
+		rejected += n
 	}
+	return rejected, lost, nil
+}
+
+func (d *DB) tryRewrite(ctx context.Context, m *model, r tableRewrite, updates []rowUpdate) (changed *rowKey, rejected int, err error) {
+	changed, rejected, err = d.applyRowUpdates(ctx, m, updates, nil)
+	if err != nil && r.skipRejected && isDataError(ctx, err) {
+		slog.Warn("orm: Zeilen lassen sich nicht umstellen", "tabelle", m.table, "fehler", err)
+		return nil, len(updates), nil
+	}
+	return changed, rejected, err
 }
 
 // rewriteRows bereitet einen gelesenen Stapel vor; last ist seine letzte Zeile.

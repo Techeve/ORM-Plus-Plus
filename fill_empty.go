@@ -86,7 +86,7 @@ func (d *DB) fillTable(ctx context.Context, m *model, batch int) (clean bool, er
 	for i, f := range fields {
 		conds[i] = fmt.Sprintf("length(%q) = 0", f.column)
 	}
-	broken, err := d.rewriteTable(ctx, m, tableRewrite{
+	broken, contested, err := d.rewriteTable(ctx, m, tableRewrite{
 		cond: "(" + strings.Join(conds, " OR ") + ")", fields: fields, skipRejected: true,
 		row: func(key rowKey, values []any) (rowUpdate, int, error) { return d.fillRow(m, fields, key, values) },
 	}, batch)
@@ -96,7 +96,7 @@ func (d *DB) fillTable(ctx context.Context, m *model, batch int) (clean bool, er
 	if broken > 0 {
 		slog.Warn("orm: leere verschlüsselte Werte bleiben stehen", "tabelle", m.table, "werte", broken)
 	}
-	return broken == 0, nil
+	return broken == 0 && contested == 0, nil
 }
 
 func (d *DB) fillRow(m *model, fields []*field, key rowKey, values []any) (u rowUpdate, broken int, err error) {
