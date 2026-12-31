@@ -2,12 +2,16 @@ package orm
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math/rand/v2"
+	"net"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -63,6 +67,10 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if p.plaintextByDefault(cfg.ConnConfig) {
+		slog.Warn("orm: die DSN sagt nichts über TLS, die Verbindung zur Datenbank kann unverschlüsselt " +
+			"zustande kommen; empfohlen ist sslmode=verify-full")
+	}
 	advisory, err := advisoryLocksAvailable(ctx, sdb)
 	if err != nil {
 		_ = sdb.Close()
@@ -77,28 +85,50 @@ func (p pgDriver) connect() (*sql.DB, dialect, error) {
 	return sdb, d, nil
 }
 
+// plaintextByDefault: Niemand hat TLS vorgegeben, und zu einem anderen Rechner
+// käme die Verbindung notfalls auch ohne zustande.
+func (p pgDriver) plaintextByDefault(cfg *pgx.ConnConfig) bool {
+	if p.dsnSets("sslmode") || os.Getenv("PGSSLMODE") != "" {
+		return false
+	}
+	unprotected := func(host string, secure *tls.Config) bool { return secure == nil && !ownMachine(host) }
+	return unprotected(cfg.Host, cfg.TLSConfig) || slices.ContainsFunc(cfg.Fallbacks, func(f *pgconn.FallbackConfig) bool {
+		return unprotected(f.Host, f.TLSConfig)
+	})
+}
+
+// ownMachine: eigener Rechner oder Unix-Socket.
+func ownMachine(host string) bool {
+	if host == "" || host == "localhost" || strings.HasPrefix(host, "/") || strings.HasPrefix(host, "@") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (p pgDriver) dsnSets(param string) bool {
+	return regexp.MustCompile(`\b` + param + `\s*=`).MatchString(p.dsn)
+}
+
 // poolConfig ergänzt die DSN um die Vorgaben, soweit sie nichts anderes sagt.
 func (p pgDriver) poolConfig() (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(p.dsn)
 	if err != nil {
 		return nil, err
 	}
-	given := func(param string) bool {
-		return regexp.MustCompile(`\b` + param + `\s*=`).MatchString(p.dsn)
-	}
-	if !given("pool_max_conns") {
+	if !p.dsnSets("pool_max_conns") {
 		cfg.MaxConns = poolMaxOpen
 	}
-	if !given("pool_max_conn_lifetime") {
+	if !p.dsnSets("pool_max_conn_lifetime") {
 		cfg.MaxConnLifetime = poolConnLifetime
 	}
-	if !given("pool_max_conn_lifetime_jitter") {
+	if !p.dsnSets("pool_max_conn_lifetime_jitter") {
 		cfg.MaxConnLifetimeJitter = cfg.MaxConnLifetime / 5 // nicht alle zugleich ersetzen
 	}
-	if !given("pool_max_conn_idle_time") {
+	if !p.dsnSets("pool_max_conn_idle_time") {
 		cfg.MaxConnIdleTime = poolIdleTime
 	}
-	if cfg.ConnConfig.ConnectTimeout == 0 && !given("connect_timeout") {
+	if cfg.ConnConfig.ConnectTimeout == 0 && !p.dsnSets("connect_timeout") {
 		cfg.ConnConfig.ConnectTimeout = connectTimeout
 	}
 	cfg.ConnConfig.DialFunc = newDialer(cfg.ConnConfig.ConnectTimeout).DialContext
