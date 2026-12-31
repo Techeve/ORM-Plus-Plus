@@ -65,6 +65,7 @@ func TestAppendHaeltDasLoeschenDesZielsAuf(t *testing.T) {
 		if db.dial.name() != "postgres" {
 			t.Skip("braucht PostgreSQL (LOCK TABLE)")
 		}
+		db.appendWait = time.Minute // der Append bleibt im gemeinsamen Schreiber stehen
 		var wg sync.WaitGroup
 		var errAppend, errDelete error
 		mussOk(t, db.Tx(ctx, func(tx Tx) error {

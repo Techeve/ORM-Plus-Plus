@@ -83,6 +83,7 @@ type DB struct {
 	regionTimeout  time.Duration // Frist je Region und Aufgabe
 	regionPause    time.Duration // Pause einer scheiternden Region
 	beatEvery      time.Duration // Abstand der Herzschläge
+	appendWait     time.Duration // Frist je Zeilensperre im gemeinsamen Schreiber
 
 	beatCancel   context.CancelFunc
 	beatWG       sync.WaitGroup
@@ -207,6 +208,7 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		regionTimeout: workerTaskTimeout,
 		regionPause:   workerTaskPause,
 		beatEvery:     heartbeatEvery,
+		appendWait:    appendLockWait,
 		indexRetry:    indexRetryIn,
 	}
 	d.format.Store(int32(currentFormat))

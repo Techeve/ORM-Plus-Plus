@@ -748,7 +748,8 @@ func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
 
 // enqueue reiht den angewandten Append in seiner Region ein und wartet.
 func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
-	job := &appendJob{aggregate: a.id.String(), top: p.top, topEvent: p.topEvent, refs: p.refs, done: make(chan struct{})}
+	job := &appendJob{aggregate: a.id.String(), tenant: p.tenant, top: p.top, topEvent: p.topEvent, refs: p.refs,
+		done: make(chan struct{})}
 	for i := range p.events {
 		row, err := a.logRow(p, i)
 		if err != nil {
@@ -760,11 +761,32 @@ func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
 	if job.state, err = a.stateRow(p); err != nil {
 		return err
 	}
-	if err := a.rt.h.db().appendQueue(a.rt.m, p.geo).submit(ctx, job); err != nil {
+	job.size = jobSize(job.events, job.state)
+	d := a.rt.h.db()
+	err = d.appendQueue(a.rt.m, p.geo).submit(ctx, job)
+	if errors.Is(err, errRunAlone) { // außerhalb des gemeinsamen Schreibers, mit der Frist des Aufrufers
+		job.err = nil
+		err = cmp.Or(d.appendTogether(ctx, a.rt.m, p.geo, []*appendJob{job}, 0), job.err)
+	}
+	if err != nil {
 		return err
 	}
 	p.lastSeq = job.lastSeq
 	return nil
+}
+
+func jobSize(events [][]any, state []any) (size int) {
+	for _, row := range append(events, state) {
+		for _, value := range row {
+			switch v := value.(type) {
+			case string:
+				size += len(v)
+			case []byte:
+				size += len(v)
+			}
+		}
+	}
+	return size
 }
 
 // appendRetries: Unter echter Nebenläufigkeit können zwei Appends dieselbe
@@ -785,9 +807,17 @@ func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
 	}
 }
 
-// writeAppend schreibt in der laufenden Transaktion von h.
+// writeAppend schreibt in der laufenden Transaktion von h. Erst die
+// Verweisziele und die eigene Zeile, dann die Region: Wer auf eine Zeile wartet,
+// sperrt so keinen Schreiber aus.
 func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend) error {
 	d, m, q := a.rt.h.db(), a.rt.m, h.q()
+	if err := a.checkTop(ctx, q, p); err != nil {
+		return err
+	}
+	if err := a.applyChecked(ctx, h, p); err != nil {
+		return err
+	}
 	if err := a.lockHome(ctx, q, p); err != nil {
 		return err
 	}
@@ -806,11 +836,6 @@ func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend)
 			return err
 		}
 	}
-	// Erst nach dem Log: Vor Apply lässt sich eine Kollision wiederholen, danach
-	// nicht mehr. Ein Fehler hier nimmt die Events mit der Transaktion zurück.
-	if err := a.applyChecked(ctx, h, p); err != nil {
-		return err
-	}
 	state, err := a.stateRow(p)
 	if err != nil {
 		return err
@@ -818,16 +843,18 @@ func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend)
 	return d.upsertReadModelRow(ctx, q, m, state)
 }
 
-// lockHome bestimmt die Region des Aggregats und sperrt sie. Erst sperren, dann
-// lesen: In der Zwischenzeit kann ein anderer Append committet oder ein Umzug
-// das Aggregat verlegt haben.
+// lockHome sperrt die Region des Aggregats. Erst sperren, dann lesen: In der
+// Zwischenzeit kann ein anderer Append committet oder ein Umzug das Aggregat
+// verlegt haben.
 func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) error {
 	d, m := a.rt.h.db(), a.rt.m
-	for range appendRetries {
-		if err := a.checkTop(ctx, q, p); err != nil {
-			return err
+	for attempt := range appendRetries {
+		if attempt > 0 { // die neue Region
+			if err := a.checkTop(ctx, q, p); err != nil {
+				return err
+			}
 		}
-		if err := d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo); err != nil {
+		if err := a.lockRegion(ctx, q, p); err != nil {
 			return err
 		}
 		held, err := d.holdHome(ctx, q, m, a.id.String(), p.tenant, p.top, p.geo)
@@ -836,6 +863,19 @@ func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) e
 		}
 	}
 	return errHomeMoved
+}
+
+// lockRegion sperrt die Region und davor, in derselben Anweisung, die eigene
+// Read-Model-Zeile.
+func (a *Aggregate) lockRegion(ctx context.Context, q queryer, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	if p.top == 0 || d.dial.forUpdate() == "" || !d.dial.serializesAppends() {
+		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
+	}
+	row, args := d.stateRowLock(m, p.geo, p.tenant, a.id.String())
+	_, err := q.ExecContext(ctx, `SELECT (`+row+`), pg_advisory_xact_lock(?)`,
+		append(args, advisoryKey(esEventsTable(m), p.geo))...)
+	return err
 }
 
 // lastGeoSeq liest die letzte Geo-Sequenz einer Region.
