@@ -121,6 +121,8 @@ func TestInsertInTxMitFremdemOderVeraltetemTenant(t *testing.T) {
 		defer cancel()
 		return a.Tx(ctx, func(tx Tx) error { return Repo[Note](tx).Insert(ctx, &Note{Text: "y"}) })
 	}
+	// Auf einem langsamen Server lüde das Register sonst von selbst neu.
+	a.Tenants().refreshAfter, a.Tenants().maxAge = time.Hour, time.Hour
 	fremd, _ := b.Tenants().Create(context.Background(), TenantInfo{Name: "fremd"})
 	if err := insertInTx(fremd.ID); err != nil {
 		t.Fatalf("fremder Tenant: %v", err)
