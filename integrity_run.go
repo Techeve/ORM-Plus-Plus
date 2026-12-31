@@ -123,7 +123,9 @@ func (d *DB) checkSources(ctx context.Context, pending []versionSteps) error {
 				return fmt.Errorf("%w: %s ist versiegelt — ReplaceModel braucht orm.Integrity oder orm.Encryption",
 					ErrIntegrity, cr.oldM.table)
 			}
-			cr.oldM.opts.verified = true
+			if cr.oldM, err = compileOld(cr.step, cr.newM, true); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
