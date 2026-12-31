@@ -228,8 +228,8 @@ func (q *queryBuilder[T]) checkSetLimits(fields []*field, parts []setPart, where
 	return nil
 }
 
-// anyLonger: In den getroffenen Zeilen sind die Spalten zusammen länger als budget.
-func (q *queryBuilder[T]) anyLonger(fields []*field, budget int, where string, args []any) (bool, error) {
+// lengthSQL ist die Länge der Spalten zusammen in Byte.
+func lengthSQL(fields []*field) string {
 	lengths := make([]string, len(fields))
 	for i, f := range fields {
 		col := strconv.Quote(f.column)
@@ -238,11 +238,16 @@ func (q *queryBuilder[T]) anyLonger(fields []*field, budget int, where string, a
 		}
 		lengths[i] = "COALESCE(octet_length(" + col + "), 0)"
 	}
+	return strings.Join(lengths, " + ")
+}
+
+// anyLonger: In den getroffenen Zeilen sind die Spalten zusammen länger als budget.
+func (q *queryBuilder[T]) anyLonger(fields []*field, budget int, where string, args []any) (bool, error) {
 	join := " AND "
 	if where == "" {
 		join = " WHERE "
 	}
-	query := fmt.Sprintf("SELECT 1 FROM %q", q.r.m.table) + where + join + strings.Join(lengths, " + ") + " > ? LIMIT 1"
+	query := fmt.Sprintf("SELECT 1 FROM %q", q.r.m.table) + where + join + lengthSQL(fields) + " > ? LIMIT 1"
 	var one int
 	err := q.r.h.q().QueryRowContext(q.ctx, query, append(slices.Clip(args), budget)...).Scan(&one)
 	if err == sql.ErrNoRows {
