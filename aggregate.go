@@ -616,9 +616,15 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 // geändert haben, bevor etwas festgeschrieben ist.
 func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
 	d, m := h.db(), a.rt.m
-	before := a.refTargets()
+	before, rv := a.refTargets(), reflect.ValueOf(a.self).Elem()
+	long := m.longTexts(rv)
 	if err := a.applyStaged(p); err != nil {
 		return err
+	}
+	for f, text := range m.longTexts(rv) {
+		if long[f] != text {
+			return limitError(m, f)
+		}
 	}
 	check := &repo[Aggregate]{h: h, m: m}
 	for f, target := range a.refTargets() {

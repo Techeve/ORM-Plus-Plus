@@ -669,10 +669,10 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 		if parts[i], err = q.assignment(f, q.r.m.cell(tenant, NewID().String()), sets[i].value); err != nil {
 			return 0, err
 		}
-		if len(overLimit(fields[i:i+1], parts[i].values)) > 0 {
-			return 0, limitError(q.r.m, f)
-		}
 		encrypted = encrypted || f.encrypted
+	}
+	if err := q.checkSetLimits(fields, parts, where, args); err != nil {
+		return 0, err
 	}
 	for _, f := range q.r.m.updateFields {
 		switch {

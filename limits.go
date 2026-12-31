@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
@@ -13,6 +14,10 @@ import (
 
 // Grenzen beim Schreiben. An einer vorhandenen Zeile bleibt stehen, was schon so
 // gespeichert ist.
+
+// maxIndexedBytes: PostgreSQL fasst je Indexeintrag rund 2700 Byte. Die Grenze
+// gilt je Index auf allen Backends und lässt Platz für Tenant, Geo und Schlüssel.
+const maxIndexedBytes = 1500
 
 // maxJSONDigits: JSONB gibt jede Zahl voll ausgeschrieben zurück, aus wenigen
 // Zeichen würden sonst beliebig viele.
@@ -56,15 +61,73 @@ func bigNumber(n string) bool {
 	return max(len(whole)+exp, 1)+max(len(frac)-exp, 0) > maxJSONDigits
 }
 
-// overLimit sind die Felder, deren neuer Wert über einer Grenze liegt; vals sind
-// die kodierten Werte zu fields.
-func overLimit(fields []*field, vals []any) []*field {
-	var over []*field
-	for i, f := range fields {
-		if f.dk != dJSON {
+func bigNumberValue(f *field, val any) bool {
+	text, ok := val.(string)
+	return ok && f.dk == dJSON && hasBigNumber(text)
+}
+
+// textKeys sind je Index die Felder, deren Länge die Anwendung bestimmt.
+// Verschlüsselte Felder zählen nicht: Ihre Spalte trägt keinen Index.
+func textKeys(m *model) [][]*field {
+	var keys [][]*field
+	for _, s := range modelIndexes(m, false) {
+		var key []*field
+		for _, f := range m.fields {
+			text := f.dk == dString || f.dk == dBytes || f.dk == dJSON
+			if text && (f.column == s.prefix || slices.Contains(s.cols, f.column)) {
+				key = append(key, f)
+			}
+		}
+		if len(key) > 0 {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// indexText ist, was von f in einem Index steht.
+func indexText(f *field, v reflect.Value) string {
+	if f.dk == dJSON {
+		b, _ := json.Marshal(v.Interface())
+		return string(b)
+	}
+	switch v = reflect.Indirect(v); {
+	case !v.IsValid():
+		return ""
+	case v.Kind() == reflect.String:
+		return v.String()
+	}
+	return string(v.Bytes())
+}
+
+// longTexts sind die Werte der Felder, deren Indexeintrag zu lang wäre.
+func (m *model) longTexts(rv reflect.Value) map[*field]string {
+	var long map[*field]string
+	for _, key := range m.textKeys {
+		size := 0
+		for _, f := range key {
+			size += len(indexText(f, rv.FieldByIndex(f.index)))
+		}
+		if size <= maxIndexedBytes {
 			continue
 		}
-		if text, ok := vals[i].(string); ok && hasBigNumber(text) {
+		if long == nil {
+			long = map[*field]string{}
+		}
+		for _, f := range key {
+			long[f] = indexText(f, rv.FieldByIndex(f.index))
+		}
+	}
+	return long
+}
+
+// overLimit sind die Felder, deren neuer Wert über einer Grenze liegt; vals sind
+// die kodierten Werte zu fields.
+func (m *model) overLimit(rv reflect.Value, fields []*field, vals []any) []*field {
+	long := m.longTexts(rv)
+	var over []*field
+	for i, f := range fields {
+		if _, tooLong := long[f]; tooLong || bigNumberValue(f, vals[i]) {
 			over = append(over, f)
 		}
 	}
@@ -74,7 +137,7 @@ func overLimit(fields []*field, vals []any) []*field {
 // checkLimits lehnt Werte über den Grenzen ab. stored: Die Zeile steht
 // vielleicht schon da, dann bleibt, was sich nicht ändert.
 func (r *repo[T]) checkLimits(ctx context.Context, rv reflect.Value, tenant ID, fields []*field, vals []any, stored bool) error {
-	over := overLimit(fields, vals)
+	over := r.m.overLimit(rv, fields, vals)
 	if len(over) == 0 {
 		return nil
 	}
@@ -89,7 +152,8 @@ func (r *repo[T]) checkLimits(ctx context.Context, rv reflect.Value, tenant ID, 
 }
 
 func limitError(m *model, f *field) error {
-	return fmt.Errorf("%w: %s.%s: JSON-Zahl mit mehr als %d Stellen", ErrInvalidValue, m.name, f.name, maxJSONDigits)
+	return fmt.Errorf("%w: %s.%s über der Grenze (indexierter Text je Index höchstens %d Byte, JSON-Zahlen höchstens %d Stellen)",
+		ErrInvalidValue, m.name, f.name, maxIndexedBytes, maxJSONDigits)
 }
 
 // changedField liefert das erste Feld aus over, das anders gespeichert ist.
@@ -127,4 +191,62 @@ func sameStored(f *field, val, raw any) bool {
 	x, errX := appendJSONForm(nil, a)
 	y, errY := appendJSONForm(nil, b)
 	return errX == nil && errY == nil && bytes.Equal(x, y)
+}
+
+// checkSetLimits prüft die Zuweisungen von UpdateSet. Nicht zugewiesene Teile
+// zusammengesetzter Indizes misst die Datenbank an den getroffenen Zeilen.
+func (q *queryBuilder[T]) checkSetLimits(fields []*field, parts []setPart, where string, args []any) error {
+	for i, f := range fields {
+		if bigNumberValue(f, parts[i].values[0]) {
+			return limitError(q.r.m, f)
+		}
+	}
+	for _, key := range q.r.m.textKeys {
+		size, touched, rest := 0, (*field)(nil), []*field(nil)
+		for _, f := range key {
+			if i := slices.Index(fields, f); i >= 0 {
+				text, _ := rawString(parts[i].values[0])
+				size, touched = size+len(text), f
+			} else {
+				rest = append(rest, f)
+			}
+		}
+		if touched == nil {
+			continue
+		}
+		over := size > maxIndexedBytes
+		if !over && len(rest) > 0 {
+			var err error
+			if over, err = q.anyLonger(rest, maxIndexedBytes-size, where, args); err != nil {
+				return err
+			}
+		}
+		if over {
+			return limitError(q.r.m, touched)
+		}
+	}
+	return nil
+}
+
+// anyLonger: In den getroffenen Zeilen sind die Spalten zusammen länger als budget.
+func (q *queryBuilder[T]) anyLonger(fields []*field, budget int, where string, args []any) (bool, error) {
+	lengths := make([]string, len(fields))
+	for i, f := range fields {
+		col := strconv.Quote(f.column)
+		if f.dk == dJSON {
+			col = "CAST(" + col + " AS TEXT)"
+		}
+		lengths[i] = "COALESCE(octet_length(" + col + "), 0)"
+	}
+	join := " AND "
+	if where == "" {
+		join = " WHERE "
+	}
+	query := fmt.Sprintf("SELECT 1 FROM %q", q.r.m.table) + where + join + strings.Join(lengths, " + ") + " > ? LIMIT 1"
+	var one int
+	err := q.r.h.q().QueryRowContext(q.ctx, query, append(slices.Clip(args), budget)...).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
 }
