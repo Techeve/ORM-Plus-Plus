@@ -618,12 +618,15 @@ func (a *Aggregate) applyStaged(p *pendingAppend) error {
 	return nil
 }
 
-// applyChecked wendet die Events an und prüft die Verweise, die sie gesetzt oder
-// geändert haben, bevor etwas festgeschrieben ist.
+// applyChecked wendet die Events an und prüft enum, required und die Verweise,
+// die sie gesetzt oder geändert haben, bevor etwas festgeschrieben ist.
 func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
 	d, m := h.db(), a.rt.m
-	before := a.refTargets()
+	before, values := a.refTargets(), a.ruledValues()
 	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	if err := a.checkRules(values); err != nil {
 		return err
 	}
 	check := &repo[Aggregate]{h: h, m: m}
@@ -636,6 +639,57 @@ func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend
 		}
 		if d.locksRef(f) {
 			p.refs = append(p.refs, d.refLockOf(ctx, f, target, p.tenant))
+		}
+	}
+	return nil
+}
+
+// ruledValue ist, was enum und required an einem Feld sehen.
+type ruledValue struct {
+	empty bool
+	text  string // Wert eines enum-Felds
+}
+
+func (a *Aggregate) ruledValueOf(f *field) (reflect.Value, ruledValue) {
+	v := reflect.ValueOf(a.self).Elem().FieldByIndex(f.index)
+	out := ruledValue{empty: v.IsZero()}
+	if len(f.enum) > 0 && (v.Kind() != reflect.Pointer || !v.IsNil()) {
+		out.text = reflect.Indirect(v).String()
+	}
+	return v, out
+}
+
+func (a *Aggregate) ruledValues() map[*field]ruledValue {
+	var out map[*field]ruledValue
+	for _, f := range a.rt.m.fields {
+		if !f.required && len(f.enum) == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[*field]ruledValue{}
+		}
+		_, out[f] = a.ruledValueOf(f)
+	}
+	return out
+}
+
+// checkRules prüft nur, was dieser Append ändert: Werte aus alten Events gelten
+// weiter. required gilt außerdem beim ersten Append.
+func (a *Aggregate) checkRules(before map[*field]ruledValue) error {
+	m := a.rt.m
+	for _, f := range m.fields {
+		old, ruled := before[f]
+		if !ruled {
+			continue
+		}
+		v, now := a.ruledValueOf(f)
+		if f.required && now.empty && (a.version == 0 || !old.empty) {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, m.name, f.name)
+		}
+		if now != old {
+			if err := checkEnum(m, f, v); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
