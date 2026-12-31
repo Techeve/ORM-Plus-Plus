@@ -865,14 +865,20 @@ func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) e
 	return errHomeMoved
 }
 
-// lockRegion sperrt die Region und davor, in derselben Anweisung, die eigene
-// Read-Model-Zeile.
+// lockRegion sperrt erst die eigene Read-Model-Zeile und dann die Region, wo
+// möglich in einer Anweisung.
 func (a *Aggregate) lockRegion(ctx context.Context, q queryer, p *pendingAppend) error {
 	d, m := a.rt.h.db(), a.rt.m
 	if p.top == 0 || d.dial.forUpdate() == "" || !d.dial.serializesAppends() {
 		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
 	}
 	row, args := d.stateRowLock(m, p.geo, p.tenant, a.id.String())
+	if d.dial.lazyRowLocks() { // in einer Anweisung käme die Region zuerst
+		if _, err := q.ExecContext(ctx, row, args...); err != nil {
+			return err
+		}
+		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
+	}
 	_, err := q.ExecContext(ctx, `SELECT (`+row+`), pg_advisory_xact_lock(?)`,
 		append(args, advisoryKey(esEventsTable(m), p.geo))...)
 	return err

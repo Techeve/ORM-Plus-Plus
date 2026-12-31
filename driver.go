@@ -129,6 +129,9 @@ type dialect interface {
 	// serialisiert. Ohne das koennen Appends in einer fremden Transaktion
 	// kollidieren (Tests ueberspringen den Fall auf solchen Backends).
 	serializesAppends() bool
+	// lazyRowLocks: YugabyteDB setzt Zeilensperren erst am Ende der Anweisung
+	// und begrenzt das Warten darauf nur über statement_timeout.
+	lazyRowLocks() bool
 }
 
 // regionAdoption sind die Schritte, mit denen eine Region ihre Zeilen aus der

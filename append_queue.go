@@ -22,8 +22,9 @@ const (
 	appendsPerTx = 64
 	eventsPerTx  = 1000 // ein einzelner Append darf mehr haben
 
-	appendLockWait    = time.Second
-	minAppendLockWait = 100 * time.Millisecond
+	appendLockWait      = time.Second
+	minAppendLockWait   = 100 * time.Millisecond
+	statementWaitFactor = 5 // Frist je Anweisung als Vielfaches der Sperrfrist
 )
 
 // errRunAlone: Der Append wartet auf eine Sperre und hielte den Stapel auf.
@@ -219,7 +220,7 @@ func (d *DB) appendTogether(ctx context.Context, m *model, geo string, jobs []*a
 func (d *DB) lockBeforeRegion(ctx context.Context, q queryer, m *model, geo string, jobs []*appendJob,
 	wait time.Duration) ([]*appendJob, error) {
 	if wait > 0 && slices.ContainsFunc(jobs, func(j *appendJob) bool { return len(j.refs) > 0 }) {
-		if err := limitLockWait(ctx, q, wait); err != nil {
+		if err := d.limitLockWait(ctx, q, wait); err != nil {
 			return nil, err
 		}
 	}
@@ -242,8 +243,19 @@ func (d *DB) stateRowLock(m *model, geo string, tenant ID, aggregate string) (st
 
 func lockWaitValue(wait time.Duration) string { return fmt.Sprintf("%dms", wait.Milliseconds()) }
 
-func limitLockWait(ctx context.Context, q queryer, wait time.Duration) error {
-	_, err := q.ExecContext(ctx, `SELECT set_config('lock_timeout', ?, true)`, lockWaitValue(wait))
+// statementLimit begrenzt je Anweisung, was lock_timeout nicht begrenzt; nil
+// lässt die Vorgabe stehen.
+func (d *DB) statementLimit(wait time.Duration) any {
+	if !d.dial.lazyRowLocks() {
+		return nil
+	}
+	return lockWaitValue(statementWaitFactor * wait)
+}
+
+func (d *DB) limitLockWait(ctx context.Context, q queryer, wait time.Duration) error {
+	_, err := q.ExecContext(ctx,
+		`SELECT set_config('lock_timeout', ?, true), set_config('statement_timeout', ?, true)`,
+		lockWaitValue(wait), d.statementLimit(wait))
 	return err
 }
 
@@ -251,10 +263,11 @@ func limitLockWait(ctx context.Context, q queryer, wait time.Duration) error {
 // Warten auf eine Zeile: Unter der Sperre stehen alle anderen an.
 func (d *DB) lockRegionBriefly(ctx context.Context, q queryer, m *model, geo string, wait time.Duration) error {
 	if !d.dial.serializesAppends() {
-		return limitLockWait(ctx, q, wait)
+		return d.limitLockWait(ctx, q, wait)
 	}
 	_, err := q.ExecContext(ctx, `SELECT set_config('lock_timeout', NULL, true), pg_advisory_xact_lock(?),
-		set_config('lock_timeout', ?, true)`, advisoryKey(esEventsTable(m), geo), lockWaitValue(wait))
+		set_config('lock_timeout', ?, true), set_config('statement_timeout', ?, true)`,
+		advisoryKey(esEventsTable(m), geo), lockWaitValue(wait), d.statementLimit(wait))
 	return err
 }
 

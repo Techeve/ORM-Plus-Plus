@@ -217,6 +217,8 @@ func (sqliteDialect) lockGeoSeq(ctxType, queryer, string, string) error { return
 
 func (sqliteDialect) serializesAppends() bool { return true }
 
+func (sqliteDialect) lazyRowLocks() bool { return false }
+
 // SQLite-DDL ist transaktional: Ein veralteter Trigger wird ohne Lücke ersetzt.
 func (sqliteDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error {
 	return d.Tx(ctx, func(tx Tx) error {

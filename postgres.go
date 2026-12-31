@@ -250,6 +250,8 @@ func (d pgDialect) maxConns() int { return d.conns }
 // gesperrt, sondern eine Kollision erkannt und der Append wiederholt.
 func (d pgDialect) serializesAppends() bool { return d.advisory }
 
+func (d pgDialect) lazyRowLocks() bool { return d.n == "yugabyte" }
+
 func (d pgDialect) name() string { return d.n }
 
 func (pgDialect) rebind(query string) string { return rebindDollar(query) }
