@@ -156,8 +156,9 @@ func angehalten(t *testing.T, keys KeyProvider) (*DB, func(KeyProvider) (*DB, er
 	{
 		type geheimfach posteingang
 		alt := mussStarten(t, store, func(db *DB) { Register[geheimfach](db, CRUD()) })
-		for _, owner := range []string{"a", "b", "c", "d"} {
-			mussEinfuegen(t, alt, ctx, &geheimfach{Owner: owner, Text: "text " + owner})
+		// Feste Schlüsselfolge: vor dem Halt an "c" sind sicher schon Zeilen umgestellt.
+		for i, owner := range []string{"a", "b", "c", "d"} {
+			mussEinfuegen(t, alt, ctx, &geheimfach{ID: ID{15: byte(i + 1)}, Owner: owner, Text: "text " + owner})
 		}
 		weiter = haltAn(t, alt, "geheimfach", "c")
 		mussOk(t, alt.Close())
