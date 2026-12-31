@@ -252,40 +252,42 @@ func (d *DB) lockCascade(ctx context.Context, h Handle, m *model, ids []string, 
 func (d *DB) nullSealed(ctx context.Context, h Handle, by *model, f *field, ids []string, owner ID, tolerate func(*sealedRow) bool) error {
 	for in, args := range inIDs(ids) {
 		where, args := d.refScope(ctx, by, f, fmt.Sprintf(" WHERE %q", f.column)+in, args, owner)
-		rows, err := d.readSealed(ctx, h.q(), by, where, args, d.dial.forUpdate())
+		err := d.eachSealed(ctx, h, by, where, args, func(rows []*sealedRow) error {
+			return d.nullRows(ctx, h, by, f, rows, tolerate)
+		})
 		if err != nil {
 			return err
-		}
-		// Derselbe Schlüssel bei zwei Mandanten sind hier zwei Zeilen: Die
-		// Änderung unten trägt den Mandanten.
-		for _, own := range groupBy(rows, func(r *sealedRow) string { return r.cell.tenant }) {
-			markAmbiguous(by, own)
-		}
-		for _, row := range rows {
-			if err := row.rewritable(by); err != nil {
-				if tolerate(row) {
-					continue
-				}
-				return err
-			}
-			if err := d.nullRow(ctx, h, by, f, row); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
 }
 
-func (d *DB) nullRow(ctx context.Context, h Handle, by *model, f *field, row *sealedRow) error {
-	row.set(by, f.column, nil)
-	mac, err := d.sealRow(by, row)
-	if err != nil {
-		return err
+// nullRows leert den Verweis in einem Stapel, je Region in einer Anweisung.
+func (d *DB) nullRows(ctx context.Context, h Handle, by *model, f *field, rows []*sealedRow, tolerate func(*sealedRow) bool) error {
+	var writable []*sealedRow
+	for _, row := range rows {
+		err := row.rewritable(by)
+		if err == nil {
+			writable = append(writable, row)
+		} else if !tolerate(row) {
+			return err
+		}
 	}
-	query := fmt.Sprintf("UPDATE %q SET %q = NULL, %q = ? WHERE %q = ?", by.table, f.column, rowMACColumn, by.pk.column)
-	query, args := d.rowScope(by, row.cell.tenant, row.geo, query, []any{mac, row.cell.pk})
-	_, err = h.q().ExecContext(ctx, query, args...)
-	return err
+	for _, region := range groupBy(writable, func(r *sealedRow) string { return r.geo }) {
+		macs := make([][]any, len(region))
+		for i, row := range region {
+			row.set(by, f.column, nil)
+			mac, err := d.sealRow(by, row)
+			if err != nil {
+				return err
+			}
+			macs[i] = append([]any{mac}, row.key(by).values(by)...)
+		}
+		if err := d.writeMACs(ctx, h, by, macs, fmt.Sprintf("%q = NULL, ", f.column), region[0].geo); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteReplaced entfernt beim Migrations-Nachlauf eine Zeile der neuen Tabelle,

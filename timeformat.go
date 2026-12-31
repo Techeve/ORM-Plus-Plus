@@ -44,12 +44,23 @@ func (d *DB) fixTimes(ctx context.Context, m *model, batch int) error {
 	if len(sets) == 0 {
 		return nil
 	}
+	return d.updateMatching(ctx, m, strings.Join(sets, ", "), strings.Join(short, " OR "), batch)
+}
+
+// updateMatching setzt set stapelweise in den Zeilen, die cond treffen, bis zum
+// höchsten Schlüssel vom Beginn. Spätere schreibt eine ältere Instanz, die
+// nimmt der nächste Start.
+func (d *DB) updateMatching(ctx context.Context, m *model, set, cond string, batch int) error {
+	top, err := highestKey(ctx, d.q(), m)
+	if err != nil || top == nil {
+		return err
+	}
 	pk := m.pkColumn()
-	next := fmt.Sprintf(`SELECT %[1]q FROM %[2]q WHERE %[1]q > ? AND (%[3]s) ORDER BY %[1]q LIMIT %[4]d`,
-		pk, m.table, strings.Join(short, " OR "), batch)
-	update := fmt.Sprintf(`UPDATE %q SET %s WHERE %q`, m.table, strings.Join(sets, ", "), pk)
+	next := fmt.Sprintf(`SELECT %[1]q FROM %[2]q WHERE %[1]q > ? AND %[1]q <= ? AND (%[3]s) ORDER BY %[1]q LIMIT %[4]d`,
+		pk, m.table, cond, batch)
+	update := fmt.Sprintf(`UPDATE %q SET %s WHERE %q`, m.table, set, pk)
 	for last := ""; ; {
-		ids, err := queryStrings(ctx, d.q(), next, []any{last})
+		ids, err := queryStrings(ctx, d.q(), next, []any{last, top})
 		if err != nil || len(ids) == 0 {
 			return err
 		}
@@ -61,6 +72,9 @@ func (d *DB) fixTimes(ctx context.Context, m *model, batch int) error {
 			if err != nil {
 				return err
 			}
+		}
+		if len(ids) < batch {
+			return nil
 		}
 		last = ids[len(ids)-1]
 	}

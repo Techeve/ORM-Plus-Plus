@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 type sealedRow struct {
 	cell    cellRef
 	geo     string
+	rawGeo  any        // wie gelesen, für das Blättern und Schreiben an derselben Stelle
 	raws    []any      // erfasste Spalten in macCols-Reihenfolge, gelesen auch row_mac
 	foreign []macEntry // nur aus einem gültigen Hash übernommen
 	keyID   string     // Schlüssel des gültigen Hashes
@@ -83,24 +85,47 @@ func (d *DB) sealingKey(r *sealedRow) (string, *macKeys, error) {
 // readSealed liest Zeilen eines Verified-Models und prüft jede; eine ungültige
 // ist kein Fehler, sondern steht in invalid.
 func (d *DB) readSealed(ctx context.Context, q queryer, m *model, where string, args []any, tail string) ([]*sealedRow, error) {
+	rows, _, err := d.readBounded(ctx, q, m, where, args, tail, math.MaxInt)
+	return rows, err
+}
+
+// readBounded ist readSealed bis budget Bytes, immer mindestens eine Zeile und
+// alle zu einem Primärschlüssel; full meldet, dass Zeilen übrig sind.
+func (d *DB) readBounded(ctx context.Context, q queryer, m *model, where string, args []any, tail string,
+	budget int) (out []*sealedRow, full bool, err error) {
 	cols := selectList(m)
 	if m.tenanted() {
 		cols += `, tenant_id`
 	}
 	rows, err := q.QueryContext(ctx, fmt.Sprintf("SELECT %s, geo FROM %q", cols, m.table)+where+tail, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
-	var out []*sealedRow
-	for rows.Next() {
+	for size := 0; rows.Next(); {
 		r, err := d.scanSealed(rows, m)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		out = append(out, r)
+		if size >= budget && r.cell.pk != out[len(out)-1].cell.pk {
+			return out, true, nil
+		}
+		out, size = append(out, r), size+r.size()
 	}
-	return out, rows.Err()
+	return out, false, rows.Err()
+}
+
+// size schätzt den Speicher der Zeile an ihren Texten und Blobs.
+func (r *sealedRow) size() (n int) {
+	for _, raw := range r.raws {
+		switch v := raw.(type) {
+		case string:
+			n += len(v)
+		case []byte:
+			n += len(v)
+		}
+	}
+	return n
 }
 
 func (d *DB) scanSealed(rows *sql.Rows, m *model) (*sealedRow, error) {
@@ -122,7 +147,8 @@ func (d *DB) scanSealed(rows *sql.Rows, m *model) (*sealedRow, error) {
 	if m.tenanted() {
 		r.cell.tenant, _ = rawString(raws[width])
 	}
-	r.geo, _ = rawString(raws[n-1])
+	r.rawGeo = raws[n-1]
+	r.geo, _ = rawString(r.rawGeo)
 	mac, err := d.verifyRow(m, r.cell, r.raws)
 	if err != nil {
 		r.invalid = err
@@ -140,18 +166,113 @@ func (d *DB) lockSealed(ctx context.Context, h Handle, m *model, where string, a
 	return rows, err
 }
 
-// markAmbiguous: ein Primärschlüssel in mehreren Geo-Partitionen träfe beim
-// Schreiben beide Zeilen.
+// markAmbiguous: Ein Primärschlüssel, den ein Mandant in mehreren
+// Geo-Partitionen hat, träfe beim Schreiben beide Zeilen.
 func markAmbiguous(m *model, rows []*sealedRow) {
 	seen := map[string]*sealedRow{}
 	for _, r := range rows {
-		if first := seen[r.cell.pk]; first != nil {
+		key := doomedKey(r.cell.tenant, r.cell.pk)
+		if first := seen[key]; first != nil {
 			err := integrityError(m, r.cell.pk, "Primärschlüssel kommt mehrfach vor")
 			first.ambiguous, first.invalid = true, err
 			r.ambiguous, r.invalid = true, err
 		}
-		seen[r.cell.pk] = r
+		seen[key] = r
 	}
+}
+
+// eachSealed sperrt zuerst nur die Schlüssel der Treffer und gibt fn die ganzen
+// Zeilen dann stapelweise, gesperrt und geprüft: höchstens sealedChunk Zeilen
+// und etwa batchBytes. So bleibt der Speicher unabhängig von der Trefferzahl.
+func (d *DB) eachSealed(ctx context.Context, h Handle, m *model, where string, args []any,
+	fn func([]*sealedRow) error) error {
+	pks, err := d.lockMatches(ctx, h, m, where, args)
+	if err != nil {
+		return err
+	}
+	for len(pks) > 0 {
+		chunk := pks[:min(len(pks), sealedChunk)]
+		rows, full, err := d.readChunk(ctx, h, m, where, args, chunk)
+		if err != nil {
+			return err
+		}
+		if len(rows) > 0 {
+			if err := fn(rows); err != nil {
+				return err
+			}
+		}
+		pks = pks[len(chunk):]
+		if full { // was nicht mehr in den Stapel passte, kommt zuerst dran
+			pks = append(unread(m, chunk, rows), pks...)
+		}
+	}
+	return nil
+}
+
+// lockMatches sperrt die Treffer und liefert jeden Primärschlüssel einmal, roh
+// wie gespeichert.
+func (d *DB) lockMatches(ctx context.Context, h Handle, m *model, where string, args []any) ([]any, error) {
+	query := fmt.Sprintf("SELECT %[1]q FROM %[2]q%[3]s ORDER BY %[1]q", m.pk.column, m.table, where) + d.dial.forUpdate()
+	rows, err := queryRaw(ctx, h.q(), query, args, 1)
+	if err != nil {
+		return nil, err
+	}
+	pks := make([]any, 0, len(rows))
+	last := ""
+	for i, row := range rows {
+		if key := pkIdentity(row[0]); i == 0 || key != last {
+			pks, last = append(pks, row[0]), key
+		}
+	}
+	return pks, nil
+}
+
+// pkIdentity unterscheidet auch Speicherklassen, die denselben Text tragen.
+func pkIdentity(raw any) string {
+	s, _ := rawString(raw)
+	return fmt.Sprintf("%T:%s", raw, s)
+}
+
+// readChunk liest die Treffer mit diesen Primärschlüsseln, bis batchBytes
+// erreicht sind.
+func (d *DB) readChunk(ctx context.Context, h Handle, m *model, where string, args, pks []any) ([]*sealedRow, bool, error) {
+	cond := " WHERE "
+	if where != "" {
+		cond = " WHERE (" + strings.TrimPrefix(where, " WHERE ") + ") AND "
+	}
+	in := make([]string, 0, len(pks))
+	missing := false
+	args = slices.Clip(args)
+	for _, pk := range pks {
+		if pk == nil {
+			missing = true
+			continue
+		}
+		in, args = append(in, "?"), append(args, pk)
+	}
+	match := fmt.Sprintf("%q IN (%s)", m.pk.column, strings.Join(in, ", "))
+	if missing { // IN findet NULL nicht
+		match = fmt.Sprintf("(%s OR %q IS NULL)", match, m.pk.column)
+	}
+	tail := fmt.Sprintf(" ORDER BY %q, geo", m.pk.column) + d.dial.forUpdate()
+	rows, full, err := d.readBounded(ctx, h.q(), m, cond+match, args, tail, batchBytes)
+	markAmbiguous(m, rows)
+	return rows, full, err
+}
+
+// unread sind die Schlüssel des Stapels, deren Zeilen noch nicht gelesen wurden.
+func unread(m *model, chunk []any, rows []*sealedRow) []any {
+	read := map[string]bool{}
+	for _, r := range rows {
+		read[pkIdentity(r.raws[m.pkPos])] = true
+	}
+	var out []any
+	for _, pk := range chunk {
+		if !read[pkIdentity(pk)] {
+			out = append(out, pk)
+		}
+	}
+	return out
 }
 
 // pkScope ist das WHERE für die Zeile id im Geltungsbereich des Aufrufs.
@@ -382,27 +503,22 @@ func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *
 // jeder Zeile in einer CASE-Liste, deren Kosten quadratisch wachsen.
 const sealedChunk = 100
 
-// updateSealed ist UpdateSet für Verified: alle Zeilen sperren und prüfen, dann
-// stapelweise schreiben.
+// updateSealed ist UpdateSet für Verified: die Treffer sperren, dann stapelweise
+// lesen, prüfen und schreiben. Scheitert eine Zeile, bleibt nichts geändert.
 func (q *queryBuilder[T]) updateSealed(parts []setPart, fields []*field, sets []Assignment, where string, args []any) (total int64, err error) {
 	d, m := q.r.h.db(), q.r.m
-	order := fmt.Sprintf(" ORDER BY %q", m.pk.column)
 	write := func(h Handle) error {
 		total = 0
-		rows, err := d.lockSealed(q.ctx, h, m, where, args, order)
-		if err != nil {
-			return err
-		}
-		for _, region := range groupBy(rows, func(r *sealedRow) string { return r.geo }) {
-			for chunk := range slices.Chunk(region, sealedChunk) {
-				n, err := q.writeSealed(h, chunk, parts, fields, sets)
+		return d.eachSealed(q.ctx, h, m, where, args, func(rows []*sealedRow) error {
+			for _, region := range groupBy(rows, func(r *sealedRow) string { return r.geo }) {
+				n, err := q.writeSealed(h, region, parts, fields, sets)
 				if err != nil {
 					return err
 				}
 				total += n
 			}
-		}
-		return nil
+			return nil
+		})
 	}
 	if h := q.r.h; h.inTx() {
 		err = atomically(q.ctx, h, func() error { return write(h) })

@@ -90,6 +90,34 @@ func (m *model) pageTail(limit int) string {
 	return fmt.Sprintf(" ORDER BY %q, geo LIMIT %d", m.pk.column, limit)
 }
 
+// pageWhereUpTo ist pageWhere bis zum Schlüssel top. Der erste Stapel bleibt
+// ohne Grenze, siehe pageWhere.
+func (m *model) pageWhereUpTo(cond string, args []any, after *rowKey, top any) (string, []any) {
+	if after == nil {
+		return m.pageWhere(cond, args, nil)
+	}
+	bound := fmt.Sprintf("%q <= ?", m.pk.column)
+	if cond != "" {
+		bound = cond + " AND " + bound
+	}
+	return m.pageWhere(bound, append(slices.Clip(args), top), after)
+}
+
+// highestKey ist der größte Primärschlüssel beim Beginn eines Durchlaufs: Was
+// später dazukommt, hält ihn nicht am Laufen. nil bei leerer Tabelle.
+func highestKey(ctx context.Context, q queryer, m *model) (top any, err error) {
+	err = q.QueryRowContext(ctx, fmt.Sprintf("SELECT MAX(%q) FROM %q", m.pkColumn(), m.table)).Scan(&top)
+	return top, err
+}
+
+// values sind die Werte zu keyColumns.
+func (k rowKey) values(m *model) []any {
+	if m.tenanted() {
+		return []any{k.pk, k.geo, k.tenant}
+	}
+	return []any{k.pk, k.geo}
+}
+
 // queryRaw liest die Zeilen roh und schließt den Cursor, bevor geschrieben wird.
 func queryRaw(ctx context.Context, q queryer, query string, args []any, width int) ([][]any, error) {
 	rows, err := q.QueryContext(ctx, query, args...)

@@ -233,27 +233,44 @@ func (d *DB) SealExisting(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("orm: SealExisting (Stand v%d, Phase %q): %w", st.current, st.phase, ErrMigrationPending)
 	}
 	var total int64
-	unsealed := func(r *sealedRow) bool { return r.invalid != nil }
+	var failed []error
 	for _, m := range models {
-		if err := d.checkUniqueKeys(ctx, m); err != nil {
-			return total, err
-		}
-		n, err := d.sealTable(ctx, m, unsealed)
+		n, err := d.sealModel(ctx, m)
 		total += n
-		if err != nil {
+		switch {
+		case errors.Is(err, errUnsealable):
+			failed = append(failed, err)
+		case err != nil:
 			return total, fmt.Errorf("orm: SealExisting %s: %w", m.name, err)
 		}
-		if err := d.markSealed(ctx, m); err != nil {
-			return total, err
-		}
+	}
+	if len(failed) > 0 {
+		return total, fmt.Errorf("orm: SealExisting: %w", errors.Join(failed...))
 	}
 	return total, nil
 }
 
-// checkUniqueKeys: ein doppelter Primärschlüssel ist ein Befund, dann wird nichts versiegelt.
+// sealModel versiegelt den Bestand eines Models und merkt die Tabelle als versiegelt.
+func (d *DB) sealModel(ctx context.Context, m *model) (int64, error) {
+	if err := d.checkUniqueKeys(ctx, m); err != nil {
+		return 0, err
+	}
+	n, err := d.sealTable(ctx, m, func(r *sealedRow) bool { return r.invalid != nil })
+	if err != nil {
+		return n, err
+	}
+	return n, d.markSealed(ctx, m)
+}
+
+// checkUniqueKeys: Ein Primärschlüssel, den ein Mandant zweimal hat, ist ein
+// Befund, dann wird nichts versiegelt.
 func (d *DB) checkUniqueKeys(ctx context.Context, m *model) error {
-	dups, err := queryStrings(ctx, d.q(), fmt.Sprintf("SELECT %[1]q FROM %[2]q GROUP BY %[1]q HAVING COUNT(*) > 1 LIMIT 1",
-		m.pk.column, m.table), nil)
+	group := fmt.Sprintf("%q", m.pk.column)
+	if m.tenanted() {
+		group = `"tenant_id", ` + group
+	}
+	dups, err := queryStrings(ctx, d.q(), fmt.Sprintf("SELECT %q FROM %q GROUP BY %s HAVING COUNT(*) > 1 LIMIT 1",
+		m.pk.column, m.table, group), nil)
 	if err != nil {
 		return err
 	}
@@ -266,7 +283,7 @@ func (d *DB) checkUniqueKeys(ctx context.Context, m *model) error {
 // key ist die Stelle der Zeile; der Primärschlüssel bleibt roh, damit sich auch
 // hinter einem binär gespeicherten weiterblättern lässt.
 func (r *sealedRow) key(m *model) rowKey {
-	k := rowKey{pk: r.raws[m.pkPos], geo: r.geo}
+	k := rowKey{pk: r.raws[m.pkPos], geo: r.rawGeo}
 	if k.pk == nil {
 		k.pk = ""
 	}
@@ -276,28 +293,65 @@ func (r *sealedRow) key(m *model) rowKey {
 	return k
 }
 
-// sealTable versiegelt die Zeilen neu, die pick auswählt.
+// sealTable versiegelt die Zeilen neu, die pick auswählt, bis zum höchsten
+// Schlüssel vom Beginn: Spätere Zeilen schreibt ORM++ schon versiegelt. Was sich
+// nicht versiegeln lässt, nennt der Fehler gesammelt.
 func (d *DB) sealTable(ctx context.Context, m *model, pick func(*sealedRow) bool) (total int64, err error) {
+	top, err := highestKey(ctx, d.q(), m)
+	if err != nil {
+		return 0, err
+	}
+	var failed unsealableRows
 	for after := (*rowKey)(nil); ; {
-		next, sealed, err := d.sealBatch(ctx, m, after, pick)
+		batch, err := d.sealBatch(ctx, m, after, top, pick)
 		if err != nil {
 			return total, err
 		}
-		total += sealed
-		if next == nil {
-			return total, nil
+		total += batch.sealed
+		failed.add(batch.failed)
+		if batch.next == nil {
+			return total, failed.err(m)
 		}
-		after = next
+		after = batch.next
 	}
 }
 
-// sealBatch bearbeitet die Zeilen hinter after in einer Transaktion; next ist
-// die letzte gelesene (nil am Ende).
-func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, pick func(*sealedRow) bool) (next *rowKey, sealed int64, err error) {
-	where, args := m.pageWhere("", nil, after)
+var errUnsealable = errors.New("lassen sich nicht versiegeln")
+
+// namedRows begrenzt, wie viele Zeilen die Meldung einzeln nennt.
+const namedRows = 20
+
+// unsealableRows sammelt die Zeilen, die sich nicht versiegeln lassen.
+type unsealableRows struct {
+	count int
+	named []error
+}
+
+func (u *unsealableRows) add(failed []error) {
+	u.count += len(failed)
+	u.named = append(u.named, failed[:min(len(failed), namedRows-len(u.named))]...)
+}
+
+func (u *unsealableRows) err(m *model) error {
+	if u.count == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s: %d Zeilen %w:\n%w", ErrIntegrity, m.name, u.count, errUnsealable, errors.Join(u.named...))
+}
+
+// sealedBatch ist das Ergebnis eines Stapels.
+type sealedBatch struct {
+	next   *rowKey // letzte gelesene Zeile, nil nach dem letzten Stapel
+	sealed int64
+	failed []error // je Zeile, die sich nicht versiegeln lässt
+}
+
+// sealBatch bearbeitet die Zeilen hinter after in einer Transaktion.
+func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, top any, pick func(*sealedRow) bool) (out sealedBatch, err error) {
+	where, args := m.pageWhereUpTo("", nil, after, top)
 	tail := m.pageTail(integrityBatch) + d.dial.forUpdate()
 	err = d.Tx(ctx, func(tx Tx) error {
-		next = nil // die Tx kann wiederholt werden
+		out = sealedBatch{} // die Tx kann wiederholt werden
 		var macs [][]any
 		// Doppelte Schlüssel stören nicht: geschrieben wird jede Zeile an ihrer Stelle.
 		rows, err := d.readSealed(ctx, tx.q(), m, where, args, tail)
@@ -305,50 +359,64 @@ func (d *DB) sealBatch(ctx context.Context, m *model, after *rowKey, pick func(*
 			return err
 		}
 		for _, row := range rows {
-			key := row.key(m)
-			next = &key
 			if row.cell.pk == "" || !pick(row) { // ohne Schlüssel gibt es keine Stelle
 				continue
 			}
 			mac, err := d.sealRow(m, row)
-			if err != nil {
+			switch {
+			case errors.Is(err, errValueType):
+				out.failed = append(out.failed, fmt.Errorf("orm: Zeile %s: %w", row.cell.pk, err))
+			case err != nil:
 				return fmt.Errorf("orm: Zeile %s: %w", row.cell.pk, err)
+			default:
+				macs = append(macs, append([]any{mac}, row.key(m).values(m)...))
 			}
-			values := []any{mac, key.pk, key.geo}
-			if m.tenanted() {
-				values = append(values, key.tenant)
-			}
-			macs = append(macs, values)
 		}
-		sealed = int64(len(macs))
-		return d.writeMACs(ctx, tx, m, macs)
+		if len(rows) == integrityBatch {
+			next := rows[len(rows)-1].key(m)
+			out.next = &next
+		}
+		out.sealed = int64(len(macs))
+		return d.writeMACs(ctx, tx, m, macs, "", "")
 	})
-	return next, sealed, err
+	return out, err
 }
 
 // writeMACs setzt Hashes; jede Zeile ist der Hash, dann die Werte zu keyColumns.
-func (d *DB) writeMACs(ctx context.Context, tx Tx, m *model, macs [][]any) error {
+// also ist eine weitere Zuweisung; geo, wenn gesetzt, die Region aller Zeilen.
+func (d *DB) writeMACs(ctx context.Context, h Handle, m *model, macs [][]any, also, geo string) error {
 	if len(macs) == 0 {
 		return nil
 	}
 	columns := m.keyColumns()
 	conds := make([]string, len(columns))
+	// Fest in der Abfrage, damit eine Änderung nur die eigene Partition anfasst.
+	scope := ""
+	if len(d.regions) > 0 && d.validGeo(geo) {
+		scope = `"geo" = ` + sqlLit(geo)
+	}
 	if d.writesInBulk() {
 		names := []string{"mac", "pk", "geo", "tenant"}[:len(columns)+1]
 		kinds := []colKind{kBlob, kText, kText, kText}[:len(columns)+1]
 		for i, c := range columns {
 			conds[i] = fmt.Sprintf("t.%q = v.%s", c, names[i+1])
 		}
-		_, err := tx.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q AS t SET %q = v.mac FROM %s AS v(%s) WHERE %s",
-			m.table, rowMACColumn, d.dial.unnest(kinds), strings.Join(names, ", "), strings.Join(conds, " AND ")),
+		if scope != "" {
+			conds = append(conds, "t."+scope)
+		}
+		_, err := h.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q AS t SET %s%q = v.mac FROM %s AS v(%s) WHERE %s",
+			m.table, also, rowMACColumn, d.dial.unnest(kinds), strings.Join(names, ", "), strings.Join(conds, " AND ")),
 			columnArrays(macs)...)
 		return err
 	}
 	for i, c := range columns {
 		conds[i] = fmt.Sprintf("%q = ?", c)
 	}
-	return execEach(ctx, tx, fmt.Sprintf("UPDATE %q SET %q = ? WHERE %s",
-		m.table, rowMACColumn, strings.Join(conds, " AND ")), macs)
+	if scope != "" {
+		conds = append(conds, scope)
+	}
+	return execEach(ctx, h, fmt.Sprintf("UPDATE %q SET %s%q = ? WHERE %s",
+		m.table, also, rowMACColumn, strings.Join(conds, " AND ")), macs)
 }
 
 // refreshSeals bringt am Ende einer Migration alle gültigen Hashes auf die
@@ -398,7 +466,7 @@ func (d *DB) VerifyIntegrity(ctx context.Context) ([]IntegrityFinding, error) {
 // verifyTable blättert über (pk, geo): auch doppelte Schlüssel werden gesehen.
 func (d *DB) verifyTable(ctx context.Context, m *model) ([]IntegrityFinding, error) {
 	var findings []IntegrityFinding
-	var previous *sealedRow
+	var seen keyRun
 	var after *rowKey
 	for {
 		where, args := m.pageWhere("", nil, after)
@@ -413,35 +481,59 @@ func (d *DB) verifyTable(ctx context.Context, m *model) ([]IntegrityFinding, err
 			if row.invalid != nil {
 				report(row.invalid)
 			}
-			if previous != nil && previous.cell.pk == row.cell.pk {
+			if seen.repeats(row) {
 				report(integrityError(m, row.cell.pk, "Primärschlüssel kommt mehrfach vor"))
 			}
-			previous = row
 		}
 		if len(rows) < integrityBatch {
-			stray, err := d.strayTenants(ctx, m)
+			stray, err := d.strayKeys(ctx, m)
 			return append(findings, stray...), err
 		}
-		key := previous.key(m)
+		key := rows[len(rows)-1].key(m)
 		after = &key
 	}
 }
 
-// strayTenants: Eine Zeile, deren tenant_id kein Text ist, findet kein Tenant
-// mehr, obwohl ihr Hash passt.
-func (d *DB) strayTenants(ctx context.Context, m *model) ([]IntegrityFinding, error) {
+// keyRun merkt, welche Mandanten den laufenden Primärschlüssel schon hatten:
+// Zwei Mandanten dürfen ihn in verschiedenen Regionen beide haben.
+type keyRun struct {
+	pk      string
+	tenants []string
+}
+
+func (k *keyRun) repeats(r *sealedRow) bool {
+	if r.cell.pk != k.pk {
+		k.pk, k.tenants = r.cell.pk, k.tenants[:0]
+	}
+	repeated := slices.Contains(k.tenants, r.cell.tenant)
+	k.tenants = append(k.tenants, r.cell.tenant)
+	return repeated
+}
+
+// strayKeys: Eine Zeile, deren tenant_id oder geo kein Text ist, finden die
+// Abfragen nicht mehr, obwohl ihr Hash passt.
+func (d *DB) strayKeys(ctx context.Context, m *model) ([]IntegrityFinding, error) {
 	// Nur SQLite lässt in einer Text-Spalte andere Speicherklassen zu.
-	if !m.tenanted() || d.dial.name() != "sqlite" {
+	if d.dial.name() != "sqlite" {
 		return nil, nil
 	}
-	rows, err := queryRaw(ctx, d.qr(), fmt.Sprintf(
-		"SELECT %q, tenant_id FROM %q WHERE typeof(tenant_id) <> 'text'", m.pk.column, m.table), nil, 2)
-	var findings []IntegrityFinding
-	for _, row := range rows {
-		pk, _ := rawString(row[0])
-		tenant, _ := rawString(row[1])
-		findings = append(findings, IntegrityFinding{Model: m.name, Tenant: tenant, ID: pk,
-			Err: integrityError(m, pk, "Feld tenant_id verändert")})
+	tenant, columns := "''", []string{"geo"}
+	if m.tenanted() {
+		tenant, columns = "tenant_id", []string{"tenant_id", "geo"}
 	}
-	return findings, err
+	var findings []IntegrityFinding
+	for _, column := range columns {
+		rows, err := queryRaw(ctx, d.qr(), fmt.Sprintf("SELECT %q, %s FROM %q WHERE typeof(%q) <> 'text'",
+			m.pk.column, tenant, m.table, column), nil, 2)
+		if err != nil {
+			return findings, err
+		}
+		for _, row := range rows {
+			pk, _ := rawString(row[0])
+			owner, _ := rawString(row[1])
+			findings = append(findings, IntegrityFinding{Model: m.name, Tenant: owner, ID: pk,
+				Err: integrityError(m, pk, "Feld "+column+" verändert")})
+		}
+	}
+	return findings, nil
 }
