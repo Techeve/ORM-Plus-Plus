@@ -31,6 +31,47 @@ func nextLimit(batch []oldRow, most int) int {
 	return min(most, max(1, batchBytes*len(batch)/max(total, 1)))
 }
 
+// backfillPending überträgt den Bestand aller offenen Schritte.
+func (d *DB) backfillPending(ctx context.Context, pending []versionSteps, plan MigrationPlan) error {
+	filled := map[string]*compiledReplace{}
+	for _, vs := range pending {
+		if err := d.backfillVersion(ctx, vs, plan, filled); err != nil {
+			return err
+		}
+	}
+	if err := d.addMissingIndexes(ctx); err != nil {
+		return err
+	}
+	if err := d.applyQueued(ctx, filled); err != nil {
+		return err
+	}
+	return d.warnQueued(ctx, pending)
+}
+
+func (d *DB) backfillVersion(ctx context.Context, vs versionSteps, plan MigrationPlan,
+	filled map[string]*compiledReplace) error {
+	for _, cr := range vs.replaces {
+		if err := d.applyQueued(ctx, filled); err != nil {
+			return err
+		}
+		if err := d.backfillReplace(ctx, vs.version, cr, plan, filled); err != nil {
+			return err
+		}
+		filled[cr.oldM.table] = cr
+	}
+	for _, ce := range vs.encrypts {
+		if err := d.backfillEncrypt(ctx, vs.version, ce, plan); err != nil {
+			return err
+		}
+	}
+	for _, bs := range vs.scripts {
+		if err := d.runBatchScript(ctx, vs.version, bs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // backfillReplace kopiert/transformiert die Alt-Tabelle in Batches —
 // checkpointed (wiederaufnehmbar) und drosselbar.
 func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledReplace, plan MigrationPlan,
@@ -55,11 +96,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		return err
 	}
 	last, done, limit := p.lastKey, p.rowsDone, plan.BatchSize
-	var after *rowKey
-	if last != "" {
-		// Gespeichert ist nur der Primärschlüssel: seine Zeilen noch einmal lesen.
-		after = &rowKey{pk: last, geo: ""}
-	}
+	after := resumeAfter(last)
 	for end != nil {
 		cond, args := cr.oldM.pageWhere(fmt.Sprintf("%q <= ?", cr.oldM.pk.column), []any{end}, after)
 		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, limit, batchBytes, "")
@@ -83,6 +120,14 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		throttleBatch(plan.Throttle, len(batch), started)
 	}
 	return d.writeProgress(ctx, d.q(), version, cr.name, last, done, "done")
+}
+
+// resumeAfter: Gespeichert ist nur der Primärschlüssel, seine Zeilen werden noch einmal gelesen.
+func resumeAfter(last string) *rowKey {
+	if last == "" {
+		return nil
+	}
+	return &rowKey{pk: last, geo: ""}
 }
 
 // backfillBatch überträgt einen Stapel und merkt, wie weit der Umbau ist. Scheitert er
