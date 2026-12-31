@@ -101,18 +101,32 @@ func TestAeltereInstanzHebtDieAblehnungAuf(t *testing.T) {
 	mussOk(t, lesenTresor(db, ids[1]))
 }
 
-// Derselbe alte Geheimtext an zwei Stellen gehört höchstens an eine: keine wird gebunden.
-func TestDoppelterAlterWertWirdNichtGebunden(t *testing.T) {
+// Derselbe alte Geheimtext in zwei Spalten oder bei zwei Mandanten wird an keine Stelle gebunden. In
+// einer Spalte eines Mandanten stammt er aus einer Massenänderung und gehört in jede der Zeilen.
+func TestMehrfacherAlterWert(t *testing.T) {
 	t.Parallel()
+	bg := context.Background()
 	store := newTestStore(t)
-	db, ids := bestandAlt(t, store, 3)
-	setzeRohwert(t, db, "tresor", "geheim", ids[1].String(), rohwert(t, db, "tresor", "geheim", ids[0].String()))
+	db, ids := bestandAlt(t, store, 5)
+	b, err := db.Tenants().Create(bg, TenantInfo{Name: "B"})
+	mussOk(t, err)
+	fremd := &Tresor{Name: "fremd", Geheim: "x"}
+	mussEinfuegen(t, db, WithTenant(bg, b.ID), fremd)
+	wert := func(i int) []byte { return rohwert(t, db, "tresor", "geheim", ids[i].String()) }
+	setzeRohwert(t, db, "tresor", "geheim", ids[1].String(), wert(0)) // Massenänderung
+	setzeRohwert(t, db, "tresor", "pin", ids[2].String(), wert(2))
+	setzeRohwert(t, db, "tresor", "geheim", fremd.ID.String(), wert(3))
+
 	db, _ = tresorDB(t, store)
-	for i, gebunden := range []bool{false, false, true} {
-		got := rohwert(t, db, "tresor", "geheim", ids[i].String())
-		if (got[0] == cipherBound) != gebunden {
+
+	for i, gebunden := range []bool{true, true, false, false, true} {
+		if got := wert(i); (got[0] == cipherBound) != gebunden {
 			t.Errorf("Zeile %d: Format %d", i, got[0])
 		}
+	}
+	zweite, err := Repo[Tresor](db).Get(WithTenant(bg, SingleTenant), ids[1])
+	if err != nil || zweite.Geheim != "g0" {
+		t.Errorf("Wert aus der Massenänderung: %+v %v", zweite, err)
 	}
 }
 
