@@ -46,10 +46,11 @@ func isRetryable(err error) bool {
 	return false
 }
 
-// isCatalogLag: der Knoten kennt eine Schemaänderung noch nicht.
+// isCatalogLag: Knoten oder Verbindung kennen eine Schemaänderung noch nicht.
 func isCatalogLag(err error) bool {
 	var pgErr *pgconn.PgError
-	return isRetryable(err) && errors.As(err, &pgErr) && strings.Contains(pgErr.Message, "MISMATCHED_SCHEMA")
+	return isRetryable(err) && errors.As(err, &pgErr) &&
+		(strings.Contains(pgErr.Message, "MISMATCHED_SCHEMA") || strings.Contains(pgErr.Message, "schema version mismatch"))
 }
 
 // retryConflicts führt op aus und wiederholt es bei Konfliktabbrüchen mit

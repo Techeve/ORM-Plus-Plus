@@ -458,7 +458,7 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	}
 	// Ein gemeinsamer Lesestand für alle Tabellen: sonst enthielte der Auszug
 	// eine Zeile, deren Referenzziel erst nach dessen Tabelle entstand.
-	q, done, err := d.readSnapshot(ctx)
+	q, done, err := d.exportSnapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -509,6 +509,45 @@ func (t *TenantRegistry) Export(ctx context.Context, id ID, w io.Writer) error {
 	// vollständigen nicht zu unterscheiden — ein halb geschriebener
 	// Sicherungspunkt sähe beim Zurückspielen aus wie ein ganzer.
 	return enc.Encode(exportEnd{Type: "end", exportSeal: signer.seal(id, digest.Sum(nil))})
+}
+
+// exportSnapshot öffnet den Lesestand des Exports. Kennt eine Verbindung auf
+// YugabyteDB eine Schemaänderung noch nicht, zeigt es der erste Zugriff auf die
+// Tabelle. Er kommt deshalb hier: Noch ist nichts geschrieben, und der
+// Lesestand lässt sich neu öffnen.
+func (d *DB) exportSnapshot(ctx context.Context) (q queryer, done func(), err error) {
+	err = retryConflicts(ctx, func() error {
+		if q, done, err = d.readSnapshot(ctx); err != nil || d.dial.name() != "yugabyte" {
+			return err
+		}
+		if err = d.touchTenantTables(ctx, q); err != nil {
+			done()
+		}
+		return err
+	})
+	return q, done, err
+}
+
+// touchTenantTables sucht in jeder Tabelle einen Schlüssel, den es nicht gibt:
+// Das erreicht alle Partitionen und liest keine Zeile.
+func (d *DB) touchTenantTables(ctx context.Context, q queryer) error {
+	for _, m := range d.reg.ordered {
+		if !m.tenanted() {
+			continue
+		}
+		keys := map[string]string{m.table: m.pkColumn()}
+		if m.kind == kindEventSourced {
+			for _, table := range []string{esEventsTable(m), esArchiveTable(m), esSnapsTable(m)} {
+				keys[table] = "aggregate_id"
+			}
+		}
+		for table, key := range keys {
+			if _, err := q.ExecContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE %q = ?`, table, key), NewID().String()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // writeExportHeader trägt den Schemastand in die Kopfzeile ein: ohne ihn kann
