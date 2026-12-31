@@ -232,13 +232,17 @@ func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error
 	if err != nil {
 		return err
 	}
+	rv := reflect.ValueOf(e).Elem()
+	if err := r.checkLimits(ctx, rv, tenant, r.m.fields, vals, false); err != nil {
+		return err
+	}
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
 	if _, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...); err != nil {
 		return constraintErr(err, ErrInvalidReference)
 	}
-	r.startVersion(reflect.ValueOf(e).Elem())
+	r.startVersion(rv)
 	return nil
 }
 
@@ -346,6 +350,9 @@ func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 		vals = append(vals, v)
 	}
 
+	if err := r.checkLimits(ctx, rv, tenant, r.m.updateFields, vals, true); err != nil {
+		return err
+	}
 	if err := r.checkUniques(ctx, e, tenant); err != nil {
 		return err
 	}
@@ -493,6 +500,9 @@ func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err 
 		}
 	}()
 	if err != nil {
+		return err
+	}
+	if err := r.checkLimits(ctx, rv, tenant, r.m.fields, vals, true); err != nil {
 		return err
 	}
 	if err := r.checkUniques(ctx, e, tenant); err != nil {

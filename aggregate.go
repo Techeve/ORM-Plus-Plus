@@ -531,6 +531,9 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
+		if hasBigNumber(string(data)) {
+			return nil, fmt.Errorf("%w: Event %s: JSON-Zahl mit mehr als %d Stellen", ErrInvalidValue, decl.name, maxJSONDigits)
+		}
 		// Apply bekommt, was auch das Falten später liest.
 		stored, err := decodeCurrent(decl, data)
 		if err != nil {
