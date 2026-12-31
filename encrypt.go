@@ -266,11 +266,17 @@ type encryptBatch struct {
 func (d *DB) readEncryptBatch(ctx context.Context, ce *compiledEncrypt, after *rowKey, limit int) (encryptBatch, error) {
 	m := ce.m
 	sel := m.keyColumns()
+	var values []string
 	for _, f := range ce.fields {
 		sel = append(sel, f.column)
+		values = append(values, f.column)
 		if f.lookup {
 			sel = append(sel, f.lookupColumn())
 		}
+	}
+	limit, err := d.rowsWithinBytes(ctx, m, values, "", nil, after, limit)
+	if err != nil {
+		return encryptBatch{}, err
 	}
 	where, args := m.pageWhere("", nil, after)
 	query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(sel...), m.table) + where + m.pageTail(limit)

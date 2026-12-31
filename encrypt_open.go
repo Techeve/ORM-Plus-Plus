@@ -141,9 +141,14 @@ func (d *DB) stillPlain(ctx context.Context, m *model, f *field, batch int) (boo
 	}
 	cols := append(m.keyColumns(), f.column)
 	var after *rowKey
+	cond := fmt.Sprintf("%q IS NOT NULL", f.column)
 	for {
-		where, args := m.pageWhere(fmt.Sprintf("%q IS NOT NULL", f.column), nil, after)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		limit, err := d.rowsWithinBytes(ctx, m, []string{f.column}, cond, nil, after, batch)
+		if err != nil {
+			return false, err
+		}
+		where, args := m.pageWhere(cond, nil, after)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(limit)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
 			return err == nil, err

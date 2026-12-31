@@ -156,14 +156,19 @@ type tableRewrite struct {
 // rewriteTable schreibt stapelweise um; broken zählt, was liegen blieb.
 func (d *DB) rewriteTable(ctx context.Context, m *model, r tableRewrite, batch int) (broken int, err error) {
 	cols := m.keyColumns()
+	var values []string
 	for _, f := range r.fields {
-		cols = append(cols, f.column)
+		cols, values = append(cols, f.column), append(values, f.column)
 	}
 	var after *rowKey
 	var stale staleBatch
 	for {
+		limit, err := d.rowsWithinBytes(ctx, m, values, r.cond, r.args, after, batch)
+		if err != nil {
+			return broken, err
+		}
 		where, args := m.pageWhere(r.cond, r.args, after)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(limit)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
 			return broken, err

@@ -41,13 +41,18 @@ func (d *DB) copiedCiphertexts(ctx context.Context, batch int) (map[cipherSum]bo
 func (d *DB) eachUnbound(ctx context.Context, m *model, batch int, visit func([]byte)) error {
 	cond, condArgs, fields := unboundCond(m)
 	cols := m.keyColumns()
+	var values []string
 	for _, f := range fields {
-		cols = append(cols, f.column)
+		cols, values = append(cols, f.column), append(values, f.column)
 	}
 	var after *rowKey
 	for {
+		limit, err := d.rowsWithinBytes(ctx, m, values, cond, condArgs, after, batch)
+		if err != nil {
+			return err
+		}
 		where, args := m.pageWhere(cond, condArgs, after)
-		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(batch)
+		query := fmt.Sprintf("SELECT %s FROM %q", quoteAll(cols...), m.table) + where + m.pageTail(limit)
 		rows, err := queryRaw(ctx, d.q(), query, args, len(cols))
 		if err != nil || len(rows) == 0 {
 			return err
