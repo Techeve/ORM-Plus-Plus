@@ -230,10 +230,6 @@ func (g *goldenRun) emit(statements ...string) {
 	}
 }
 
-func (g *goldenRun) emitArgs(statement string, args []any) {
-	g.rec.add(g.d.dial.rebind(statement), args)
-}
-
 // note trennt Abschnitte in der Vorlage.
 func (g *goldenRun) note(text string) { g.rec.line("-- " + text) }
 

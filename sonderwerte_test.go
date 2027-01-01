@@ -613,7 +613,7 @@ func TestSonderwerteUeberstehenExportUndImport(t *testing.T) {
 	var zeilen []*Sonderblatt
 	for _, f := range sonderfaelle() {
 		// Leere Bytes hinter einem Zeiger prüft TestLeereBytesImZeigerUeberstehenExport.
-		if !f.abgelehnt() && exportierbar(f) && !(f.feld == "OptBytes" && f.name == leerImZeiger) {
+		if !f.abgelehnt() && exportierbar(f) && (f.feld != "OptBytes" || f.name != leerImZeiger) {
 			faelle, zeilen = append(faelle, f), append(zeilen, blattMit(f))
 		}
 	}

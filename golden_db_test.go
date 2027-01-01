@@ -43,7 +43,7 @@ func (s *goldenSQL) reply(query string) goldenReply {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, r := range s.replies {
-		if strings.Contains(query, r.match) && !(r.once && r.used) {
+		if strings.Contains(query, r.match) && (!r.once || !r.used) {
 			r.used = true
 			return *r
 		}
@@ -68,13 +68,6 @@ func (s *goldenSQL) line(text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.out.WriteString(text + "\n")
-}
-
-// reset verwirft, was ein Fall nur zur Vorbereitung ausgeführt hat.
-func (s *goldenSQL) reset() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.out.Reset()
 }
 
 // sortRuns ordnet aufeinanderfolgende Blöcke mit diesem Anfang. Die Bibliothek

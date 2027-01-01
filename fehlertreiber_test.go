@@ -150,7 +150,7 @@ func (t stoerTreiber) oeffne(params string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer probe.Close()
+	defer func() { _ = probe.Close() }()
 	return sql.OpenDB(stoerAnschluss{probe.Driver(), t.dsn(params), t.buch}), nil
 }
 
@@ -297,7 +297,7 @@ func TestErsatztreiberStoert(t *testing.T) {
 	buch := &drehbuch{}
 	db, err := stoerTreiber{sqliteDriver{path: t.TempDir() + "/x.db"}, buch}.oeffne("")
 	mussOk(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	_, err = db.Exec(`CREATE TABLE t (x INTEGER)`)
 	mussOk(t, err)
 	for _, nachher := range []bool{false, true} {
@@ -788,7 +788,7 @@ func (c skriptConn) Begin() (driver.Tx, error) {
 	if err, _ := c.s.antworte("BEGIN"); err != nil {
 		return nil, err
 	}
-	return skriptTx{c.s}, nil
+	return skriptTx(c), nil
 }
 
 // CheckNamedValue lässt die Listen je Spalte durch.
