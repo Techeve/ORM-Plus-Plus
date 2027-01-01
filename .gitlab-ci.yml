@@ -13,8 +13,13 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH && $CI_OPEN_MERGE_REQUESTS
       when: never
     - when: always
+  # Ein neuer Push bricht die veraltete Pipeline ab, laufende Auslieferungen
+  # (interruptible: false) laufen dabei zu Ende.
+  auto_cancel:
+    on_new_commit: interruptible
 
 default:
+  interruptible: true
   tags:
     - docker
 
@@ -29,60 +34,69 @@ variables:
   when: never
 
 .go-cache: &go-cache
-  cache:
-    key: go-$CI_COMMIT_REF_SLUG
+  cache: &go-cache-inhalt
+    key: go-test
     paths:
       - .go/pkg/mod/
       - .go-cache/
-    fallback_keys:
-      - go-develop
 
-# Format-Check, Vet und Tests mit Race-Detector und Coverage (SQLite).
+# Nur der test-Job schreibt den Cache, alle anderen lesen ihn.
+.go-cache-lesend: &go-cache-lesend
+  cache:
+    <<: *go-cache-inhalt
+    policy: pull
+
+# Go-Prüfungen laufen in jedem Merge Request und auf develop, aber nur, wenn
+# sich etwas geändert hat, das sie prüfen. main und Tags bekommen ihren Stand
+# aus einem geprüften Merge Request und prüfen nicht noch einmal.
+.go-dateien: &go-dateien
+  - "**/*.go"
+  - "**/testdata/**/*"
+  - go.mod
+  - go.sum
+  - .gitlab-ci.yml
+  - .golangci.yml
+
+.go-regeln: &go-regeln
+  rules:
+    - *skip-on-issue-sync
+    - if: $CI_COMMIT_TAG || $CI_COMMIT_BRANCH == "main"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH
+      changes: *go-dateien
+
+# Format, Vet und die Verhaltenssuite auf SQLite und PostgreSQL. Übersetzt wird
+# nur einmal: Mit Race-Detector dauert das länger als die Tests selbst.
 test:
   stage: test
   image: golang:1.26
-  <<: *go-cache
+  <<: [*go-cache, *go-regeln]
+  services:
+    - name: postgres:17-alpine
+      alias: postgres
+      # Vorgabe sind 100 Verbindungen. Auf Runnern mit 16 Kernen laufen 16 Tests
+      # zugleich und brauchen in der Spitze rund 90. Die Daten sind nach dem Job
+      # weg, auf die Platte warten muss hier niemand.
+      command: ["postgres", "-c", "max_connections=300", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
+  variables:
+    POSTGRES_USER: orm
+    POSTGRES_PASSWORD: orm
+    POSTGRES_DB: orm
+    ORMPP_TEST_DSN: postgres://orm:orm@postgres:5432/orm
   script:
     # Nur getrackte Dateien prüfen — der Go-Cache liegt als .go/ im Projektverzeichnis.
     - FILES=$(git ls-files '*.go'); test -z "$(gofmt -l $FILES)" || { echo "Nicht gofmt-konform:"; gofmt -l $FILES; exit 1; }
     - go vet ./...
-    - go test -race -timeout 25m -coverprofile=coverage.txt -covermode=atomic ./...
+    - go test ./tools/...
+    - go test -race -covermode=atomic -c -o orm.test .
+    - ./orm.test -test.timeout 15m -test.coverprofile=coverage.txt
+    - ORMPP_TEST_BACKEND=postgres ./orm.test -test.timeout 15m
     - go tool cover -func=coverage.txt | tail -n 1
   coverage: '/total:\s+\(statements\)\s+(\d+\.\d+)%/'
   artifacts:
     paths:
       - coverage.txt
     expire_in: 1 week
-  rules:
-    - *skip-on-issue-sync
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
-
-# Identische Verhaltenssuite gegen PostgreSQL (Verhaltensgleichheit, Phase 4).
-test-postgres:
-  stage: test
-  image: golang:1.26
-  <<: *go-cache
-  services:
-    - name: postgres:17-alpine
-      alias: postgres
-      # Vorgabe sind 100. Auf Runnern mit 16 Kernen laufen 16 Tests zugleich
-      # und brauchen in der Spitze rund 90.
-      command: ["postgres", "-c", "max_connections=300"]
-  variables:
-    POSTGRES_USER: orm
-    POSTGRES_PASSWORD: orm
-    POSTGRES_DB: orm
-    ORMPP_TEST_BACKEND: postgres
-    ORMPP_TEST_DSN: postgres://orm:orm@postgres:5432/orm
-  script:
-    - go test -race -timeout 25m ./...
-  rules:
-    - *skip-on-issue-sync
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
 
 # Identische Verhaltenssuite gegen YugabyteDB (YSQL).
 #
@@ -103,7 +117,7 @@ test-yugabyte:
   # Teil soll auch auf dem langsamsten deutlich unter dem Limit bleiben (dort
   # zuletzt knapp 15 Minuten). Waechst die Suite, waechst diese Zahl mit.
   parallel: 32
-  <<: *go-cache
+  <<: *go-cache-lesend
   services:
     - name: yugabytedb/yugabyte:2025.2.9.1-b3
       alias: yugabyte
@@ -137,36 +151,31 @@ test-yugabyte:
   rules:
     - if: $YUGABYTE == "true"
 
-# golangci-lint wird per `go install` mit derselben Go-Version gebaut wie das
-# Projekt (fertige Images hinken der Toolchain hinter); der Modul-Cache macht
-# das nach dem ersten Lauf günstig.
+# Das fertige Image muss mit mindestens der Go-Version aus go.mod gebaut sein.
 lint:
   stage: test
-  image: golang:1.26
-  <<: *go-cache
+  image: golangci/golangci-lint:v2.16-alpine
+  <<: *go-regeln
+  variables:
+    GOLANGCI_LINT_CACHE: $CI_PROJECT_DIR/.lint-cache
+  cache:
+    key: go-lint
+    paths:
+      - .go/pkg/mod/
+      - .go-cache/
+      - .lint-cache/
   script:
-    - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
-    - $GOPATH/bin/golangci-lint run --timeout 5m ./...
-  rules:
-    - *skip-on-issue-sync
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
+    - golangci-lint run --timeout 10m ./...
 
 # Bekannte Schwachstellen in Abhängigkeiten und Go-Version. Schlägt nur an,
 # wenn ORM++ den betroffenen Code auch aufruft.
 govulncheck:
   stage: test
   image: golang:1.26
-  <<: *go-cache
+  <<: [*go-cache-lesend, *go-regeln]
   script:
     - go install golang.org/x/vuln/cmd/govulncheck@latest
     - $GOPATH/bin/govulncheck ./...
-  rules:
-    - *skip-on-issue-sync
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
 
 # Dokumentation: Markdown unter docs/ wird vom zentralen Builder-Image
 # (techeve/docs-builder) gebaut und per SFTP ausgeliefert. Das Repo enthaelt
@@ -209,6 +218,7 @@ docs-deploy:
     - docker
   needs:
     - docs-build
+  interruptible: false
   rules:
     - *skip-on-issue-sync
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -222,7 +232,7 @@ docs-deploy:
 bench:
   stage: test
   image: golang:1.26
-  <<: *go-cache
+  <<: *go-cache-lesend
   services:
     - name: postgres:17-alpine
       alias: postgres
@@ -247,7 +257,7 @@ bench:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       when: manual
       allow_failure: true
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
       allow_failure: true
 
@@ -268,6 +278,7 @@ changelog-check:
 # und ein GitLab-Release mit den Release-Notes des Tags erstellt.
 changelog:
   stage: release
+  interruptible: false
   image:
     name: orhunp/git-cliff:latest
     entrypoint: [""]
@@ -286,7 +297,8 @@ changelog:
 release:
   stage: release
   image: registry.gitlab.com/gitlab-org/release-cli:latest
-  needs: ["changelog", "test", "lint"]
+  interruptible: false
+  needs: ["changelog"]
   script:
     - echo "Erstelle Release $CI_COMMIT_TAG"
   release:
@@ -306,8 +318,9 @@ release:
 # Scope api, masked). Das Lesen oeffentlicher GitHub-Issues braucht kein Token.
 github-issue-sync:
   stage: maintenance
+  interruptible: false
   image: golang:1.26
-  <<: *go-cache
+  <<: *go-cache-lesend
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $GITHUB_ISSUE_SYNC == "true"
     - if: $CI_PIPELINE_SOURCE == "web" && $GITHUB_ISSUE_SYNC == "true"

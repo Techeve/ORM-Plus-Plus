@@ -27,18 +27,19 @@ Im Code wenig: derselbe Treiber, fast dasselbe SQL, rund ein Dutzend Weichen. Im
 
 Der Job startet nur noch mit `YUGABYTE=true`. Eine Pipeline brauchte danach 5 bis 11 Minuten Rechenzeit und unter 5 Minuten Laufzeit.
 
-## Paket 2: Nichts doppelt laufen lassen (offen)
+## Paket 2: Nichts doppelt laufen lassen (zu prüfen)
 
 - `main` und Tags testen nicht erneut: Ihr Inhalt ist mit dem geprüften Merge Request identisch. Der Tag erzeugt nur Changelog und Release.
 - Reine Doku-Änderungen starten keine Go-Tests.
 - Ein Job übersetzt einmal und prüft damit SQLite und PostgreSQL, statt zweimal zu übersetzen.
-- Race-Detector nur mit SQLite. PostgreSQL läuft ohne.
+- Der Race-Detector bleibt auf beiden an: Ohne ihn bräuchte PostgreSQL eine zweite Übersetzung, und die dauert länger als die Tests.
+- Lint nutzt das fertige Image, statt das Werkzeug bei jedem Lauf selbst zu bauen (rund 1,5 Minuten).
 - Ein neuer Push bricht die veraltete Pipeline ab, Release und Doku-Auslieferung ausgenommen.
-- PostgreSQL im Test ohne Plattensicherung (`fsync=off`, Daten im Arbeitsspeicher): gemessen 113 statt 134 Sekunden.
+- PostgreSQL im Test ohne Plattensicherung (`fsync=off`): gemessen 113 statt 134 Sekunden. Daten im Arbeitsspeicher kann ein GitLab-Job nicht anfordern.
 
-Erwartung: rund 20 Minuten je Release statt rund 31.
+Erwartung: rund 20 Minuten je Release statt rund 31. Gemessen wird beim ersten Push.
 
-## Paket 3: Code-Tests mit festen Vorlagen (offen)
+## Paket 3: Code-Tests mit festen Vorlagen (in Arbeit)
 
 Golden-Tests: Der Test erzeugt das SQL und vergleicht es mit einer Datei unter `testdata/`. Kein Server, Millisekunden je Fall. `go test -run Golden -update` schreibt die Dateien neu, im Diff sieht man jede Änderung.
 
@@ -46,7 +47,7 @@ Golden-Tests: Der Test erzeugt das SQL und vergleicht es mit einer Datei unter `
 - Alle Weichen für YugabyteDB sind damit ohne YugabyteDB abgedeckt. **Ändert sich eine YugabyteDB-Vorlage, ist das das Zeichen, den YugabyteDB-Test anzustoßen.**
 - Dazu Vorlagen für Formate, die lange lesbar bleiben müssen: Export, Snapshot, Prüfwert, Ciphertext-Aufbau, Prüfsumme der Modelle.
 
-## Paket 4: Sonderfälle (offen)
+## Paket 4: Sonderfälle (in Arbeit)
 
 - **Gemeinsame Liste ungewöhnlicher Werte** für jeden Feldtyp: leer, NULL, Grenzwerte, NaN, sehr lange Texte, Umlaute, Emoji, NUL-Byte, kaputtes UTF-8, Anführungszeichen in Namen, Jahr 0 und 9999, Zeitzonen, tiefes JSON. Jeder Weg (Schreiben, Lesen, Abfragen, Export, Verschlüsseln) läuft über dieselbe Liste.
 - **Fuzz-Tests** von Go für alles, was Text zerlegt: Import, JSON-Zahlen, SQLite-Schema beim Lockern, Ereignistypen, Muster von `OnEvent`, Namenskürzung. Im Standardlauf nur die gespeicherten Fälle, das lange Suchen von Hand.
@@ -59,7 +60,7 @@ Golden-Tests: Der Test erzeugt das SQL und vergleicht es mit einer Datei unter `
 - **Alles auf PostgreSQL** läuft einmal je Release, im Merge Request nach `main`.
 - Ersetzt ein Golden-Test einen Praxistest vollständig, fällt der Praxistest weg. Vorher belegen: Den Fehler einbauen, der Ersatz muss ihn finden.
 
-## Paket 6: YugabyteDB als eigener Test (offen)
+## Paket 6: YugabyteDB als eigener Test (in Arbeit)
 
 Ein Skript startet eigene Container, verteilt die Tests, sammelt die Ergebnisse und räumt auf.
 
