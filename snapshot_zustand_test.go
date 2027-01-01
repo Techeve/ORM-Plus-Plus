@@ -2,6 +2,7 @@ package orm
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"sync"
@@ -91,5 +92,59 @@ func TestSnapshotNenntVerloreneFelder(t *testing.T) {
 	got := unsavedState(&model{goType: reflect.TypeFor[lueckig]()})
 	if want := []string{"Liste.geheim", "Karte.Zahl", "eigen"}; !slices.Equal(got, want) {
 		t.Errorf("verlorene Felder %q, erwartet %q", got, want)
+	}
+}
+
+// Hinter einem Interface liest JSON einen anderen Typ zurück, als Apply gesetzt hat.
+
+type Pegel struct {
+	Aggregate
+	Wert any `orm:"json"`
+}
+
+type PegelGemessen struct{ Zahl int64 }
+
+func (m *Pegel) Apply(e Event) error {
+	m.Wert = e.Payload.(PegelGemessen).Zahl
+	return nil
+}
+
+type mitSchnittstellen struct {
+	Aggregate
+	Wert  any
+	Karte map[string]any
+	Liste []fmt.Stringer
+	Innen struct{ Fehler error }
+}
+
+func TestSnapshotOhneStandFuerInterfaceFelder(t *testing.T) {
+	t.Parallel()
+	got := unsavedState(&model{goType: reflect.TypeFor[mitSchnittstellen]()})
+	if want := []string{"Wert", "Karte", "Liste", "Innen.Fehler"}; !slices.Equal(got, want) {
+		t.Errorf("verlorene Felder %q, erwartet %q", got, want)
+	}
+
+	db := mussStarten(t, newTestStore(t), func(db *DB) {
+		Register[Pegel](db, EventSourced(), SnapshotEvery(1), Events(E[PegelGemessen]("pegel.gemessen")))
+	})
+	m := New[Pegel](db)
+	_, err := m.Append(einzelTenant, PegelGemessen{Zahl: 9007199254740993})
+	mussOk(t, err)
+	mussOk(t, db.maybeSnapshot(einzelTenant, modelVon[Pegel](db), ""))
+	var staende int
+	mussOk(t, db.q().QueryRowContext(einzelTenant, `SELECT COUNT(*) FROM pegel_snapshots`).Scan(&staende))
+	if staende != 0 {
+		t.Errorf("%d Snapshots angelegt", staende)
+	}
+	// Ein Stand einer älteren Instanz zählt nicht.
+	_, err = db.q().ExecContext(einzelTenant, `INSERT INTO pegel_snapshots
+		(aggregate_id, aggregate_seq, geo, taken_at, state, tenant_id) VALUES (?, 1, 'local', ?, ?, ?)
+		ON CONFLICT DO NOTHING`,
+		m.ID().String(), nowUTC().Format(timeFormat), []byte(`{"Wert":9007199254740993}`), SingleTenant.String())
+	mussOk(t, err)
+	geladen, err := Load[Pegel](einzelTenant, db, m.ID())
+	mussOk(t, err)
+	if geladen.Wert != int64(9007199254740993) {
+		t.Errorf("Wert %T %v", geladen.Wert, geladen.Wert)
 	}
 }
