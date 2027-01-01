@@ -36,6 +36,7 @@ func (o onDelete) sql() string {
 
 // field ist der kompilierte Plan für ein persistiertes Struct-Feld.
 type field struct {
+	model    string // Name des Models, für Fehlermeldungen
 	name     string // Go-Feldname
 	column   string // Spaltenname
 	index    []int  // reflect-Indexpfad
@@ -266,6 +267,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		if f.json {
 			r.checkJSONSecrets(m, sf)
 		}
+		f.model = m.name
 		m.fields = append(m.fields, f)
 		if f.pk {
 			if m.pk != nil {

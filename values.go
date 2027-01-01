@@ -303,22 +303,33 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if !ok {
 			return fmt.Errorf("orm: Spalte %s: %T statt Integer", f.column, raw)
 		}
+		if target.OverflowInt(n) {
+			return f.tooWide(target.Type())
+		}
 		target.SetInt(n)
 	case dUint:
 		n, ok := rawInt(raw)
 		if !ok {
 			return fmt.Errorf("orm: Spalte %s: %T statt Integer", f.column, raw)
 		}
+		if n < 0 || target.OverflowUint(uint64(n)) {
+			return f.tooWide(target.Type())
+		}
 		target.SetUint(uint64(n))
 	case dFloat:
+		var x float64
 		switch v := raw.(type) {
 		case float64:
-			target.SetFloat(v)
+			x = v
 		case int64:
-			target.SetFloat(float64(v))
+			x = float64(v)
 		default:
 			return fmt.Errorf("orm: Spalte %s: %T statt Float", f.column, raw)
 		}
+		if target.OverflowFloat(x) {
+			return f.tooWide(target.Type())
+		}
+		target.SetFloat(x)
 	case dBytes:
 		b, ok := raw.([]byte)
 		if !ok {
@@ -329,6 +340,11 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		return fmt.Errorf("orm: Spalte %s: nicht unterstützter Zieltyp %s", f.column, target.Type())
 	}
 	return nil
+}
+
+// tooWide: Gekürzt gelesen stünde ein anderer Wert im Objekt als in der Zeile.
+func (f *field) tooWide(t reflect.Type) error {
+	return fmt.Errorf("%w: %s.%s: der gespeicherte Wert passt nicht in %s", ErrInvalidValue, f.model, f.column, t)
 }
 
 func rawString(raw any) (string, bool) {
