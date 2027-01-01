@@ -542,7 +542,7 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
-		if err := checkJSON("Event "+decl.name, data, v.Type()); err != nil {
+		if err := checkJSON("Event "+decl.name, data, v); err != nil {
 			return nil, err
 		}
 		if hasBigNumber(string(data)) {

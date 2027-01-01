@@ -124,7 +124,6 @@ func sonderfaelle() []sonderfall {
 		zeitFaelle(), idFaelle(), jsonFaelle())
 }
 
-// textFaelle: Ungültiges UTF-8 in json-Feldern steht in TestJsonFelderLehnenUngueltigesUTF8Ab.
 func textFaelle() (out []sonderfall) {
 	for _, s := range sonderTexte() {
 		text := s.text
@@ -134,11 +133,10 @@ func textFaelle() (out []sonderfall) {
 		for feld, wert := range map[string]any{"Geheim": text, "OptGeheim": &text, "Suche": text} {
 			out = append(out, ja(s.name, feld, wert))
 		}
-		if s.binaer && strings.ContainsRune(text, 0) {
+		if s.binaer {
 			out = append(out, nein(s.name, "Liste", []string{text}), nein(s.name, "Karte", map[string]string{text: "x"}),
 				nein(s.name, "Frei", text))
-		}
-		if !s.binaer {
+		} else {
 			out = append(out, ja(s.name, "Liste", []string{text}), ja(s.name, "Karte", map[string]string{text: text}),
 				ja(s.name, "Frei", text))
 		}
@@ -284,7 +282,7 @@ func jsonFaelle() []sonderfall {
 		ja("leere Liste", "Frei", []any{}), ja("leeres Objekt", "Frei", map[string]any{}),
 		ja("Zeichen im Schlüssel", "Frei", map[string]any{`a"b'c\`: "x", "": nil, "🙂.$": 1.5}),
 		ja("nil", "Roh", json.RawMessage(nil)), ja("null", "Roh", raw("null")), ja("Leerraum", "Roh", raw("[ 1 , 2 ]")),
-		ja("HTML-Zeichen", "Roh", raw(`"<ü&>"`)), ja("Tiefe 1000", "Roh", tief),
+		ja("HTML-Zeichen", "Roh", raw(`"<ü&>"`)), ja("Ersatzzeichen", "Roh", raw(`"\ufffd"`)), ja("Tiefe 1000", "Roh", tief),
 		nein("Tiefe 1001", "Roh", zuTief), nein("NUL", "Roh", raw(`"\u0000"`)),
 		nein("doppelter Schlüssel", "Roh", raw(`{"a":1,"a":2}`)), nein("Zahl 1e400", "Frei", json.Number("1e400")),
 		unkodierbar("NaN", "Frei", math.NaN()), unkodierbar("Inf", "Form", Sonderform{Tief: math.Inf(1)}),
@@ -665,13 +663,13 @@ func ereignisFaelle() (out []ereignisFall) {
 	felder := map[string]string{"Text": "Inhalt", "Zeit": "Am", "Float64": "Wert", "Liste": "Extra"}
 	for _, f := range sonderfaelle() {
 		feld, ok := felder[f.feld]
-		// Ungültiges UTF-8 im Payload prüft TestJsonFelderLehnenUngueltigesUTF8Ab,
-		// Zonen mit Sekunden TestZeitMitSekundenZoneImPayload.
-		if text, istText := f.wert.(string); !ok || istText && !utf8Gueltig(text) || zoneMitSekunden(f.wert) {
+		if !ok {
 			continue
 		}
 		e := ereignisFall{sonderfall: f}
 		e.feld = feld
+		// In einer Spalte steht die Zeit in UTC, im Payload mit ihrer Zone.
+		e.nein = e.nein || zoneMitSekunden(f.wert)
 		reflect.ValueOf(&e.payload).Elem().FieldByName(feld).Set(reflect.ValueOf(f.wert))
 		// Jahre und Gleitwerte, die JSON nicht schreibt, scheitern schon beim Kodieren.
 		if _, err := json.Marshal(e.payload); err != nil {
@@ -786,7 +784,6 @@ func TestSonderwerteImTenantNamen(t *testing.T) {
 // --- Offene Punkte ---
 
 func TestJsonFelderLehnenUngueltigesUTF8Ab(t *testing.T) {
-	t.Skip("offen: ungültiges UTF-8 in json-Feldern und Payloads soll ErrInvalidValue ergeben")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	for name, b := range map[string]*Sonderblatt{
@@ -853,20 +850,106 @@ func TestLeereBytesImZeigerUeberstehenExport(t *testing.T) {
 	}
 }
 
-func TestZeitMitSekundenZoneImPayload(t *testing.T) {
-	t.Skip("offen: Zeitpunkte in Payloads sollen auch in Zonen mit Sekunden erhalten bleiben")
+// JSON schreibt Zonen nur auf Minuten genau, der Zeitpunkt verschöbe sich.
+func TestZeitMitSekundenZoneInJsonWirdAbgelehnt(t *testing.T) {
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	at := time.Date(1890, 6, 1, 12, 0, 0, 0, time.FixedZone("z", 53*60+28))
-	a := New[Sonderakte](db)
-	_, err := a.Append(ctx, Vermerkt{Am: at})
-	if errors.Is(err, ErrInvalidValue) {
-		return
+	for name, b := range map[string]*Sonderblatt{
+		"freies Feld":     {Frei: at},
+		"Zeiger":          {Frei: &at},
+		"tief im Gebilde": {Form: Sonderform{Tief: []any{map[string]any{"am": at}}}},
+	} {
+		if err := Repo[Sonderblatt](db).Insert(ctx, b); !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("%s: %v, erwartet ErrInvalidValue", name, err)
+		}
 	}
-	mussOk(t, err)
-	got, err := Load[Sonderakte](ctx, db, a.ID())
-	if err != nil || !got.Am.Equal(at) {
-		t.Errorf("Load: %v, erwartet %v (%v)", got.Am, at, err)
+	if _, err := New[Sonderakte](db).Append(ctx, Vermerkt{Am: at}); !errors.Is(err, ErrInvalidValue) {
+		t.Errorf("Payload: %v, erwartet ErrInvalidValue", err)
+	}
+	if _, err := New[Sonderakte](db).Append(ctx, Vermerkt{Am: at.UTC()}); err != nil {
+		t.Errorf("Payload in UTC: %v", err)
+	}
+}
+
+// UpdateSet liest JSON-Text und Werte anderen Typs in den Typ des Felds, beides
+// ersetzte dabei ungültige Bytes.
+func TestUpdateSetLehntUngueltigesUTF8Ab(t *testing.T) {
+	t.Parallel()
+	db, _, ctx := sonderDB(t)
+	b := &Sonderblatt{Liste: []string{"bleibt"}}
+	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, b))
+	for name, wert := range map[string]any{
+		"Text":          "[\"a\xffb\"]",
+		"Bytes":         []byte("[\"a\xffb\"]"),
+		"anderer Typ":   []any{"a\xffb"},
+		"Feldtyp":       []string{"a\xffb"},
+		"Zeiger darauf": &[]string{"a\xffb"},
+	} {
+		_, err := Query[Sonderblatt](db, ctx).Where(Eq("ID", b.ID)).UpdateSet(Set("Liste", wert))
+		if !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("%s: %v, erwartet ErrInvalidValue", name, err)
+		}
+	}
+	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); !reflect.DeepEqual(got.Liste, b.Liste) {
+		t.Errorf("gelesen %q", got.Liste)
+	}
+}
+
+type selbstGeschrieben struct {
+	Am    time.Time
+	innen string
+}
+
+func (s selbstGeschrieben) MarshalJSON() ([]byte, error) { return []byte(`"\ufffd"`), nil }
+
+type nurAlsZeiger struct{ Text string }
+
+func (*nurAlsZeiger) MarshalJSON() ([]byte, error) { return []byte(`"\ufffd"`), nil }
+
+type alsText struct{ text string }
+
+func (a alsText) MarshalText() ([]byte, error) { return []byte(a.text), nil }
+
+type verdeckt struct{ Innen string }
+
+// Geprüft wird nur, was encoding/json selbst aus dem Wert schreibt.
+func TestJsonVerlustWirdNurImGeschriebenenGesucht(t *testing.T) {
+	t.Parallel()
+	const schlecht = "a\xffb"
+	at := time.Date(1890, 6, 1, 12, 0, 0, 0, time.FixedZone("z", 53*60+28))
+	for name, fall := range map[string]struct {
+		wert    any
+		verlust bool
+	}{
+		"echtes Ersatzzeichen": {"a\ufffdb", false},
+		"nicht exportiert":     {struct{ a, B string }{a: schlecht}, false},
+		"ausgenommen": {struct {
+			A string `json:"-"`
+		}{schlecht}, false},
+		"Feld namens Strich": {struct {
+			A string `json:"-,"`
+		}{schlecht}, true},
+		"eingebettet":            {struct{ verdeckt }{verdeckt{schlecht}}, true},
+		"eingebetteter Zeiger":   {struct{ *verdeckt }{&verdeckt{schlecht}}, true},
+		"eigene Form":            {selbstGeschrieben{Am: at, innen: schlecht}, false},
+		"Zeiger auf eigene Form": {&selbstGeschrieben{Am: at}, false},
+		"Methode am Zeiger":      {&nurAlsZeiger{schlecht}, false},
+		"Methode nicht genutzt":  {nurAlsZeiger{schlecht}, true},
+		"Methode am Element":     {[]nurAlsZeiger{{schlecht}}, false},
+		"Textform":               {alsText{schlecht}, false},
+		"Bytes":                  {[]byte(schlecht), false},
+		"Feld von Feldern":       {[2]string{"a", schlecht}, true},
+		"Schlüssel mit Textform": {map[alsText]int{{"a"}: 1}, false},
+		"Textschlüssel":          {map[Farbton]int{schlecht: 1}, true},
+		"Zeit":                   {at, true},
+		"Zeit hinter Zeiger":     {&at, true},
+		"leerer Zeiger":          {(*time.Time)(nil), false},
+		"nichts":                 {nil, false},
+	} {
+		if got := alteredByJSON(reflect.ValueOf(fall.wert)); (got != "") != fall.verlust {
+			t.Errorf("%s: %q, erwartet Verlust %v", name, got, fall.verlust)
+		}
 	}
 }
 

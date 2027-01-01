@@ -945,13 +945,23 @@ func decodeJSONValue(t reflect.Type, v reflect.Value) (reflect.Value, error) {
 
 // jsonText: Zeichenketten und Bytes sind schon JSON-Text, alles andere wird dazu.
 func jsonText(v reflect.Value) ([]byte, error) {
+	var text []byte
 	switch {
 	case v.Kind() == reflect.String:
-		return []byte(v.String()), nil
+		text = []byte(v.String())
 	case v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
-		return v.Bytes(), nil
+		text = v.Bytes()
+	default:
+		data, err := json.Marshal(v.Interface())
+		if err != nil {
+			return nil, err
+		}
+		return data, checkUnaltered("Wert", data, v)
 	}
-	return json.Marshal(v.Interface())
+	if !utf8.Valid(text) { // json.Valid lässt das durch, beim Dekodieren würde es ersetzt
+		return nil, errors.New(invalidText)
+	}
+	return text, nil
 }
 
 // assignedValue prüft den Wert gegen das Feld und wandelt ihn auf dessen Typ;
