@@ -1085,7 +1085,7 @@ func TestJsonVerlustWirdNurImGeschriebenenGesucht(t *testing.T) {
 			A string `json:"-"`
 		}{schlecht}, false},
 		"Feld namens Strich": {struct {
-			A string `json:"-,"`
+			A string `json:"-,"` //nolint:staticcheck // das Feld heißt wirklich "-"
 		}{schlecht}, true},
 		"eingebettet":            {struct{ verdeckt }{verdeckt{schlecht}}, true},
 		"eingebetteter Zeiger":   {struct{ *verdeckt }{&verdeckt{schlecht}}, true},
