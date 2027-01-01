@@ -128,6 +128,8 @@ type model struct {
 	lookups       []*field
 	updateLookups []*field
 
+	selfRefs []*field // Verweise auf das eigene Model
+
 	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
 	forms   formState
 	// engineRefs: Löschen braucht Regeln, die kein Fremdschlüssel durchsetzt.
@@ -638,8 +640,11 @@ func (m *model) buildSQL() {
 	for i, f := range m.fields {
 		cols[i] = f.column
 	}
-	m.lookups, m.updateLookups = nil, nil
+	m.lookups, m.updateLookups, m.selfRefs = nil, nil, nil
 	for _, f := range m.fields {
+		if f.ref == m {
+			m.selfRefs = append(m.selfRefs, f)
+		}
 		if f.lookup {
 			m.lookups = append(m.lookups, f)
 			if !f.pk && !f.immutable {

@@ -194,6 +194,10 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 	if err != nil {
 		return err
 	}
+	entities, err = r.parentsFirst(entities)
+	if err != nil {
+		return fmt.Errorf("orm: InsertMany nach 0 Zeilen: %w", err)
+	}
 	done := 0
 	for chunk := range slices.Chunk(entities, bo.chunk) {
 		err := allOrNothing(ctx, r.h, func(h Handle) error {
@@ -211,6 +215,90 @@ func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOp
 		done += len(chunk)
 	}
 	return nil
+}
+
+// parentsFirst stellt jede Zeile hinter die Zeilen des Aufrufs, auf die sie im
+// eigenen Model zeigt; sonst bleibt die Reihenfolge. Das Slice bleibt unberührt.
+func (r *repo[T]) parentsFirst(entities []*T) ([]*T, error) {
+	if len(r.m.selfRefs) == 0 {
+		return entities, nil
+	}
+	order, cycle := parentOrder(r.parentsOf(entities))
+	if cycle >= 0 {
+		return nil, fmt.Errorf("%w: %s: Verweise im Kreis bei entities[%d]", ErrInvalidReference, r.m.name, cycle)
+	}
+	out := make([]*T, len(order))
+	for i, at := range order {
+		out[i] = entities[at]
+	}
+	return out, nil
+}
+
+// parentsOf nennt je Zeile die Zeilen des Aufrufs, auf die sie zeigt.
+func (r *repo[T]) parentsOf(entities []*T) [][]int {
+	byID, byAddr := map[ID]int{}, map[*ID]int{}
+	for i, e := range entities {
+		pk := reflect.ValueOf(e).Elem().FieldByIndex(r.m.pk.index)
+		byAddr[pk.Addr().Interface().(*ID)] = i
+		if id := pk.Interface().(ID); !id.IsZero() {
+			byID[id] = i
+		}
+	}
+	parents := make([][]int, len(entities))
+	for i, e := range entities {
+		rv := reflect.ValueOf(e).Elem()
+		for _, f := range r.m.selfRefs {
+			if at, ok := referencedRow(rv.FieldByIndex(f.index), byID, byAddr); ok {
+				parents[i] = append(parents[i], at)
+			}
+		}
+	}
+	return parents
+}
+
+// referencedRow findet die gemeinte Zeile über den Zeiger auf ihre ID, die noch
+// leer sein darf, sonst über den Wert.
+func referencedRow(ref reflect.Value, byID map[ID]int, byAddr map[*ID]int) (int, bool) {
+	if ref.Kind() == reflect.Pointer {
+		if ref.IsNil() {
+			return 0, false
+		}
+		ref = ref.Elem()
+		if at, ok := byAddr[ref.Addr().Interface().(*ID)]; ok {
+			return at, true
+		}
+	}
+	at, ok := byID[ref.Interface().(ID)]
+	return at, ok
+}
+
+// parentOrder sortiert topologisch und stabil; cycle ist eine Zeile in einem Kreis, sonst -1.
+// Ohne Rekursion, weil eine Kette so lang wie der ganze Aufruf sein kann.
+func parentOrder(parents [][]int) (order []int, cycle int) {
+	const waiting, placed = 1, 2
+	state := make([]byte, len(parents))
+	order = make([]int, 0, len(parents))
+	var path []int
+	for start := range parents {
+		if state[start] != placed {
+			path = append(path, start)
+		}
+		for len(path) > 0 {
+			at := path[len(path)-1]
+			state[at] = waiting
+			next := slices.IndexFunc(parents[at], func(p int) bool { return state[p] != placed })
+			if next < 0 {
+				state[at], order, path = placed, append(order, at), path[:len(path)-1]
+				continue
+			}
+			parent := parents[at][next]
+			if state[parent] == waiting {
+				return nil, parent
+			}
+			path = append(path, parent)
+		}
+	}
+	return order, -1
 }
 
 func (r *repo[T]) insertBatch(ctx context.Context, entities []*T, tenant ID, geo string) error {
