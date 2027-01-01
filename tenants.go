@@ -60,6 +60,7 @@ type TenantRegistry struct {
 	unknown, inactive tokenBucket // Budget fürs Nachschlagen unbekannter und inaktiver Tenants
 
 	refreshAfter, maxAge time.Duration // Vorgaben, in Tests verkürzt
+	recheck              time.Duration // Vorgabe tenantRecheck, in Tests verkürzt
 	lookups              atomic.Int64  // Einzelabfragen (Tests, Betriebssicht)
 	afterRead            func()        // Testhaken: nach jedem Lesen aus dem Register
 }
@@ -69,7 +70,7 @@ func newTenantRegistry(d *DB) *TenantRegistry {
 		d: d, cache: map[ID]string{}, changed: map[ID]uint64{},
 		lookupSem: make(chan struct{}, 1),
 		unknown:   newTokenBucket(), inactive: newTokenBucket(),
-		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge,
+		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge, recheck: tenantRecheck,
 	}
 }
 
@@ -313,14 +314,14 @@ func (t *TenantRegistry) remember(tenant ID, status string, since uint64) string
 func (t *TenantRegistry) knownAbsent(tenant ID) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return time.Since(t.absent[tenant]) < tenantRecheck
+	return time.Since(t.absent[tenant]) < t.recheck
 }
 
 // recentStatus antwortet ohne Einzelabfrage, aber nie aus einem älteren Stand
 // als tenantRecheck: Eine Flut fremder IDs sperrt so keinen neuen Tenant aus.
 func (t *TenantRegistry) recentStatus(ctx context.Context, tenant ID) (string, error) {
-	if _, age := t.cached(tenant); age > tenantRecheck {
-		if err := t.loadSince(ctx, time.Now().Add(-tenantRecheck)); err != nil {
+	if _, age := t.cached(tenant); age > t.recheck {
+		if err := t.loadSince(ctx, time.Now().Add(-t.recheck)); err != nil {
 			return "", fmt.Errorf("orm: Tenant-Register nicht ladbar: %w", err)
 		}
 	}

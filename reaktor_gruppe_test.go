@@ -89,11 +89,11 @@ func TestReaktorSchreibtVorEinemHaengendenEventFest(t *testing.T) {
 	t.Parallel()
 	db, w := ticketsMitReaktor(t, 6, func(_ context.Context, ce CloudEvent, _ Tx) error {
 		if ce.AggregateSeq == 4 {
-			time.Sleep(900 * time.Millisecond)
+			time.Sleep(500 * time.Millisecond)
 		}
 		return nil
 	})
-	db.regionTimeout, db.regionPause, w.regionPause = 700*time.Millisecond, 0, 0
+	db.regionTimeout, db.regionPause, w.regionPause = 450*time.Millisecond, 0, 0
 	bg := context.Background()
 	for range 3 {
 		_ = w.processReactor(bg, db.reactors[0])
