@@ -39,36 +39,50 @@ Der Job startet nur noch mit `YUGABYTE=true`. Eine Pipeline brauchte danach 5 bi
 
 Erwartung: rund 20 Minuten je Release statt rund 31. Gemessen wird beim ersten Push.
 
-## Paket 3: Code-Tests mit festen Vorlagen (in Arbeit)
+## Paket 3: Code-Tests mit festen Vorlagen (zu prüfen)
 
 Golden-Tests: Der Test erzeugt das SQL und vergleicht es mit einer Datei unter `testdata/`. Kein Server, Millisekunden je Fall. `go test -run Golden -update` schreibt die Dateien neu, im Diff sieht man jede Änderung.
 
 - Für SQLite, PostgreSQL und YugabyteDB: Tabellen, Partitionen, Indizes, Lockern, Umbau, Trigger, Abfragen, Upsert, Append, Nachlauf.
 - Alle Weichen für YugabyteDB sind damit ohne YugabyteDB abgedeckt. **Ändert sich eine YugabyteDB-Vorlage, ist das das Zeichen, den YugabyteDB-Test anzustoßen.**
+- 66 SQL-Fälle und 12 Formate, zusammen 0,2 Sekunden. Zwölf absichtlich eingebaute Fehler haben sie alle gefunden.
 - Dazu Vorlagen für Formate, die lange lesbar bleiben müssen: Export, Snapshot, Prüfwert, Ciphertext-Aufbau, Prüfsumme der Modelle.
 
-## Paket 4: Sonderfälle (in Arbeit)
+## Paket 4: Sonderfälle (zu prüfen)
 
 - **Gemeinsame Liste ungewöhnlicher Werte** für jeden Feldtyp: leer, NULL, Grenzwerte, NaN, sehr lange Texte, Umlaute, Emoji, NUL-Byte, kaputtes UTF-8, Anführungszeichen in Namen, Jahr 0 und 9999, Zeitzonen, tiefes JSON. Jeder Weg (Schreiben, Lesen, Abfragen, Export, Verschlüsseln) läuft über dieselbe Liste.
 - **Fuzz-Tests** von Go für alles, was Text zerlegt: Import, JSON-Zahlen, SQLite-Schema beim Lockern, Ereignistypen, Muster von `OnEvent`, Namenskürzung. Im Standardlauf nur die gespeicherten Fälle, das lange Suchen von Hand.
 - **Nachgestellte Datenbankfehler:** Ein Ersatztreiber liefert auf Ansage Schreibkonflikt, verzögerte Schemaänderung, Verbindungsabbruch oder Zeitüberschreitung, und zwar bei jeder einzelnen Anweisung eines Ablaufs. So prüfen wir das Verhalten bei YugabyteDB-Fehlern ohne YugabyteDB.
 
-## Paket 5: Praxistests verkleinern (offen)
+Die Tests haben acht Fehler in der Bibliothek gefunden, alle sind in diesem Zug behoben. Für Anwendungen ändert sich:
 
-- **Langsame Tests kürzen:** Mengen und Fristen über vorhandene Stellgrößen senken (Stapelgröße, Byte-Grenzen, Fristen). Kein Test über 2 Sekunden auf SQLite. Zuerst die 22 langsamsten.
-- **PostgreSQL gezielt:** Dort laufen im Standard nur Tests, bei denen PostgreSQL sich anders verhält: Schemaänderungen, Sperren, Partitionen, Nebenläufigkeit, Katalog, Fehlermeldungen. Die Auswahl steht im Test selbst. Schätzung: 250 von 740.
-- **Alles auf PostgreSQL** läuft einmal je Release, im Merge Request nach `main`.
-- Ersetzt ein Golden-Test einen Praxistest vollständig, fällt der Praxistest weg. Vorher belegen: Den Fehler einbauen, der Ersatz muss ihn finden.
+- JSON-Felder und Payloads mit ungültigem UTF-8 oder mit Zeiten in Zonen mit Sekunden enden mit `ErrInvalidValue`, statt still verändert gespeichert zu werden.
+- `Eq`, `Ne` und `In` mit leerer Zeit, leerer ID oder `nil`-Bytes treffen in Zeigerfeldern die als `NULL` gespeicherten Zeilen.
+- `-0.0` wird überall als `0.0` gespeichert.
 
-## Paket 6: YugabyteDB als eigener Test (in Arbeit)
+## Paket 5: Praxistests verkleinern (zu prüfen)
 
-Ein Skript startet eigene Container, verteilt die Tests, sammelt die Ergebnisse und räumt auf.
+- **Langsame Tests gekürzt:** 28 Tests arbeiten mit kleineren Stapeln und kürzeren Fristen. Die Grenzen sind dafür je `DB` einstellbar, aber nur innerhalb des Pakets; die Vorgaben sind unverändert. Jeder gekürzte Test findet einen absichtlich eingebauten Fehler weiterhin.
+- **PostgreSQL bleibt vollständig.** Geplant war eine Auswahl von rund 250 Tests. Gemessen dauert die ganze Suite dort nur noch 91 Sekunden, eine Auswahl sparte also rund eine Minute und ließe Prüfungen weg.
+- **Kein Praxistest entfällt** zugunsten eines Golden-Tests: Bei diesen Laufzeiten lohnt es nicht.
 
-- **Kernauswahl:** Schemaänderungen, Umbau, Append, Import, Index-Abgleich und Regionen, rund 100 Tests.
+Gemessen am 02.01.2027 mit Race-Detector, 8 Kerne, Linux, mit allen neuen Tests:
+
+| Schritt | Dauer |
+|---|---|
+| Übersetzen ohne Cache | 118 s |
+| SQLite, ganze Suite | 77 s |
+| PostgreSQL, ganze Suite | 91 s |
+
+## Paket 6: YugabyteDB als eigener Test (zu prüfen)
+
+`scripts/yugabyte-test.sh` startet eigene Container, verteilt die Tests, sammelt die Ergebnisse und räumt auf.
+
+- **Kernauswahl:** Schemaänderungen, Umbau, Append, Import, Index-Abgleich und Regionen, 107 Tests. Die Liste steht in `kern_test.go`. Gemessen am 02.01.2027 auf dem ai-server mit vier Containern: 15 Minuten, 103 bestanden, 4 übersprungen.
 - **Voll:** alle Tests, mit vier Containern auf dem ai-server zuletzt knapp 50 Minuten.
 - **Wann:** voll vor jeder größeren Version und vor einem Einsatz auf YugabyteDB; Kernauswahl, wenn sich eine YugabyteDB-Vorlage ändert oder eine neue YugabyteDB-Version kommt.
 - **Ort:** ai-server in Docker, nicht auf den Runnern. Vor großen Versionen zusätzlich die Kernauswahl auf dem Verbund aus fünf Knoten im Labor.
-- Danach entfällt der Job in der CI ganz.
+- Der Job in der CI ist entfernt.
 
 ## Reihenfolge
 
