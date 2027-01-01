@@ -297,7 +297,7 @@ type snapshotUnmarshaler interface{ SnapshotUnmarshal([]byte) error }
 // ältere Instanzen übergehen ihn beim Lesen.
 const snapshotHidden = "$ormpp_hidden"
 
-var errSnapshotIncomplete = errors.New(`orm: Snapshot ohne die Felder mit json:"-"`)
+var errSnapshotIncomplete = errors.New("orm: Snapshot passt nicht zum Model")
 
 // unseenByJSON sind die Felder, die der Standard-Snapshot gesondert trägt.
 func unseenByJSON(m *model, self any) []*field {
@@ -320,6 +320,9 @@ func restoreSnapshot(m *model, self any, state []byte) error {
 		return su.SnapshotUnmarshal(state)
 	}
 	fields := unseenByJSON(m, self)
+	if !m.fitsSnapshot(self, state) {
+		return errSnapshotIncomplete
+	}
 	var extra struct {
 		Hidden map[string]json.RawMessage `json:"$ormpp_hidden"`
 	}
@@ -349,6 +352,15 @@ func marshalSnapshot(m *model, self any) ([]byte, error) {
 	if sm, ok := self.(snapshotMarshaler); ok {
 		return sm.SnapshotMarshal()
 	}
+	state, err := marshalState(m, self)
+	if err != nil {
+		return nil, err
+	}
+	return markForm(m.formMark(self), state), nil
+}
+
+// marshalState ist der Zustand als JSON, Felder mit json:"-" im Zusatz.
+func marshalState(m *model, self any) ([]byte, error) {
 	state, err := json.Marshal(self)
 	fields := unseenByJSON(m, self)
 	if err != nil || len(fields) == 0 {

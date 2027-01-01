@@ -54,7 +54,7 @@ func (c *importCheck) finish(ctx context.Context, s *exportStream) error {
 	if err := c.checkSelfLinks(ctx); err != nil {
 		return err
 	}
-	return c.j.checkEventIDs(ctx, s.eventIDs)
+	return c.j.checkEventIDs(ctx, c.j.t.d.qr(), s.eventIDs, "")
 }
 
 func (c *importCheck) batch(ctx context.Context, p *pending) error {

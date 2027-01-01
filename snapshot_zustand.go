@@ -11,7 +11,8 @@ import (
 )
 
 // Der Standard-Snapshot ist JSON: Was JSON nicht schreibt, ginge beim Laden
-// verloren. Solche Modelle falten immer aus den Events.
+// verloren, und hinter einem Interface läse es einen anderen Typ zurück.
+// Solche Modelle falten immer aus den Events.
 
 // snapshots sagt, ob für das Model Snapshots genutzt und angelegt werden.
 func (m *model) snapshots() bool {
@@ -22,7 +23,7 @@ func (m *model) snapshots() bool {
 		lost := unsavedState(m)
 		if m.es.lossy = len(lost) > 0; m.es.lossy {
 			slog.Warn("orm: keine Snapshots, der Standard-Snapshot verliert Felder des Zustands — "+
-				"Felder exportieren oder SnapshotMarshal und SnapshotUnmarshal implementieren",
+				"Felder exportieren und fest typisieren oder SnapshotMarshal und SnapshotUnmarshal implementieren",
 				"model", m.name, "felder", strings.Join(lost, ", "))
 		}
 	})
@@ -30,7 +31,7 @@ func (m *model) snapshots() bool {
 }
 
 // unsavedState nennt die Felder, die der Standard-Snapshot nicht trägt: nicht
-// exportierte und solche mit json:"-", die ORM++ nicht gesondert sichert.
+// exportierte, solche mit json:"-", die ORM++ nicht gesondert sichert, und Interfaces.
 func unsavedState(m *model) []string {
 	ptr := reflect.PointerTo(m.goType)
 	ownFormat := ptr.Implements(reflect.TypeFor[snapshotMarshaler]()) &&
@@ -64,6 +65,8 @@ type stateWalk struct {
 func (w *stateWalk) value(t reflect.Type, path string) {
 	switch {
 	case writesItself(t):
+	case t.Kind() == reflect.Interface:
+		w.lost = append(w.lost, path)
 	case t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map:
 		w.value(t.Elem(), path)
 	case t.Kind() == reflect.Struct && !w.seen[t]:
