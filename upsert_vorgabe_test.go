@@ -107,3 +107,53 @@ func TestUpsertVorgabenNachAbbruch(t *testing.T) {
 		}
 	})
 }
+
+type Stempel struct {
+	ID       ID        `orm:"pk"`
+	Angelegt time.Time `orm:"autocreate,immutable"`
+	Herkunft string    `orm:"default=api,immutable"`
+	Stand    int64     `orm:"version,immutable"`
+}
+
+// Auch ohne änderbares Feld zeigt das Objekt nach Upsert die gespeicherte Zeile.
+func TestUpsertOhneAenderbareFelderLiestDieZeileZurueck(t *testing.T) {
+	t.Parallel()
+	for name, form := range map[string]struct {
+		regions []RegionDecl
+		opts    []ModelOption
+	}{
+		"ein Statement": {},
+		"zweistufig":    {regions: []RegionDecl{Region("eu"), Region("na")}},
+		"versiegelt":    {opts: []ModelOption{Verified()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := mussStarten(t, newTestStore(t), func(db *DB) {
+				Register[Stempel](db, CRUD(), form.opts...)
+				Topology(db, form.regions...)
+			}, siegelSchluessel)
+			ctx := einzelTenant
+			if form.regions != nil {
+				ctx = WithGeo(ctx, "eu")
+			}
+			erste := &Stempel{Herkunft: "import"}
+			mussOk(t, Repo[Stempel](db).Upsert(ctx, erste))
+			pruefe := func(s *Stempel) {
+				t.Helper()
+				if s.Herkunft != "import" || !s.Angelegt.Equal(erste.Angelegt) || s.Stand != 0 {
+					t.Errorf("Objekt: %+v, gespeichert %+v", s, erste)
+				}
+			}
+			for _, neu := range []*Stempel{
+				{ID: erste.ID},
+				{ID: erste.ID, Angelegt: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC), Herkunft: "anders", Stand: 7},
+			} {
+				inTx := *neu
+				mussOk(t, Repo[Stempel](db).Upsert(ctx, neu))
+				pruefe(neu)
+				mussOk(t, db.Tx(ctx, func(tx Tx) error { return Repo[Stempel](tx).Upsert(ctx, &inTx) }))
+				pruefe(&inTx)
+			}
+		})
+	}
+}

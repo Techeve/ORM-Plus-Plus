@@ -470,7 +470,7 @@ func (r *repo[T]) insertNew(ctx context.Context, h Handle, rv reflect.Value, val
 func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *sealedRow, tenant ID, vals []any, seen []byte) (bool, error) {
 	d, m := r.h.db(), r.m
 	if m.sqlc.upsertUpdate == "" {
-		return true, nil
+		return true, r.adoptSealed(h, rv, row)
 	}
 	var args []any
 	for _, f := range m.updateFields {
@@ -499,6 +499,15 @@ func (r *repo[T]) rewrite(ctx context.Context, h Handle, rv reflect.Value, row *
 	}
 	update, args := d.scopeSwap(m.sqlc.upsertUpdate, args, row.geo, seen)
 	return r.upsertRow(ctx, h, rv, update, args)
+}
+
+// adoptSealed übernimmt aus der gelesenen Zeile, was sonst das RETURNING liefert.
+func (r *repo[T]) adoptSealed(h Handle, rv reflect.Value, row *sealedRow) error {
+	raws := make([]any, len(r.m.sqlc.returned))
+	for i, f := range r.m.sqlc.returned {
+		raws[i] = row.raws[r.m.macIndex(f.column)]
+	}
+	return r.adopt(h, rv, raws)
 }
 
 // --- UpdateSet ---

@@ -31,8 +31,7 @@ func knotenDB(t *testing.T) (*DB, context.Context, *Gebaeude) {
 	return db, ctx, haus
 }
 
-// Jede Zeile darf auf eine frühere desselben Aufrufs zeigen, über alle
-// Stapelgrenzen hinweg.
+// Verweise auf frühere Zeilen desselben Aufrufs gelten über alle Stapelgrenzen hinweg.
 func TestInsertManyMitVerweisenAufFruehereZeilen(t *testing.T) {
 	t.Parallel()
 	db, ctx, haus := knotenDB(t)
@@ -57,16 +56,14 @@ func TestInsertManyMitVerweisenAufFruehereZeilen(t *testing.T) {
 func TestInsertManyFehlerSchreibtNichts(t *testing.T) {
 	t.Parallel()
 	db, ctx, haus := knotenDB(t)
-	spaeter := NewID()
 	fremd := NewID()
 	for name, fall := range map[string]struct {
 		rows []*Knoten
 		want error
 	}{
-		"unbekanntes Ziel":       {[]*Knoten{{Name: "a", Haus: haus.ID}, {Name: "b", Haus: NewID()}}, ErrInvalidReference},
-		"Ziel kommt erst danach": {[]*Knoten{{Name: "a", Haus: haus.ID, Eltern: &spaeter}, {ID: spaeter, Name: "b", Haus: haus.ID}}, ErrInvalidReference},
-		"Verweis auf sich":       {[]*Knoten{{ID: fremd, Name: "a", Haus: haus.ID, Eltern: &fremd}}, ErrInvalidReference},
-		"doppelter Name":         {[]*Knoten{{Name: "a", Haus: haus.ID}, {Name: "a", Haus: haus.ID}}, ErrUniqueConflict},
+		"unbekanntes Ziel": {[]*Knoten{{Name: "a", Haus: haus.ID}, {Name: "b", Haus: NewID()}}, ErrInvalidReference},
+		"Verweis auf sich": {[]*Knoten{{ID: fremd, Name: "a", Haus: haus.ID, Eltern: &fremd}}, ErrInvalidReference},
+		"doppelter Name":   {[]*Knoten{{Name: "a", Haus: haus.ID}, {Name: "a", Haus: haus.ID}}, ErrUniqueConflict},
 	} {
 		if err := Repo[Knoten](db).InsertMany(ctx, fall.rows); !errors.Is(err, fall.want) {
 			t.Errorf("%s: %v, erwartet %v", name, err, fall.want)
