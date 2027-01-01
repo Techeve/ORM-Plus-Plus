@@ -950,15 +950,11 @@ func RebuildView(ctx context.Context, d *DB, name string) error {
 	if target == nil {
 		return fmt.Errorf("orm: unbekannte View %q", name)
 	}
-	if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, "view:"+name); err != nil {
+	m, geos, err := d.viewSource(ctx, target)
+	if err != nil {
 		return err
 	}
-	m := d.reg.models[target.typ]
-	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
-		return nil
-	}
-	geos, err := d.eventGeos(ctx, d.qr(), m)
-	if err != nil {
+	if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, "view:"+name); err != nil {
 		return err
 	}
 	// Ohne Lease: arbeitet ein Worker gleichzeitig, teilt der Checkpoint die
@@ -969,4 +965,29 @@ func RebuildView(ctx context.Context, d *DB, name string) error {
 		}
 	}
 	return nil
+}
+
+// viewSource prüft, ob sich der Strom eines Konsumenten neu zustellen lässt: Erst
+// dann darf sein Lesezeiger fallen.
+func (d *DB) viewSource(ctx context.Context, r *reactor) (*model, []string, error) {
+	if !d.migrated {
+		return nil, nil, fmt.Errorf("orm: Migrate muss vor RebuildView laufen")
+	}
+	m := d.reg.models[r.typ]
+	if m == nil || m.kind != kindEventSourced {
+		return nil, nil, fmt.Errorf("orm: View %q: %s ist kein registriertes EventSourced-Model", r.name, r.typ)
+	}
+	geos, err := d.eventGeos(ctx, d.qr(), m)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, geo := range geos {
+		inGeo, args := d.geoIs(geo, nil)
+		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s ORDER BY seq LIMIT 1`,
+			esEventSelect(m), esEventsFrom(m, true), inGeo)
+		if _, err := fetchEventRows(ctx, d.qr(), m, query, args); err != nil {
+			return nil, nil, fmt.Errorf("orm: View %q: Region %q nicht lesbar: %w", r.name, geo, err)
+		}
+	}
+	return m, geos, nil
 }
