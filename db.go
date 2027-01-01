@@ -680,6 +680,11 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	// Auch ohne neue Schema-Version: Frühere Ausgaben ließen Spalten strenger stehen als deklariert.
+	if err := d.relaxColumns(ctx); err != nil {
+		return err
+	}
+
 	if d.schemaVersion >= max(st.current, st.target) {
 		if err := d.recordRules(ctx); err != nil {
 			return err

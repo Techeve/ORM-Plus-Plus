@@ -13,7 +13,7 @@ import (
 
 const geoReplicasColumn = `geo_replicas TEXT NOT NULL DEFAULT '[]'`
 
-// applySchema legt fehlende Tabellen an und ergänzt fehlende Spalten
+// applySchema legt fehlende Tabellen an, ergänzt fehlende Spalten und lockert vorhandene
 // (additiver Diff). Nicht-additive Änderungen sind Sache der
 // Migrations-Zustandsmaschine (Phase 3).
 func (d *DB) applySchema(ctx context.Context) error {
@@ -98,7 +98,8 @@ func (d *DB) applySchema(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	// Vor Backfill und BatchScripts: Sie schreiben schon, was die neue Deklaration zulässt.
+	return d.relaxColumns(ctx)
 }
 
 // checkNewEnumColumns: eine neue Pflichtspalte ohne default trüge in den vorhandenen
@@ -526,11 +527,7 @@ func columnDDL(dial dialect, f *field, inCreate bool) string {
 		fmt.Fprintf(&b, " DEFAULT '%s'", strings.ReplaceAll(fmt.Sprint(defaultStored(f)), "'", "''"))
 	}
 	if len(f.enum) > 0 {
-		quoted := make([]string, len(f.enum))
-		for i, v := range f.enum {
-			quoted[i] = "'" + strings.ReplaceAll(v, "'", "''") + "'"
-		}
-		fmt.Fprintf(&b, " CHECK (%q IN (%s))", f.column, strings.Join(quoted, ", "))
+		b.WriteString(" " + enumCheck(f.column, f.enum))
 	}
 	return b.String()
 }

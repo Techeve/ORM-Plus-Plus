@@ -88,6 +88,9 @@ func (d *DB) buildAside(ctx context.Context, q queryer, spec geoTableSpec, run d
 			return err
 		}
 	}
+	if err := d.carryRules(q, spec.table, tmp, run); err != nil {
+		return err
+	}
 	if err := d.copyRows(ctx, q, spec.table, tmp, spec.key[0]); err != nil {
 		return duplicateRows(err, spec.table)
 	}
