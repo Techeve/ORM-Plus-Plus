@@ -46,6 +46,8 @@ type macCol struct {
 	tag  [macTagLen]byte
 	kind decKind
 	def  []byte // Normalform dessen, was ALTER ADD COLUMN in Bestandszeilen einträgt
+	// zero gilt neben def, wenn das Feld beim Ergänzen noch ein Pflichtfeld gewesen sein kann.
+	zero []byte
 	// textOnly: ORM++ schreibt hier nur Text.
 	textOnly bool
 	form     formRule // was am Wert über den Hash hinaus gilt
@@ -65,6 +67,9 @@ func compileMACCols(fields []*field) []macCol {
 	for _, f := range fields {
 		c := newMACCol(f.column, macKind(f))
 		c.def = addedForm(f, c.kind)
+		if f.nullable && !f.hasDefault {
+			c.zero = zeroForm(c.kind)
+		}
 		c.textOnly = f.dk == dString || f.dk == dID || f.dk == dTime
 		c.form = fieldRule(f)
 		cols = append(cols, c)
@@ -275,7 +280,8 @@ func (f *fieldMAC) matches(col *macCol, raw any, entries []macEntry) bool {
 			return hmac.Equal(e.check[:], check[:])
 		}
 	}
-	return bytes.Equal(form, col.def) // die Spalte kam nach dem Versiegeln dazu
+	// Die Spalte kam nach dem Versiegeln dazu.
+	return bytes.Equal(form, col.def) || col.zero != nil && bytes.Equal(form, col.zero)
 }
 
 // foreignEntries: Einträge für Spalten, die dieses Model nicht kennt (Feld

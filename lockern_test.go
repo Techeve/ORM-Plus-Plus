@@ -373,3 +373,48 @@ func TestMigrateLockertPartitionierteTabellen(t *testing.T) {
 		mussEinfuegen(t, db, WithGeo(einzelTenant, geo), &Merker{Farbe: "blau", Stand: "c"})
 	}
 }
+
+// Eine nach dem Versiegeln ergänzte Spalte trägt in alten Zeilen den Leerwert,
+// auch wenn ihr Feld inzwischen NULL erlaubt.
+func TestVersiegelteZeileNachErgaenztemUndGelockertemFeld(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	start := func(version int, register func(*DB)) *DB {
+		return mussStarten(t, store, func(db *DB) {
+			register(db)
+			SchemaVersion(db, version)
+		}, siegelSchluessel)
+	}
+	zeilen := func() (erste, zweite ID) {
+		type Karteikarte struct {
+			ID   ID `orm:"pk"`
+			Text string
+		}
+		db := start(1, func(db *DB) { Register[Karteikarte](db, CRUD(), Verified()) })
+		a, b := &Karteikarte{Text: "a"}, &Karteikarte{Text: "b"}
+		mussEinfuegen(t, db, einzelTenant, a, b)
+		mussOk(t, db.Close())
+		return a.ID, b.ID
+	}
+	erste, zweite := zeilen()
+	func() {
+		type Karteikarte struct {
+			ID    ID `orm:"pk"`
+			Text  string
+			Notiz string
+		}
+		mussOk(t, start(2, func(db *DB) { Register[Karteikarte](db, CRUD(), Verified()) }).Close())
+	}()
+	type Karteikarte struct {
+		ID    ID `orm:"pk"`
+		Text  string
+		Notiz *string
+	}
+	db := start(3, func(db *DB) { Register[Karteikarte](db, CRUD(), Verified()) })
+	if got := mussLesen[Karteikarte](t, db, einzelTenant, erste); got.Notiz == nil || *got.Notiz != "" {
+		t.Errorf("Notiz = %v, gespeichert ist der Leerwert", got.Notiz)
+	}
+	setzeSpalte(t, db, "karteikarte", "notiz", zweite, "x")
+	_, err := Repo[Karteikarte](db).Get(einzelTenant, zweite)
+	mussIntegritaet(t, "geänderter Wert", err)
+}
