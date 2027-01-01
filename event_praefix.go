@@ -18,8 +18,9 @@ func (d *DB) eventPrefix(m *model) string {
 	return strings.ReplaceAll(m.goType.PkgPath(), "/", ".")
 }
 
-// checkEventPrefix: Ereignisse unter fremdem Präfix läse niemand mehr. Die Logs
-// werden nur befragt, wenn das Wörterbuch Typen kennt, die kein Model deklariert.
+// checkEventPrefix: Ereignisse unter fremdem Präfix läse niemand mehr. Ein Log wird
+// nur befragt, wenn das Wörterbuch ein Ereignis des Models unter anderem Präfix
+// kennt: Die Suche danach liest es ganz.
 func (d *DB) checkEventPrefix(ctx context.Context) error {
 	dict, err := loadEventTypes(ctx, d.q())
 	if err != nil {
@@ -32,7 +33,7 @@ func (d *DB) checkEventPrefix(ctx context.Context) error {
 		for _, full := range orphans {
 			// Nie benutztes Präfix: Auch ein kürzeres neues Präfix passt dann nur scheinbar.
 			_, _, ours := m.es.parseType(full)
-			if !ours || !used[m] && m.es.oldPrefix(full) != "" {
+			if m.es.oldPrefix(full) != "" && (!ours || !used[m]) {
 				foreign = append(foreign, dict.byName[full])
 			}
 		}
@@ -117,12 +118,9 @@ func (d *DB) refuseForeignEvents(ctx context.Context, m *model, dict *typeDict, 
 }
 
 func foreignEventError(m *model, table, full string) error {
-	hint := "das bisherige Präfix bei Open mit orm.EventTypePrefix setzen"
-	if old := m.es.oldPrefix(full); old != "" {
-		hint = fmt.Sprintf("bei Open orm.EventTypePrefix(%q) setzen", old)
-	}
-	return fmt.Errorf("%w: %s: %s enthält %q, deklariert ist das Präfix %q — %s",
-		ErrUnknownEventType, m.name, table, full, m.es.prefix, hint)
+	return fmt.Errorf("%w: %s: %s enthält %q, deklariert ist das Präfix %q — das Model im bisherigen Paket lassen "+
+		"oder bei Open orm.EventTypePrefix(%q) setzen (gilt für alle Modelle)",
+		ErrUnknownEventType, m.name, table, full, m.es.prefix, m.es.oldPrefix(full))
 }
 
 // warnUnknownEvents meldet unbekannte Namen unter bekanntem Präfix: Eine neuere Instanz schreibt sie.
