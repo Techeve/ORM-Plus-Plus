@@ -22,8 +22,53 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 ```
 
 - **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt (Auto-Diff).
+- **Indizes** gleicht ORM++ nach jedem Start ab, ohne Schreibzugriffe anzuhalten; die Tags `index`, `unique` und `prefix` brauchen keine neue `SchemaVersion`. Stand: `Health().Indexes`.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum).
+- **Vorab geprüft:** `SchemaVersion` und `MigrationTo` beginnen bei 1. Eine
+  kleinere Version, ein doppelter Schritt oder eine neue Nicht-Pointer-Spalte mit `enum` ohne
+  `default` und ohne `""` in der Menge auf einer Tabelle mit Zeilen lassen
+  `Migrate` scheitern, bevor es etwas ändert.
+
+## Umbau mit ReplaceModel
+
+Die Transformation läuft im Backfill und für jede spätere Änderung der alten
+Generation. Tenant und Region bleiben, ebenso die ID, wenn die Transformation
+keine setzt. `required`, `enum` und Verweise gelten im Tenant der Zeile.
+
+Lehnt das neue Model eine Zeile ab (Fehler oder Panik der Transformation,
+Pflichtfeld, `enum`, Verweis oder ein anderer Fehler an ihren Daten), wird sie
+[zurückgestellt](#zurückgestellte-änderungen): `Migrate` läuft durch und warnt,
+`FinalizeMigration` endet mit `ErrMigrationPending`, solange welche bleiben.
+Scheitern gleich die ersten zehn Zeilen, bricht `Migrate` ab, ebenso immer, wenn
+ein Schlüssel fehlt. Die Meldung nennt Tabelle und Primärschlüssel; hat das alte
+Model `encrypted`-Felder, nennt sie nur die Art des Fehlers.
+
+Bis `FinalizeMigration` sind Umzüge gesperrt: `MoveTenant` und ein `SetGeo`, das
+etwas verlegen müsste, liefern `ErrMigrationPending`
+([Geo-Partitionierung](/guides/geo/#umzug-in-eine-andere-region)).
+
+Setzt die Transformation eine eigene ID, merkt sich ORM++ die Zuordnung zur
+Alt-Zeile. Spätere Änderungen und Löschungen treffen so dieselbe Zeile. Ein
+`version`-Wert der Transformation gilt nur beim Anlegen.
+
+Liegt unter der ID schon eine Zielzeile, die nicht aus dieser Alt-Zeile stammt,
+ist das `ErrUniqueConflict` und die Zeile wird zurückgestellt. Trägt ein Tenant
+dieselbe ID in zwei Regionen, teilen sich beide Zeilen eine Zuordnung, und eine
+von beiden kann zurückgestellt werden: solche doppelten IDs vorher bereinigen.
+
+Ist die Alt-Tabelle mit [`orm.Verified`](/guides/integrity/) versiegelt, prüft
+der Umbau jede Zeile beim Lesen. Dafür braucht er `orm.Integrity` oder
+`orm.Encryption`.
+
+:::caution
+Steht eine Migration beim Update der Bibliothek schon im Backfill oder
+Dual-Write, gelten die neuen Prüfungen für die schon übertragenen Zeilen nicht.
+Mit eigenen IDs fehlt deren Zuordnung, spätere Änderungen der alten Generation
+erreichen sie nicht. Eine alte Löschvormerkung ohne Tenant, die sich nicht
+eindeutig zuordnen lässt, hält `FinalizeMigration` auf. Solche Migrationen vor
+dem Update abschließen.
+:::
 
 ## Ausführung
 
@@ -39,8 +84,8 @@ err := db.Migrate(ctx)   // Normalfall, idempotent
   Schlüsselbereich)`, vergeben per Lease nur an Worker **derselben Region**.
   Wiederaufnehmbar, drosselbar.
 - **dual-write:** alte Instanzen laufen unverändert weiter; ihre Änderungen
-  werden laufend in die neue Struktur nachgezogen. Beide App-Generationen
-  koexistieren.
+  werden laufend in die neue Struktur nachgezogen, jede genau einmal. Beide
+  App-Generationen koexistieren. Ein Löschen wirkt wie `Repository.Delete`.
 - **finalizing:** explizit — beendet Dual-Write, entfernt `deprecated`-Felder
   und Alt-Tabellen.
 
@@ -49,7 +94,18 @@ err := db.FinalizeMigration(ctx, 3)
 ```
 
 Vorbedingung (geprüft): keine lebende Instanz mit älterer Schema-Version im
-Register, alle Regionen mit Backfill fertig.
+Register, alle Regionen mit Backfill fertig, alle Änderungen nachgezogen.
+
+## Zurückgestellte Änderungen
+
+Scheitert eine Änderung der alten Generation an ihren Daten, etwa an einem
+Fehler oder einer Panik der Transformation, wird sie zurückgestellt und mit
+wachsendem Abstand (bis 10 Minuten) erneut versucht. Nur spätere Änderungen
+derselben Zeile warten, alle anderen laufen weiter. Das Log meldet Tabelle,
+Schlüssel und Fehler, `MigrationStatus` zählt sie in `Deferred`.
+`FinalizeMigration` versucht sie sofort erneut und endet mit
+`ErrMigrationPending`, solange welche bleiben. Zeilen, die schon beim
+[Umbau](#umbau-mit-replacemodel) abgelehnt wurden, warten auf demselben Weg.
 
 ## Rollout im Cluster
 

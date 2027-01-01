@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -77,102 +79,114 @@ func markerURL(description string) string {
 }
 
 // gitlabDescription baut die Beschreibung des GitLab-Zwillings: Zuordnung und
-// Herkunft zuerst, dann der GitHub-Text unverändert (beides ist Markdown).
+// Herkunft zuerst, dann der GitHub-Text wörtlich als Codeblock.
 func gitlabDescription(gh githubIssue) string {
-	head := markerLine(gh.HTMLURL) + "\n\n_Von @" + gh.User.Login + " auf GitHub gemeldet - Diskussion bitte dort._\n"
+	head := markerLine(gh.HTMLURL) + "\n\n_Von " + inlineCode(gh.User.Login) + " auf GitHub gemeldet - Diskussion bitte dort._\n"
 	if strings.TrimSpace(gh.Body) == "" {
 		return head
 	}
-	return head + "\n---\n\n" + gh.Body
+	return head + "\n---\n\n" + codeBlock(gh.Body)
 }
 
+// sync gleicht jedes Issue für sich ab: Ein Fehlschlag hält die übrigen nicht
+// auf und wird am Ende gemeldet.
 func sync(cfg config) (summary, error) {
 	var sum summary
-	ghIssues, err := fetchGitHubIssues(cfg)
-	if err != nil {
-		return sum, err
-	}
+	ghIssues, githubErr := fetchGitHubIssues(cfg)
 	known, err := fetchSyncedGitLabIssues(cfg)
 	if err != nil {
-		return sum, err
+		// Ohne vollständige Zwillingsliste entstünden Dubletten.
+		return sum, errors.Join(githubErr, err)
 	}
 
+	failures := []error{githubErr}
+	// Ändert sich beim Blättern die Reihenfolge, kommt ein Eintrag doppelt.
+	done := map[string]bool{}
 	for _, gh := range ghIssues {
-		if gh.PullRequest != nil {
+		if gh.PullRequest != nil || done[gh.HTMLURL] {
 			continue // Pull Requests sind keine Issues
 		}
+		done[gh.HTMLURL] = true
 		sum.Seen++
-		twin, exists := known[gh.HTMLURL]
-		switch {
-		case !exists:
-			if err := createGitLabIssue(cfg, gh); err != nil {
-				return sum, fmt.Errorf("issue #%d anlegen: %w", gh.Number, err)
-			}
-			sum.Created++
-		case gh.State == "closed" && twin.State == "opened":
-			if err := setGitLabIssueState(cfg, twin.IID, "close"); err != nil {
-				return sum, fmt.Errorf("issue #%d schließen: %w", gh.Number, err)
-			}
-			sum.Closed++
-		case gh.State == "open" && twin.State == "closed":
-			if err := setGitLabIssueState(cfg, twin.IID, "reopen"); err != nil {
-				return sum, fmt.Errorf("issue #%d wieder öffnen: %w", gh.Number, err)
-			}
-			sum.Reopened++
-		default:
-			sum.Unchanged++
+		if err := syncIssue(cfg, gh, known, &sum); err != nil {
+			failures = append(failures, fmt.Errorf("issue #%d %w", gh.Number, err))
 		}
 	}
-	return sum, nil
+	return sum, errors.Join(failures...)
+}
+
+func syncIssue(cfg config, gh githubIssue, known map[string]gitlabIssue, sum *summary) error {
+	twin, exists := known[gh.HTMLURL]
+	switch {
+	case !exists:
+		return counted(&sum.Created, "anlegen", createGitLabIssue(cfg, gh))
+	case gh.State == "closed" && twin.State == "opened":
+		return counted(&sum.Closed, "schließen", setGitLabIssueState(cfg, twin.IID, "close"))
+	case gh.State == "open" && twin.State == "closed":
+		return counted(&sum.Reopened, "wieder öffnen", setGitLabIssueState(cfg, twin.IID, "reopen"))
+	}
+	sum.Unchanged++
+	return nil
+}
+
+func counted(counter *int, action string, err error) error {
+	if err != nil {
+		return fmt.Errorf("%s: %w", action, err)
+	}
+	*counter++
+	return nil
 }
 
 var httpClient = &http.Client{Timeout: 30 * time.Second}
 
-// fetchGitHubIssues liest alle Issues (offen und geschlossen) des öffentlichen
-// Repos - ohne Token; die Rate von 60 Anfragen/Stunde reicht für den
-// Zeitplan-Takt bei weitem.
+// maxGitHubPages bleibt unter den 60 anonymen Anfragen, die GitHub je Stunde erlaubt.
+const maxGitHubPages = 50
+
+// fetchGitHubIssues liest die Issues (offen und geschlossen) des öffentlichen
+// Repos ohne Token, zuletzt geänderte zuerst: So liegt alles, was Arbeit macht,
+// vor der Obergrenze. Scheitert eine Seite, bleiben die schon gelesenen.
 func fetchGitHubIssues(cfg config) ([]githubIssue, error) {
 	var all []githubIssue
-	for page := 1; page <= 10; page++ {
-		u := fmt.Sprintf("https://api.github.com/repos/%s/issues?state=all&per_page=100&page=%d", cfg.GitHubRepo, page)
+	u := fmt.Sprintf("https://api.github.com/repos/%s/issues?state=all&sort=updated&direction=desc&per_page=100", cfg.GitHubRepo)
+	for page := 1; u != ""; page++ {
+		if page > maxGitHubPages {
+			fmt.Fprintln(os.Stderr, "Hinweis: Seitengrenze erreicht, lange unveränderte Einträge bleiben außen vor.")
+			break
+		}
 		var batch []githubIssue
-		if err := getJSON(u, "", &batch); err != nil {
-			return nil, fmt.Errorf("github-issues laden: %w", err)
+		next, err := getPage(u, "", &batch)
+		if err != nil {
+			return all, fmt.Errorf("github-issues laden: %w", err)
 		}
-		all = append(all, batch...)
-		if len(batch) < 100 {
-			return all, nil
-		}
+		all, u = append(all, batch...), next
 	}
-	return all, fmt.Errorf("mehr als 1000 GitHub-Issues - Seitengrenze erreicht, Abgleich wäre unvollständig")
+	return all, nil
 }
 
-// fetchSyncedGitLabIssues liefert die bereits synchronisierten Zwillinge,
+// fetchSyncedGitLabIssues liefert alle bereits synchronisierten Zwillinge,
 // adressiert über die GitHub-URL aus der Markierungszeile.
 func fetchSyncedGitLabIssues(cfg config) (map[string]gitlabIssue, error) {
 	known := map[string]gitlabIssue{}
-	project := url.PathEscape(cfg.GitLabProject)
-	for page := 1; page <= 50; page++ {
-		u := fmt.Sprintf("%s/projects/%s/issues?labels=github&state=all&per_page=100&page=%d", cfg.GitLabAPI, project, page)
+	u := fmt.Sprintf("%s/projects/%s/issues?labels=github&state=all&per_page=100", cfg.GitLabAPI, url.PathEscape(cfg.GitLabProject))
+	for u != "" {
 		var batch []gitlabIssue
-		if err := getJSON(u, cfg.Token, &batch); err != nil {
+		next, err := getPage(u, cfg.Token, &batch)
+		if err != nil {
 			return nil, fmt.Errorf("gitlab-issues laden: %w", err)
 		}
 		for _, issue := range batch {
-			if u := markerURL(issue.Description); u != "" {
-				known[u] = issue
+			if marker := markerURL(issue.Description); marker != "" {
+				known[marker] = issue
 			}
 		}
-		if len(batch) < 100 {
-			return known, nil
-		}
+		u = next
 	}
 	return known, nil
 }
 
 func createGitLabIssue(cfg config, gh githubIssue) error {
 	payload := map[string]any{
-		"title":       gh.Title,
+		"title":       shortTitle(plainTitle(gh.Title)),
 		"description": gitlabDescription(gh),
 		"labels":      "github",
 	}
@@ -198,24 +212,51 @@ func setGitLabIssueState(cfg config, iid int, event string) error {
 	return doExpectOK(req)
 }
 
-func getJSON(u, token string, into any) error {
+// getPage liest eine Seite und liefert die Adresse der folgenden, sonst "".
+func getPage(u, token string, into any) (string, error) {
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if token != "" {
 		req.Header.Set("PRIVATE-TOKEN", token)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return fmt.Errorf("%s: HTTP %d: %s", u, resp.StatusCode, body)
+		return "", fmt.Errorf("%s: HTTP %d: %s", u, resp.StatusCode, body)
 	}
-	return json.NewDecoder(resp.Body).Decode(into)
+	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
+		return "", err
+	}
+	return nextPage(u, resp.Header.Get("Link"))
+}
+
+var nextLink = regexp.MustCompile(`<([^>]*)>\s*;[^,]*rel="next"`)
+
+// nextPage liest die Folgeseite aus der Link-Kopfzeile. Sie muss beim selben
+// Server liegen, weil das Token mitgeht.
+func nextPage(current, link string) (string, error) {
+	match := nextLink.FindStringSubmatch(link)
+	if match == nil {
+		return "", nil
+	}
+	from, err := url.Parse(current)
+	if err != nil {
+		return "", err
+	}
+	to, err := url.Parse(match[1])
+	if err != nil {
+		return "", err
+	}
+	if to.Scheme != from.Scheme || to.Host != from.Host {
+		return "", fmt.Errorf("folgeseite %s liegt auf einem anderen server", match[1])
+	}
+	return match[1], nil
 }
 
 // postJSON legt an und liefert die IID des erzeugten Issues.

@@ -1,0 +1,6 @@
+# Ausnahmen für den Secret-Scan, nur eindeutige Fehlalarme mit Begründung.
+
+# bindRow in bind.go: Zuweisung eines Zeilenschlüssels (u.rowKey = key), nur
+# Variablennamen, kein Wert. Einmal für die Datei, einmal für die Historie.
+bind.go:generic-api-key:244
+6fa695be30591f111f0528006af5f2da9e76b055:bind.go:generic-api-key:159

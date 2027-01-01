@@ -77,7 +77,7 @@ func TestEncryptionRoundtripAndOpacity(t *testing.T) {
 	if bytes.Contains(raw, []byte("geheim-123")) {
 		t.Fatal("Klartext in der Spalte")
 	}
-	if len(raw) == 0 || raw[0] != cipherVersion {
+	if len(raw) == 0 || raw[0] != cipherBound {
 		t.Fatalf("Ciphertext-Format: %x", raw[:2])
 	}
 
@@ -211,7 +211,7 @@ func TestTenantExport(t *testing.T) {
 	if err := Repo[Vault](db).Insert(ctxA, &Vault{Name: "va", APIKey: "klartext-geheim"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Repo[Vault](db).Insert(ctxB, &Vault{Name: "vb", APIKey: "fremdes-geheimnis"}); err != nil {
+	if err := Repo[Vault](db).Insert(ctxB, &Vault{Name: "fremder-name", APIKey: "fremdes-geheimnis"}); err != nil {
 		t.Fatal(err)
 	}
 	tk := New[Ticket](db)
@@ -219,10 +219,10 @@ func TestTenantExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.maybeSnapshot(bg, m); err != nil {
+	if err := db.maybeSnapshot(bg, m, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -250,9 +250,11 @@ func TestTenantExport(t *testing.T) {
 	if !strings.Contains(out, "klartext-geheim") {
 		t.Fatal("encrypted-Feld muss im Export entschlüsselt sein")
 	}
-	// … und strikt tenant-getrennt.
-	if strings.Contains(out, "fremdes-geheimnis") || strings.Contains(out, "vb") {
-		t.Fatal("Export enthält Daten eines fremden Tenants")
+	// … und strikt tenant-getrennt. Die Suchtexte kommen in Base64 nicht vor.
+	for _, fremd := range []string{"fremdes-geheimnis", "fremder-name", tenB.ID.String()} {
+		if strings.Contains(out, fremd) {
+			t.Errorf("Export enthält Daten eines fremden Tenants: %s", fremd)
+		}
 	}
 
 	// Unbekannter Tenant.
@@ -303,10 +305,10 @@ func TestTenantPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.maybeSnapshot(bg, m); err != nil {
+	if err := db.maybeSnapshot(bg, m, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -450,7 +452,7 @@ func TestDecodeEncryptedHealsEmptyBlob(t *testing.T) {
 	} {
 		s := "vorbelegt" // beweist, dass wirklich genullt wird
 		target := reflect.ValueOf(&s).Elem()
-		if err := decodeField(d, f, target, raw); err != nil {
+		if err := decodeField(d, f, cellRef{}, target, raw); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if s != "" {
@@ -459,7 +461,7 @@ func TestDecodeEncryptedHealsEmptyBlob(t *testing.T) {
 		// Pointer-Ziel: bleibt nil, symmetrisch zu NULL.
 		p := &s
 		ptarget := reflect.ValueOf(&p).Elem()
-		if err := decodeField(d, f, ptarget, raw); err != nil {
+		if err := decodeField(d, f, cellRef{}, ptarget, raw); err != nil {
 			t.Fatalf("%s (Pointer): %v", name, err)
 		}
 		if p != nil {
@@ -468,12 +470,12 @@ func TestDecodeEncryptedHealsEmptyBlob(t *testing.T) {
 	}
 
 	// Echter Ciphertext dekodiert weiterhin.
-	blob, err := encryptValue(d.opts.keys, []byte("wert"))
+	blob, err := sealValue(d.opts.keys, []byte("wert"), cipherUnbound, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var s string
-	if err := decodeField(d, f, reflect.ValueOf(&s).Elem(), blob); err != nil {
+	if err := decodeField(d, f, cellRef{}, reflect.ValueOf(&s).Elem(), blob); err != nil {
 		t.Fatal(err)
 	}
 	if s != "wert" {

@@ -16,6 +16,7 @@ type MigrationStatus struct {
 	Phase          string
 	CurrentVersion int
 	TargetVersion  int // 0 = keine Migration unterwegs
+	Deferred       int // zurückgestellte Änderungen der alten Generation
 	Geo            map[string]GeoProgress
 }
 
@@ -38,9 +39,12 @@ func (d *DB) MigrationStatus(ctx context.Context) (MigrationStatus, error) {
 		Geo:            map[string]GeoProgress{},
 	}
 	if st.target > 0 {
+		if ms.Deferred, err = d.deferredEntries(ctx); err != nil {
+			return MigrationStatus{}, err
+		}
 		rows, err := d.qr().QueryContext(ctx, `
 			SELECT geo, COUNT(*), SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END)
-			FROM ormpp_migration_progress WHERE version > ? AND version <= ? GROUP BY geo`,
+			FROM ormpp_migration_progress WHERE version > ? AND version <= ? AND step NOT LIKE 'encrypt-open:%' GROUP BY geo`,
 			st.current, st.target)
 		if err != nil {
 			return MigrationStatus{}, err
@@ -72,7 +76,7 @@ func (d *DB) MigrationStatus(ctx context.Context) (MigrationStatus, error) {
 		}
 	}
 	// Lebende Migrations-Worker je Region.
-	cutoff := nowUTC().Add(-instanceTTL).Format(time.RFC3339Nano)
+	cutoff := nowUTC().Add(-instanceTTL).Format(timeFormat)
 	rows, err := d.qr().QueryContext(ctx, `
 		SELECT geo, COUNT(*) FROM ormpp_instances
 		WHERE migration_role = ? AND last_heartbeat > ? GROUP BY geo`,
@@ -99,6 +103,14 @@ type Health struct {
 	Instances   []InstanceInfo  // lebende und kürzlich gesehene Instanzen
 	Projections []ProjectionLag // Rückstand je Konsument/Region
 	Regions     []RegionInfo    // Topologie-Status
+	Indexes     IndexHealth     // Abgleich der Indizes
+}
+
+// IndexHealth ist der Stand des Index-Abgleichs.
+type IndexHealth struct {
+	Declared int      // Indizes laut Models
+	Pending  []string // noch nicht in der deklarierten Form
+	Err      string   // letzter Fehler des Abgleichs dieser Instanz
 }
 
 // InstanceInfo ist eine Zeile des Instanzregisters.
@@ -222,5 +234,6 @@ func (d *DB) Health(ctx context.Context) (Health, error) {
 	if len(h.Regions) == 0 {
 		h.Regions = []RegionInfo{{Name: "local", Status: "active"}}
 	}
-	return h, nil
+	h.Indexes, err = d.indexHealth()
+	return h, err
 }

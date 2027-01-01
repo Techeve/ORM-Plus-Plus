@@ -329,8 +329,17 @@ func TestUniqueCompositePerTenant(t *testing.T) {
 	if err := docs.Insert(ctx, &Document{Title: "Same", CreatedBy: u.ID}); err != nil {
 		t.Fatalf("Insert 1: %v", err)
 	}
-	if err := docs.Insert(ctx, &Document{Title: "Same", CreatedBy: u.ID}); err == nil {
-		t.Fatal("Composite-Unique (CreatedBy,Title) nicht durchgesetzt")
+	if err := docs.Insert(ctx, &Document{Title: "Same", CreatedBy: u.ID}); !errors.Is(err, ErrUniqueConflict) {
+		t.Fatalf("Composite-Unique (CreatedBy,Title): %v, erwartet ErrUniqueConflict", err)
+	}
+
+	// Dieselben Werte in einem anderen Tenant sind kein Konflikt.
+	other, err := db.Tenants().Create(ctx, TenantInfo{Name: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Repo[User](db).Insert(WithTenant(ctx, other.ID), &User{Email: "a@example.org", Name: "B"}); err != nil {
+		t.Fatalf("gleiche Adresse im zweiten Tenant: %v", err)
 	}
 }
 

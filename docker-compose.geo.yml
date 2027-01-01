@@ -34,8 +34,8 @@ services:
       - --cloud_location=cloud1.eu-central.eu-central-1a
       - --fault_tolerance=region
     ports:
-      - "5435:5433" # YSQL — der Einstiegspunkt für die Tests
-      - "15435:15433"
+      - "127.0.0.1:5435:5433" # YSQL — der Einstiegspunkt für die Tests
+      - "127.0.0.1:15435:15433"
 
   yb-eu-southwest:
     <<: *node

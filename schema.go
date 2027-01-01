@@ -2,10 +2,16 @@ package orm
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"time"
 )
+
+const geoReplicasColumn = `geo_replicas TEXT NOT NULL DEFAULT '[]'`
 
 // applySchema legt fehlende Tabellen an und ergänzt fehlende Spalten
 // (additiver Diff). Nicht-additive Änderungen sind Sache der
@@ -21,8 +27,14 @@ func (d *DB) applySchema(ctx context.Context) error {
 			return fmt.Errorf("orm: Schema von %s lesen: %w", m.table, err)
 		}
 		if len(existing) == 0 {
+			if m.opts.verified {
+				// Vor dem Anlegen: eine neue Tabelle hat keine unversiegelten Zeilen.
+				if err := d.markSealed(ctx, m); err != nil {
+					return err
+				}
+			}
 			for _, stmt := range createTableSQL(d, m) {
-				if err := d.execDDL(ctx, stmt); err != nil {
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 					return fmt.Errorf("orm: %s anlegen: %w (%s)", m.table, err, stmt)
 				}
 			}
@@ -33,33 +45,49 @@ func (d *DB) applySchema(ctx context.Context) error {
 			}
 			for _, f := range m.fields {
 				if !have[f.column] {
+					if f.encrypted {
+						// Vor dem ALTER: nach einem Abbruch gälte die Tabelle sonst als gefüllt.
+						if err := d.reopenFill(ctx, m, f); err != nil {
+							return err
+						}
+					}
 					ddl := columnDDL(d.dial, f, false)
 					if m.kind == kindEventSourced {
 						ddl = esColumnDDL(d.dial, f)
 					}
 					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, ddl)
-					if err := d.execDDL(ctx, stmt); err != nil {
+					if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 						return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, f.column, err)
 					}
 				}
 			}
-			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable —
-			// Bestandszeilen füllt EncryptFields bzw. der nächste Schreibzugriff)
-			// und Index additiv nachziehen.
+			if m.opts.verified && !have[rowMACColumn] {
+				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, rowMACColumn, d.dial.columnType(kBlob))
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+					return fmt.Errorf("orm: Spalte %s.%s ergänzen: %w", m.table, rowMACColumn, err)
+				}
+			}
+			if m.kind == kindCRUD && m.opts.geoMode == geoFlexible && !have["geo_replicas"] {
+				stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, geoReplicasColumn)
+				if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+					return fmt.Errorf("orm: Spalte %s.geo_replicas ergänzen: %w", m.table, err)
+				}
+			}
+			// Nachträglich deklarierte lookup-Felder: Index-Spalte (nullable — Bestandszeilen
+			// füllt lookup_fill.go) additiv nachziehen; den Index legt addMissingIndexes an.
 			for _, f := range m.fields {
 				if !f.lookup {
 					continue
 				}
 				lc := f.lookupColumn()
 				if !have[lc] {
-					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, lc, d.dial.columnType(kBlob))
-					if err := d.execDDL(ctx, stmt); err != nil {
-						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
+					// Vor dem ALTER: nach einem Abbruch gälte die Tabelle sonst als vollständig.
+					if err := d.reopenLookupFill(ctx, m); err != nil {
+						return err
 					}
-				}
-				for _, stmt := range lookupIndexStmts(m, f, d.partModel(m), true) {
-					if err := d.execDDL(ctx, stmt); err != nil {
-						return fmt.Errorf("orm: Lookup-Index auf %s.%s: %w", m.table, lc, err)
+					stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %q %s", m.table, lc, d.dial.columnType(kBlob))
+					if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+						return fmt.Errorf("orm: Lookup-Spalte %s.%s ergänzen: %w", m.table, lc, err)
 					}
 				}
 			}
@@ -71,6 +99,52 @@ func (d *DB) applySchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// checkNewEnumColumns: eine neue Pflichtspalte ohne default trüge in den vorhandenen
+// Zeilen "", was ihr CHECK ablehnt. Gemeldet vor der ersten Änderung.
+func (d *DB) checkNewEnumColumns(ctx context.Context) error {
+	for _, m := range d.reg.ordered {
+		for _, f := range m.fields {
+			if !f.notNull || f.hasDefault || len(f.enum) == 0 || slices.Contains(f.enum, "") {
+				continue
+			}
+			missing, err := d.columnMissingWithRows(ctx, m.table, f.column)
+			if err != nil {
+				return fmt.Errorf("orm: Schema von %s lesen: %w", m.table, err)
+			}
+			if missing {
+				return fmt.Errorf("orm: %s.%s: die Tabelle %s hat Zeilen, die neue enum-Spalte aber keinen Wert dafür — "+
+					`default=… setzen, "" in enum aufnehmen oder ein Zeiger-Feld nehmen`, m.name, f.name, m.table)
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DB) columnMissingWithRows(ctx context.Context, table, column string) (bool, error) {
+	cols, err := d.dial.tableColumns(d.q(), table)
+	if err != nil || len(cols) == 0 || slices.Contains(cols, column) {
+		return false, err
+	}
+	var one int
+	err = d.q().QueryRowContext(ctx, fmt.Sprintf("SELECT 1 FROM %q LIMIT 1", table)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// physicallyPartitioned: wie partModel, nur nach der Bestands-Tabelle statt der Deklaration.
+func (d *DB) physicallyPartitioned(m *model) (bool, error) {
+	if !d.geoPartitioned() {
+		return d.partModel(m), nil
+	}
+	kind, err := d.dial.tableKind(d.q(), m.table)
+	if err != nil {
+		return false, fmt.Errorf("orm: Ablage von %s lesen: %w", m.table, err)
+	}
+	return kind == 'p' || kind == 0 && d.partModel(m), nil
 }
 
 // ensureESTables legt Event-Log (partitioniert, wo nativ), Archiv- und
@@ -91,7 +165,7 @@ func (d *DB) ensureESTables(ctx context.Context, m *model) error {
 			continue
 		}
 		for _, stmt := range stmts {
-			if err := d.execDDL(ctx, stmt); err != nil {
+			if err := d.execDDL(ctx, d.q(), stmt); err != nil {
 				return fmt.Errorf("orm: %s anlegen: %w (%s)", table, err, stmt)
 			}
 		}
@@ -126,7 +200,7 @@ func (d *DB) ensureSnapshotGeo(ctx context.Context, m *model) error {
 			sn, esEventsTable(m), sn),
 	}
 	for _, s := range stmts {
-		if err := d.execDDL(ctx, s); err != nil {
+		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: %s um geo ergänzen: %w", sn, err)
 		}
 	}
@@ -140,7 +214,11 @@ func (d *DB) ensureSnapshotGeo(ctx context.Context, m *model) error {
 // enthalten. FKs, deren ZIEL partitioniert ist, sind nicht darstellbar
 // (Unique auf dem Ziel müsste geo enthalten) — dort prüft die Engine
 // (checkRef, ondelete-Emulation), wie bei ES-Read-Models schon immer.
-func createTableSQL(d *DB, m *model) []string {
+func createTableSQL(d *DB, m *model) []string { return tableSQL(d, m, nil) }
+
+// tableSQL ist createTableSQL für einen Umbau: keepFK nennt die Spalten, die
+// wieder einen Fremdschlüssel bekommen (nil = alle).
+func tableSQL(d *DB, m *model, keepFK func(column string) bool) []string {
 	dial := d.dial
 	if m.kind == kindEventSourced {
 		return esReadModelSQL(d, m)
@@ -164,71 +242,107 @@ func createTableSQL(d *DB, m *model) []string {
 			cols = append(cols, fmt.Sprintf("%q %s", f.lookupColumn(), dial.columnType(kBlob)))
 		}
 	}
+	if m.opts.verified {
+		cols = append(cols, fmt.Sprintf("%q %s", rowMACColumn, dial.columnType(kBlob)))
+	}
 	if m.tenanted() {
 		// FK von partitionierter Tabelle auf normale Tabelle ist erlaubt —
 		// der Tenant-FK bleibt in beiden Formen erhalten.
-		cols = append(cols, `tenant_id TEXT NOT NULL REFERENCES ormpp_tenants (tenant_id)`)
+		cols = append(cols, `tenant_id TEXT NOT NULL`+tenantReference)
 	}
 	cols = append(cols, `geo TEXT NOT NULL DEFAULT 'local'`)
 	if m.opts.geoMode == geoFlexible {
-		// Heimat + lesende Replikat-Regionen pro Datensatz (JSON-Liste;
-		// "*" = ReplicateAll, folgt der Topologie).
-		cols = append(cols, `geo_replicas TEXT NOT NULL DEFAULT '[]'`)
+		// Vermerkte Regionen je Datensatz (JSON-Liste, "*" = ReplicateAll).
+		cols = append(cols, geoReplicasColumn)
 	}
 	if part {
 		constraints = append(constraints, fmt.Sprintf("PRIMARY KEY (%s)", quoteAll(m.pk.column, "geo")))
 	}
 
-	for _, f := range m.fields {
-		// Kein FK auf ES-Read-Models (rebuildbare Artefakte) und keiner auf
-		// partitionierte Ziele — Prüfung dort engine-seitig.
-		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) {
-			constraints = append(constraints, fmt.Sprintf(
-				"FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s",
-				f.column, f.ref.table, f.ref.pkColumn(), f.refOn.sql()))
-		}
+	for _, f := range d.foreignKeyFields(m, keepFK) {
+		constraints = append(constraints, foreignKeyClause(f))
 	}
 
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table,
 		strings.Join(append(cols, constraints...), ",\n  "))
-	var stmts []string
 	if part {
-		stmts = append(stmts, create+dial.partitionClause())
-		stmts = append(stmts, dial.partitionSQL(m.table, d.regionPlacements())...)
-	} else {
-		stmts = append(stmts, create)
+		create += dial.partitionClause()
 	}
-	return append(stmts, indexStmts(m, part)...)
+	return d.withIndexes(m, create, part)
 }
 
-// indexStmts erzeugt die Index-DDL eines Models (Tags + Model-Optionen).
-// Auf partitionierten Tabellen müssen Unique-Indizes den Partitionsschlüssel
-// enthalten — physisch gilt Eindeutigkeit dann pro Geo; global prüft die
-// Engine vor dem Schreiben (checkUniques).
-func indexStmts(m *model, part bool) []string {
-	var stmts []string
+const tenantReference = ` REFERENCES ormpp_tenants (tenant_id)`
+
+// foreignKeyFields: die Verweise, für die die Tabelle eines CRUD-Models einen
+// Fremdschlüssel trägt. Keiner auf ES-Read-Models (rebuildbare Artefakte) und
+// keiner auf partitionierte Ziele — Prüfung dort engine-seitig.
+func (d *DB) foreignKeyFields(m *model, keepFK func(column string) bool) []*field {
+	var out []*field
 	for _, f := range m.fields {
-		switch {
-		case f.lookup:
-			// unique wie index laufen über die Blind-Index-Spalte —
-			// die Ciphertext-Spalte selbst bleibt indexfrei.
-			stmts = append(stmts, lookupIndexStmts(m, f, part, false)...)
-		case f.unique:
-			stmts = append(stmts, uniqueIndexSQL(m, []string{f.column}, part))
-		case f.indexed:
-			stmts = append(stmts, fmt.Sprintf("CREATE INDEX %q ON %q (%s)",
-				fmt.Sprintf("ix_%s_%s", m.table, f.column), m.table, quoteAll(f.column)))
+		if f.ref != nil && f.ref.kind != kindEventSourced && !d.partModel(f.ref) && (keepFK == nil || keepFK(f.column)) {
+			out = append(out, f)
 		}
 	}
-	for _, set := range m.opts.uniques {
-		stmts = append(stmts, uniqueIndexSQL(m, columnsOf(m, set), part))
-	}
-	for _, set := range m.opts.indexes {
-		cols := columnsOf(m, set)
-		stmts = append(stmts, fmt.Sprintf("CREATE INDEX %q ON %q (%s)",
-			fmt.Sprintf("ix_%s_%s", m.table, strings.Join(cols, "_")), m.table, quoteAll(cols...)))
+	return out
+}
+
+func foreignKeyClause(f *field) string {
+	return fmt.Sprintf("FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s",
+		f.column, f.ref.table, f.ref.pkColumn(), f.refOn.sql())
+}
+
+// withIndexes hängt an CREATE TABLE die Indizes und dann die Partitionen:
+// jede übernimmt die Indizes beim Anlegen, in ihrer Region.
+func (d *DB) withIndexes(m *model, create string, part bool) []string {
+	stmts := append([]string{create}, createIndexSQL(d.dial, modelIndexes(m, part))...)
+	if part {
+		stmts = append(stmts, d.dial.partitionSQL(m.table, d.regionPlacements())...)
 	}
 	return stmts
+}
+
+// addMissingIndexes legt fehlende eindeutige Indizes an: die Regel gilt, bevor
+// Migrate endet. Erst nach dem Backfill: ein neues unique-Feld trägt vorher in
+// allen Zeilen denselben Leerwert. Alles andere holt der Abgleich nach.
+func (d *DB) addMissingIndexes(ctx context.Context) error {
+	have, err := d.dial.indexes(d.q())
+	if err != nil {
+		return err
+	}
+	want, err := d.wantedIndexes()
+	if err != nil {
+		return err
+	}
+	var todo []indexSpec
+	for _, s := range want {
+		if s = s.besides(have); s.unique && !have[s.name].enforces(s) {
+			todo = append(todo, s)
+		}
+	}
+	earlier, err := d.declaredEarlier(ctx)
+	if err != nil {
+		return err
+	}
+	for _, s := range newNamesFirst(todo, have) {
+		if err := d.addIndex(ctx, s, s.contested && earlier(s)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addIndex: tolerated heißt, Dubletten in vorhandenen Daten meldet der Abgleich,
+// statt den Start aufzuhalten. Das gilt für Regeln, die sich einen Namen teilen
+// und schon früher deklariert waren: Sie galten bisher nicht alle.
+func (d *DB) addIndex(ctx context.Context, s indexSpec, tolerated bool) error {
+	err := constraintErr(d.dial.swapIndex(ctx, d, s), ErrInvalidReference)
+	if err == nil || tolerated && errors.Is(err, ErrUniqueConflict) {
+		return nil
+	}
+	if entryTooLarge(err) {
+		return d.tooLongValues(ctx, s, err)
+	}
+	return fmt.Errorf("orm: Index auf %s ergänzen: %w (%s)", s.table, err, s.createSQL(d.dial))
 }
 
 // esReadModelSQL erzeugt das Read-Model eines ES-Models: implizite "id" als
@@ -246,22 +360,17 @@ func esReadModelSQL(d *DB, m *model) []string {
 		cols = append(cols, esColumnDDL(dial, f))
 	}
 	if m.tenanted() {
-		cols = append(cols, `tenant_id TEXT NOT NULL REFERENCES ormpp_tenants (tenant_id)`)
+		cols = append(cols, `tenant_id TEXT NOT NULL`+tenantReference)
 	}
 	cols = append(cols,
 		`geo TEXT NOT NULL DEFAULT 'local'`,
 		fmt.Sprintf(`"aggregate_seq" %s NOT NULL DEFAULT 0`, dial.columnType(kInt)))
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table, strings.Join(cols, ",\n  "))
-	var stmts []string
 	if part {
 		create = fmt.Sprintf("CREATE TABLE %q (\n  %s,\n  PRIMARY KEY (%s)\n)%s",
 			m.table, strings.Join(cols, ",\n  "), quoteAll("id", "geo"), dial.partitionClause())
-		stmts = append(stmts, create)
-		stmts = append(stmts, dial.partitionSQL(m.table, d.regionPlacements())...)
-	} else {
-		stmts = append(stmts, create)
 	}
-	return append(stmts, indexStmts(m, part)...)
+	return d.withIndexes(m, create, part)
 }
 
 func esColumnDDL(dial dialect, f *field) string {
@@ -295,9 +404,8 @@ func esEventsSQL(dial dialect, m *model, regions []regionPlacement) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, part)}
-	stmts = append(stmts, dial.partitionSQL(t, regions)...)
-	return append(stmts,
-		fmt.Sprintf("CREATE UNIQUE INDEX %q ON %q (%s)", "ux_"+t+"_geo_seq", t, quoteAll("geo", "seq")))
+	stmts = append(stmts, eventIndexes(m)[0].createSQL(dial))
+	return append(stmts, dial.partitionSQL(t, regions)...)
 }
 
 // esArchiveSQL erzeugt die Archiv-Nebentabelle: gleiche Spalten wie der
@@ -328,11 +436,11 @@ func esArchiveSQL(d *DB, m *model) []string {
   "data" TEXT NOT NULL,
   PRIMARY KEY (%s)
 )%s`, t, intT, tenantCol, intT, intT, pk, clause)}
+	stmts = append(stmts, eventIndexes(m)[1].createSQL(dial))
 	if d.partModel(m) {
 		stmts = append(stmts, dial.partitionSQL(t, d.regionPlacements())...)
 	}
-	return append(stmts,
-		fmt.Sprintf("CREATE INDEX %q ON %q (%s)", "ix_"+t+"_geo_seq", t, quoteAll("geo", "seq")))
+	return stmts
 }
 
 // esSnapshotsSQL erzeugt die Snapshot-Tabelle eines ES-Models. Nicht
@@ -365,61 +473,6 @@ func esSnapshotsSQL(d *DB, m *model) []string {
 	return stmts
 }
 
-// uniqueIndexSQL bezieht tenant_id automatisch ein: Eindeutigkeit gilt pro
-// Tenant. Auf partitionierten Tabellen zusätzlich geo (Pflicht des
-// Partitionsschlüssels) — die tenant-globale Eindeutigkeit sichert dort
-// checkUniques vor dem Schreiben.
-func uniqueIndexSQL(m *model, cols []string, part bool) string {
-	full := cols
-	if m.tenanted() {
-		full = append([]string{"tenant_id"}, cols...)
-	}
-	if part {
-		full = append(append([]string{}, full...), "geo")
-	}
-	return fmt.Sprintf("CREATE UNIQUE INDEX %q ON %q (%s)",
-		fmt.Sprintf("ux_%s_%s", m.table, strings.Join(cols, "_")), m.table, quoteAll(full...))
-}
-
-// lookupIndexStmts erzeugt die Index-DDL einer Blind-Index-Spalte —
-// unique gemäß Feld-Tag, additiv (Migrate auf Bestandstabellen) mit
-// IF NOT EXISTS statt Neuanlage.
-func lookupIndexStmts(m *model, f *field, part, additive bool) []string {
-	lc := f.lookupColumn()
-	ine := ""
-	if additive {
-		ine = "IF NOT EXISTS "
-	}
-	if f.unique {
-		full := []string{lc}
-		if m.tenanted() {
-			full = append([]string{"tenant_id"}, full...)
-		}
-		if part {
-			full = append(full, "geo")
-		}
-		return []string{fmt.Sprintf("CREATE UNIQUE INDEX %s%q ON %q (%s)",
-			ine, fmt.Sprintf("ux_%s_%s", m.table, lc), m.table, quoteAll(full...))}
-	}
-	return []string{fmt.Sprintf("CREATE INDEX %s%q ON %q (%s)",
-		ine, fmt.Sprintf("ix_%s_%s", m.table, lc), m.table, quoteAll(lc))}
-}
-
-// columnsOf bildet Feldnamen auf ihre Query-Spalten ab — bei lookup-Feldern
-// die Index-Spalte (Model-Uniques/-Indizes vergleichen den Blind-Index).
-func columnsOf(m *model, fieldNames []string) []string {
-	cols := make([]string, len(fieldNames))
-	for i, fn := range fieldNames {
-		f := m.fieldByName(fn)
-		if f.lookup {
-			cols[i] = f.lookupColumn()
-		} else {
-			cols[i] = f.column
-		}
-	}
-	return cols
-}
-
 func quoteAll(cols ...string) string {
 	q := make([]string, len(cols))
 	for i, c := range cols {
@@ -437,15 +490,18 @@ func columnDDL(dial dialect, f *field, inCreate bool) string {
 		b.WriteString(" PRIMARY KEY")
 	}
 	if !f.nullable && !f.pk {
-		if inCreate {
-			b.WriteString(" NOT NULL")
-		} else {
-			// ALTER ADD COLUMN mit NOT NULL braucht einen Default für Bestandszeilen.
-			fmt.Fprintf(&b, " NOT NULL DEFAULT %s", dial.zeroLiteral(colKindOf(f)))
+		b.WriteString(" NOT NULL")
+		// ALTER ADD COLUMN mit NOT NULL braucht einen Default für die
+		// Bestandszeilen. Nur wenn das Feld keinen eigenen deklariert:
+		// zwei DEFAULT-Klauseln in einer Spaltendefinition sind ein
+		// Syntaxfehler (PG/YB: "multiple default values specified"), und
+		// der deklarierte ist ohnehin der bessere Wert.
+		if !inCreate && !f.hasDefault {
+			fmt.Fprintf(&b, " DEFAULT %s", zeroDefault(dial, f))
 		}
 	}
 	if f.hasDefault {
-		fmt.Fprintf(&b, " DEFAULT '%s'", strings.ReplaceAll(f.defaultVal, "'", "''"))
+		fmt.Fprintf(&b, " DEFAULT '%s'", strings.ReplaceAll(fmt.Sprint(defaultStored(f)), "'", "''"))
 	}
 	if len(f.enum) > 0 {
 		quoted := make([]string, len(f.enum))
@@ -455,6 +511,38 @@ func columnDDL(dial dialect, f *field, inCreate bool) string {
 		fmt.Fprintf(&b, " CHECK (%q IN (%s))", f.column, strings.Join(quoted, ", "))
 	}
 	return b.String()
+}
+
+// defaultStored ist der default-Wert, wie encodeField ihn speichert: Bool etwa
+// als 1 oder 0, denn die Spalte ist eine Zahl.
+func defaultStored(f *field) any {
+	if !f.defaultGo.IsValid() {
+		return f.defaultVal
+	}
+	v, err := encodeField(nil, f, cellRef{}, f.defaultGo)
+	if err != nil {
+		return f.defaultVal
+	}
+	return v
+}
+
+// zeroStored ist der Zero-Value von Zeit und ID, wie encodeField ihn in einer
+// Pflichtspalte speichert; sonst "".
+func zeroStored(kind decKind) string {
+	switch kind {
+	case dID:
+		return ID{}.String()
+	case dTime:
+		return time.Time{}.Format(timeFormat)
+	}
+	return ""
+}
+
+func zeroDefault(dial dialect, f *field) string {
+	if s := zeroStored(f.dk); s != "" {
+		return "'" + s + "'"
+	}
+	return dial.zeroLiteral(colKindOf(f))
 }
 
 // colKindOf klassifiziert ein Feld backend-neutral; den physischen Typ

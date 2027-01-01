@@ -153,7 +153,7 @@ Overhead vs. Roh-SQL (innerhalb desselben Laufs gemessen — die robuste Metrik;
 - **Speicherformate bleiben backend-neutral**: IDs/Zeit als TEXT, bool als BIGINT (0/1), `json`-Tag als JSONB auf PG/YB (TEXT auf SQLite) — Verhalten identisch, decodeField versteht beides.
 - **Platzhalter-Strategie:** Engine schreibt überall `?`; `dialq` rebindet pro Dialekt ($n auf PG/YB). String-Literale bleiben unangetastet.
 - **Offen (Phase 4b):** native `PARTITION BY LIST (geo)` der Event-Tabellen (erfordert Partition-Key im PK — Schemaänderung), Archiv-Partitionen/-Nebentabellen, `ormpp_geo_regions`-Lebenszyklus, Leases für Projektions-Worker über Instanzen hinweg (`FOR UPDATE SKIP LOCKED`-Optimierung), Typ-Wörterbuch-Registrierung unter paralleler Migration mehrerer Instanzen.
-- **Poison-Rows/Dead-Letter und `MigrationStatus`/`Health`** weiterhin Phase 5.
+- **Poison-Rows in der Nachlauf-Queue** werden zurückgestellt (Phase-3-Notizen); `MigrationStatus`/`Health` sind seit Phase 5 da.
 - **Geo-Sequenz: sperren statt wiederholen** (nachgezogen 2026-08-17). Die
   Vergabe lief als `MAX(seq)+1`; kollidierten zwei parallele Appends, sollte ein
   Retry es richten. Der trug zweimal nicht: (1) Die Erkennung prüfte den
@@ -200,7 +200,7 @@ Overhead vs. Roh-SQL (innerhalb desselben Laufs gemessen — die robuste Metrik;
 | 3.3 | Zustandsmaschine in `ormpp_schema_state` (current/target/phase) + Audit `ormpp_schema_history`: idle → expanding → backfill → dual-write → finalizing → idle | ✅ |
 | 3.4 | `MigrationTo`-Schritte: `ReplaceModel[Old,New]` (V-Suffix-Konvention, Scratch-Plan fürs Alt-Struct, Identitäts-/Scope-Erhalt) und `BatchScript` (Checkpoint-API auf `Batch`) | ✅ |
 | 3.5 | Backfill: batchweise, checkpointed (`ormpp_migration_progress`), drosselbar (`MigrationPlan`: BatchSize, `RowsPerSecond`), wiederaufnehmbar nach Absturz | ✅ |
-| 3.6 | Dual-Write-Nachlauf: Trigger auf Alt-Tabellen → `ormpp_dualwrite_queue`, Drain im Worker (at-least-once); Alt-Instanz-Schreibvorgänge landen laufend in der neuen Struktur | ✅ |
+| 3.6 | Dual-Write-Nachlauf: Trigger auf Alt-Tabellen → `ormpp_dualwrite_queue`, Drain im Worker (jeder Eintrag einmal); Alt-Instanz-Schreibvorgänge landen laufend in der neuen Struktur | ✅ |
 | 3.7 | `FinalizeMigration`: verweigert bei lebender Alt-Instanz (`ErrMigrationPending`), leert die Queue, droppt Alt-Tabellen und aus dem Struct entfernte deprecated-Spalten, Zustand → idle | ✅ |
 | 3.8 | `ormpp_deprecated`: Markierung bei expanding; Spalten fallen erst, wenn das Feld aus dem Struct entfernt ist (nächste Contract-Runde) | ✅ |
 | 3.9 | Verhaltens-Testsuite Phase 3 (`migration_test.go`, 5 Tests) — inkl. Meilenstein: zwei App-Generationen gleichzeitig gegen dieselbe DB durch eine komplette Expand/Contract-Migration | ✅ |
@@ -215,7 +215,7 @@ Overhead vs. Roh-SQL (innerhalb desselben Laufs gemessen — die robuste Metrik;
 - **Instanzregistrierung bei `Migrate`** (nicht bei `Open`): die deklarierte SchemaVersion steht erst nach `SchemaVersion(db, n)` fest. TTL 60 s, Heartbeat alle 5 s im Worker.
 - **Kein `target_checksum`:** Ändert jemand Modelle erneut, während dual-write läuft (gleiches Ziel, andere Checksum), wird das nicht erkannt — erst wieder nach Finalize. Notiert für Phase 5-Härtung.
 - **Backfill-Reihenfolge = Deklarationsreihenfolge** der Schritte; bei Referenzen zwischen ersetzten Modellen Schritte in Abhängigkeitsreihenfolge deklarieren.
-- **Poison-Rows in der Nachlauf-Queue** blockieren den Drain (Fehler → Retry im nächsten Durchlauf); Dead-Letter-Behandlung kommt mit der Observability (Phase 5).
+- **Poison-Rows in der Nachlauf-Queue** halten den Drain nicht auf: Ein Eintrag, der an seinen Daten scheitert, wird mit Fehlertext zurückgestellt und mit wachsendem Abstand wiederholt; nur spätere Einträge derselben Zeile warten. `MigrationStatus.Deferred` zählt sie, `FinalizeMigration` verlangt eine leere Queue.
 - **`ReplaceModel` setzt tenant-gebundene CRUD-Modelle voraus** (Alt- und Neu-Seite gleich gebunden); TenantFree-Umbauten laufen über `BatchScript`.
 
 ## Phase-2-Arbeitsplan (Reihenfolge)
@@ -268,7 +268,7 @@ Overhead vs. Roh-SQL (innerhalb desselben Laufs gemessen — die robuste Metrik;
   - Tenant-Regeln umgesetzt: Insert-Verifikation via Cache (`ErrUnknownTenant`, archiviert blockiert), write-once (nie im UPDATE), Scope in jeder Operation inkl. per-ID (fremder Tenant ⇒ `ErrNotFound`), `TenantFree`-Modelle.
   - Constraints: required/enum/default/immutable, `ref=` mit Engine-Prüfung + FK (`ondelete` restrict/cascade/setnull), Composite `Unique`/`Index` (Unique bezieht tenant_id ein).
   - Optimistisches Locking (`version`-Tag, `ErrVersionConflict` mit Existenz-Nachprüfung), `GetForUpdate` (`ErrRequiresTx`), `InsertMany` atomar/`Chunked`, `UpdateSet`/`Delete` mengenbasiert, `Iter()`-Streaming.
-  - Topologie: `Topology`/`Region`/`Placement` registriert Regionen; Daten-Geo-Validierung (`ErrRegionNotActive`, `ErrNoGeo` bei Mehr-Regionen ohne Geo); physisch kollabiert alles auf die eine SQLite-Datei (Geo-Spalte speichert das deklarierte Daten-Geo; Reads filtern NIE auf Geo).
+  - Topologie: `Topology`/`Region`/`Placement` registriert Regionen; Daten-Geo-Validierung (`ErrRegionNotActive`, `ErrNoGeo` bei Mehr-Regionen ohne Geo); physisch kollabiert alles auf die eine SQLite-Datei (Geo-Spalte speichert das deklarierte Daten-Geo; Reads filtern nur im Heimat-Kontext auf Geo, siehe docs/guides/geo.md).
 
 ## Bewusste Phase-1-Auslassungen (kommen laut Roadmap später)
 
@@ -282,7 +282,7 @@ Overhead vs. Roh-SQL (innerhalb desselben Laufs gemessen — die robuste Metrik;
 
 - Paket: alles im Root-Package `orm` (Import-Pfad laut API.md); Interna klein gehalten, später ggf. `internal/`.
 - Tabellennamen: snake_case des Struct-Namens (`ProviderAccount` → `provider_account`); Spalten: snake_case des Feldnamens mit Akronym-Behandlung (`APIKey` → `api_key`).
-- Implizite Spalten: `tenant_id TEXT NOT NULL` (außer TenantFree), `geo TEXT NOT NULL DEFAULT 'local'`. Reads filtern auf Tenant, **nie** auf Geo (Geo ist Platzierung, kein Sicherheits-Scope).
+- Implizite Spalten: `tenant_id TEXT NOT NULL` (außer TenantFree), `geo TEXT NOT NULL DEFAULT 'local'`. Reads filtern auf Tenant; auf Geo nur im Heimat-Kontext (Partitionsbeschneidung, kein Sicherheits-Scope).
 - Unique-Constraints beziehen `tenant_id` automatisch ein (Eindeutigkeit pro Tenant).
 - Zeit als TEXT (RFC3339Nano), IDs als TEXT (UUID-String), bool als INTEGER, `json`-Tag als TEXT.
 - UUIDv7 selbst implementiert (crypto/rand) — keine Abhängigkeit auf uuid-Lib; einzige externe Dependency: modernc.org/sqlite (CGO-frei).

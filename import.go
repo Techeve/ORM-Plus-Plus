@@ -1,12 +1,12 @@
 package orm
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
-	"reflect"
-	"time"
+	"log/slog"
+	"slices"
 )
 
 // Import spielt einen Export-Strom (Format von Export) zurück in einen
@@ -15,10 +15,19 @@ import (
 // Ersetzen, nicht mischen — und zwar mit erkennbarem Zwischenzustand:
 // Der Tenant steht während des Imports auf Status "importing"; jeder
 // Schreibzugriff scheitert in dieser Zeit mit ErrImportIncomplete. Bricht
-// der Import ab, bleibt der Status stehen: der Tenant ist danach
-// nachweislich unvollständig statt still halb gefüllt. Ein erneuter
-// Import räumt den Rest weg und läuft von vorn — Wiederholen führt also
-// zum korrekten Endstand.
+// der Import ab, nachdem er gelöscht oder geschrieben hat, bleibt der Status
+// stehen: der Tenant ist danach nachweislich unvollständig statt still halb
+// gefüllt. Ein erneuter Import räumt den Rest weg und läuft von vorn —
+// Wiederholen führt also zum korrekten Endstand.
+//
+// Je Tenant läuft ein Import oder Purge, ein zweiter bekommt ErrTenantBusy.
+// Laufen weitere Instanzen, wartet der Import vor dem Leeren, bis deren
+// Tenant-Cache verfallen ist. Ein Archive während des Imports bleibt gültig.
+//
+// Vor jeder Änderung wird der ganze Strom geprüft, samt Falten der Aggregate:
+// Scheitert er, bleibt der Tenant, wie er war. Ein io.ReadSeeker wird dafür
+// zweimal gelesen, sonst wandert der Strom verschlüsselt in eine Zwischendatei
+// (os.TempDir).
 //
 // Der Zielzustand des Tenants entscheidet über den Einstieg:
 //
@@ -37,77 +46,183 @@ import (
 //     dieselbe Semantik wie MoveTenant. Bei mehreren Regionen ist
 //     orm.WithGeo Pflicht (ErrNoGeo), sonst zerstreute ein Rückspielen
 //     die Daten wieder über die Regionen.
-//   - Read-Models werden NICHT aus dem Strom übernommen, sondern aus den
-//     importierten Events neu projiziert — sie sind abgeleiteter Zustand,
-//     und nur so ist das Ergebnis garantiert konsistent.
+//   - Read-Models und Snapshots werden NICHT aus dem Strom übernommen: Die
+//     Read-Models entstehen aus den importierten Events, Snapshots legt der
+//     Worker an. Nur so ist das Ergebnis garantiert konsistent.
 //   - Events landen am Ende der Geo-Sequenz der Zielregion. Ein Append
 //     nach dem Import setzt damit nahtlos fort, und Projektionen sehen
 //     die importierten Events als Nachzügler (at-least-once).
+//   - Jeder Satz wird vor dem Schreiben geprüft (ErrInvalidExport): gültige
+//     IDs, Jahre 0 bis 9999, lesbare Payloads und Snapshots, Ereignisse je
+//     Aggregat beieinander und lückenlos ab 1, speicherbare Werte, enum und
+//     unique, höchstens 64 MiB je Satz.
+//   - Aggregate, Zeilen- und Ereignis-IDs gehören über alle Regionen nur einem
+//     Tenant; sonst ErrUniqueConflict.
+//   - Verweise gelten nur innerhalb des Tenants (ErrInvalidReference). Ein
+//     Ziel, das es nirgends gibt und auf das kein Fremdschlüssel zeigt
+//     (ES-Aggregat, partitioniertes Ziel), ist ein verwaister Verweis aus dem
+//     Bestand: er wird übernommen und am Ende mit slog.Warn gemeldet.
 //   - Der Vorgang wird in ormpp_schema_history auditiert (wie Purge).
 func (t *TenantRegistry) Import(ctx context.Context, id ID, r io.Reader, opts ...ImportOption) error {
 	d := t.d
 	if !d.migrated {
 		return fmt.Errorf("orm: Migrate muss vor Import laufen")
 	}
-	cfg := importCfg{}
+	job, err := t.newImportJob(ctx, id, opts)
+	if err != nil {
+		return err
+	}
+	held, release, err := t.claimTenant(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := job.replace(held, r); err != nil {
+		return err
+	}
+	job.reportOrphans()
+	_, err = d.q().ExecContext(ctx, `
+		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
+		VALUES (?, 'tenant-import', ?, ?, ?)`,
+		d.schemaVersion, id.String(), nowUTC().Format(timeFormat), d.instanceID.String())
+	return err
+}
+
+// importJob ist der Import eines belegten Tenants.
+type importJob struct {
+	t             *TenantRegistry
+	id            ID
+	geo, replicas string
+	cfg           importCfg
+
+	orphans  map[string]int // übernommene Verweise ohne Ziel je Model.Feld
+	token    string         // kennzeichnet die eigene Marke
+	previous string         // Status vor dem Import
+	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
+	digest   []byte         // Prüfsumme des geprüften Stroms
+	changed  bool           // es wurde schon gelöscht oder geschrieben
+}
+
+func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportOption) (*importJob, error) {
+	d := t.d
+	j := &importJob{t: t, id: id, token: NewID().String(), orphans: map[string]int{}}
 	for _, o := range opts {
-		o(&cfg)
+		o(&j.cfg)
 	}
-	info, err := t.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	geo, err := d.dataGeo(ctx)
-	if err != nil {
-		return err
+	var err error
+	if j.geo, err = d.dataGeo(ctx); err != nil {
+		return nil, err
 	}
 	// GeoFlexible: die Replikat-Liste kommt wie bei jedem anderen Schreiben
 	// aus dem Context (der Export trägt sie nicht — sie ist Platzierung,
 	// keine Nutzdaten).
 	g, _ := geoFrom(ctx)
-	replicas, err := d.replicasJSON(g)
+	if j.replicas, err = d.replicasJSON(g); err != nil {
+		return nil, err
+	}
+	return j, nil
+}
+
+// replace markiert den Tenant, leert ihn und schreibt den Strom hinein. Hält
+// der Tenant Daten, muss vorher der ganze Strom bestehen.
+func (j *importJob) replace(ctx context.Context, r io.Reader) error {
+	info, err := j.t.Get(ctx, j.id)
 	if err != nil {
 		return err
 	}
+	hasData, err := j.t.d.tenantHasData(ctx, j.id)
+	if err != nil {
+		return err
+	}
+	if info.Status == "active" && hasData != "" {
+		return errNotEmpty(hasData)
+	}
+	replay, done, err := checkThenReplay(r, func(r io.Reader) error { return j.checkStream(ctx, r) })
+	if err != nil {
+		return err
+	}
+	defer done()
+	j.previous = info.Status
+	if err := j.mark(ctx); err != nil {
+		return err
+	}
+	if err := j.write(ctx, replay); err != nil {
+		j.discardEvents(ctx)
+		j.abandon(ctx)
+		return err
+	}
+	return j.unmark(ctx, "")
+}
 
-	switch info.Status {
-	case "active":
-		tbl, err := d.tenantHasData(ctx, id)
-		if err != nil {
+func errNotEmpty(table string) error {
+	return fmt.Errorf("%w: %s hält noch Zeilen — Tenant vorher archivieren (Import ersetzt dann) oder purgen",
+		ErrTenantNotEmpty, table)
+}
+
+func (j *importJob) write(ctx context.Context, r io.Reader) error {
+	if err := j.t.awaitStaleCaches(ctx); err != nil {
+		return err
+	}
+	if err := j.clear(ctx); err != nil {
+		return err
+	}
+	j.cleared = true
+	return j.load(ctx, r)
+}
+
+// discardEvents nimmt nach einem Abbruch die geschriebenen Ereignisse samt
+// Abgeleitetem wieder heraus: Im gemeinsamen Log falteten Worker sie sonst weiter.
+func (j *importJob) discardEvents(ctx context.Context) {
+	if !j.cleared {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	err := j.t.d.Tx(ctx, func(tx Tx) error {
+		if err := j.fence(ctx, tx.q()); err != nil {
 			return err
 		}
-		if tbl != "" {
-			return fmt.Errorf("%w: %s hält noch Zeilen — Tenant vorher archivieren (Import ersetzt dann) oder purgen",
-				ErrTenantNotEmpty, tbl)
+		return j.t.d.deleteEventData(ctx, tx.q(), j.id)
+	})
+	if err != nil {
+		slog.Warn("orm: Import: Ereignisse des Abbruchs bleiben liegen", "tenant", j.id, "error", err)
+	}
+}
+
+// clear leert den Tenant. Ein aktiver muss noch leer sein: bis hierhin konnte
+// eine Instanz mit altem Cache schreiben.
+func (j *importJob) clear(ctx context.Context) error {
+	d := j.t.d
+	hasData, err := d.tenantHasData(ctx, j.id)
+	if err != nil {
+		return err
+	}
+	if j.previous == "active" {
+		if hasData != "" {
+			return errNotEmpty(hasData)
 		}
-	case "archived", "importing":
-		if err := d.wipeTenant(ctx, id); err != nil {
+		return nil
+	}
+	err = d.Tx(ctx, func(tx Tx) error {
+		if err := j.fence(ctx, tx.q()); err != nil {
 			return err
 		}
-	default:
-		return fmt.Errorf("orm: Import: unerwarteter Tenant-Status %q", info.Status)
+		return d.deleteTenantData(ctx, tx, j.id)
+	})
+	if err == nil && hasData != "" {
+		j.changed = true
 	}
-
-	if err := t.beginImport(ctx, id); err != nil {
-		return err
-	}
-	if err := t.runImport(ctx, id, geo, replicas, r, cfg); err != nil {
-		return err
-	}
-	if err := t.finishImport(ctx, id); err != nil {
-		return err
-	}
-	_, err = d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_schema_history (version, phase_from, phase_to, applied_at, applied_by)
-		VALUES (?, 'tenant-import', ?, ?, ?)`,
-		d.schemaVersion, id.String(), nowUTC().Format(time.RFC3339Nano), d.instanceID.String())
 	return err
 }
 
 // ImportOption konfiguriert einen Import.
 type ImportOption func(*importCfg)
 
-type importCfg struct{ allowDrift bool }
+type importCfg struct{ allowDrift, allowUnsigned bool }
+
+// AllowUnsigned lässt einen Auszug zu, der keine Unterschrift trägt (älterer
+// Stand) oder dessen Schlüssel diese Anlage nicht kennt. Eine Unterschrift, die
+// bei bekanntem Schlüssel nicht passt, wird immer abgelehnt.
+func AllowUnsigned() ImportOption { return func(c *importCfg) { c.allowUnsigned = true } }
 
 // AllowSchemaDrift lässt einen Export zu, dessen Schemastand nicht dem
 // aktuellen entspricht. Ohne diese Option lehnt Import ab
@@ -123,294 +238,129 @@ func AllowSchemaDrift() ImportOption { return func(c *importCfg) { c.allowDrift 
 
 const importBatch = 500
 
-// importRecord ist eine Zeile des Export-Stroms.
-type importRecord struct {
-	Type  string          `json:"type"`
-	Model string          `json:"model"`
-	Data  json.RawMessage `json:"data"`
-
-	// Kopfzeile (seit v1.2.0; ältere Exporte tragen sie nicht).
-	SchemaVersion *int   `json:"schema_version"`
-	Models        string `json:"models"`
-}
-
-type importEvent struct {
-	ID           string          `json:"id"`
-	Type         string          `json:"type"`
-	Subject      string          `json:"subject"`
-	Time         time.Time       `json:"time"`
-	Data         json.RawMessage `json:"data"`
-	AggregateSeq int64           `json:"aggregateseq"`
-}
-
-type importSnapshot struct {
-	AggregateID  string          `json:"aggregate_id"`
-	AggregateSeq int64           `json:"aggregate_seq"`
-	TakenAt      string          `json:"taken_at"`
-	State        json.RawMessage `json:"state"`
-}
-
-// pending sammelt einen Stapel, der in EINER Transaktion landet — der
-// Strom wird nie ganz in den Speicher gelesen (Exporte großer Tenants
-// sind hunderte MB).
-type pending struct {
-	rows   []pendingRow
-	events []pendingEvent
-	snaps  []pendingSnap
-}
-
-type pendingRow struct {
-	m    *model
-	cols []string
-	vals []any
-}
-
-type pendingEvent struct {
-	m        *model
-	aggID    string
-	aggSeq   int64
-	eventID  string
-	occurred string
-	typeID   int64
-	data     string
-}
-
-type pendingSnap struct {
-	m *model
-	s importSnapshot
-}
-
-func (p *pending) len() int { return len(p.rows) + len(p.events) + len(p.snaps) }
-
-func (t *TenantRegistry) runImport(ctx context.Context, id ID, geo, replicas string, r io.Reader, cfg importCfg) error {
-	d := t.d
-	dec := json.NewDecoder(r)
-	var p pending
+// load schreibt den Strom in den geleerten Tenant.
+func (j *importJob) load(ctx context.Context, r io.Reader) error {
+	d := j.t.d
+	var links []selfLink
 	esSeen := map[*model]bool{}
-	first := true
-	// Nur Exporte ab v1.2.0 tragen eine Schlusszeile; ältere sind auf
-	// Vollständigkeit nicht prüfbar.
-	terminated, sawEnd := false, false
-
-	for {
-		var rec importRecord
-		if err := dec.Decode(&rec); err == io.EOF {
-			break
-		} else if err != nil {
-			return fmt.Errorf("orm: Import: Strom lesen: %w", err)
+	s := j.stream(r)
+	err := s.batches(func(p *pending) error {
+		var taken []selfLink
+		for _, row := range p.rows {
+			taken = append(taken, row.takeSelfLinks()...)
 		}
-		if first {
-			if rec.Type != "tenant" {
-				return fmt.Errorf("orm: Import: erste Zeile ist %q, erwartet die Kopfzeile \"tenant\"", rec.Type)
-			}
-			if err := d.checkExportSchema(rec, cfg); err != nil {
-				return err
-			}
-			terminated = rec.SchemaVersion != nil
-			first = false
-			continue
+		links = append(links, taken...)
+		for _, e := range p.events {
+			esSeen[e.m] = true
 		}
-		switch {
-		case rec.Type == "tenant":
-			return fmt.Errorf("orm: Import: zweite Kopfzeile im Strom")
-		case rec.Type == "end":
-			sawEnd = true
-			continue
-		case sawEnd:
-			return fmt.Errorf("orm: Import: Sätze nach der Schlusszeile")
-		}
-
-		m := d.reg.byName[rec.Model]
-		if m == nil {
-			return fmt.Errorf("orm: Import: Model %q ist nicht registriert", rec.Model)
-		}
-		if !m.tenanted() {
-			return fmt.Errorf("orm: Import: Model %q ist TenantFree und gehört nicht in einen Tenant-Export", rec.Model)
-		}
-		switch rec.Type {
-		case "row":
-			// Read-Model-Zeilen sind abgeleitet: sie werden aus den
-			// importierten Events neu projiziert, nicht übernommen.
-			if m.kind == kindEventSourced {
-				continue
-			}
-			pr, err := d.importRow(m, rec.Data, id, geo, replicas)
-			if err != nil {
-				return err
-			}
-			p.rows = append(p.rows, pr)
-		case "event":
-			pe, err := d.importEvent(m, rec.Data)
-			if err != nil {
-				return err
-			}
-			p.events = append(p.events, pe)
-			esSeen[m] = true
-		case "snapshot":
-			var s importSnapshot
-			if err := json.Unmarshal(rec.Data, &s); err != nil {
-				return fmt.Errorf("orm: Import: Snapshot %s: %w", m.name, err)
-			}
-			p.snaps = append(p.snaps, pendingSnap{m: m, s: s})
-			esSeen[m] = true
-		default:
-			return fmt.Errorf("orm: Import: unbekannter Satztyp %q", rec.Type)
-		}
-
-		if p.len() >= importBatch {
-			if err := d.flushImport(ctx, &p, id, geo); err != nil {
-				return err
-			}
-		}
-	}
-	if first {
-		return fmt.Errorf("orm: Import: leerer Strom (keine Kopfzeile)")
-	}
-	if terminated && !sawEnd {
-		return fmt.Errorf("%w: Schlusszeile fehlt — der Strom ist abgeschnitten", ErrImportIncomplete)
-	}
-	if err := d.flushImport(ctx, &p, id, geo); err != nil {
+		return j.flush(ctx, p, taken)
+	})
+	if err != nil {
 		return err
 	}
-
+	// Der Strom wurde zweimal gelesen: Eingespielt sein darf nur, was geprüft ist.
+	if j.digest != nil && !bytes.Equal(j.digest, s.digest.Sum(nil)) {
+		return invalidExport("der Strom hat sich zwischen Prüfung und Einspielen geändert")
+	}
+	for part := range slices.Chunk(links, importBatch) {
+		var orphans map[string]int
+		err := d.Tx(ctx, func(tx Tx) (err error) {
+			if err := j.fence(ctx, tx.q()); err != nil {
+				return err
+			}
+			orphans, err = j.restoreSelfLinks(ctx, tx, part)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		j.countOrphans(orphans)
+	}
 	// Read-Models aus den importierten Events aufbauen.
 	for m := range esSeen {
-		if err := d.reprojectTenant(ctx, m, id, geo); err != nil {
+		if err := d.reprojectTenant(ctx, m, j.id, j.geo); err != nil {
 			return fmt.Errorf("orm: Import: Read-Model %s aufbauen: %w", m.name, err)
 		}
 	}
 	return nil
 }
 
-// checkExportSchema vergleicht den Schemastand des Exports mit dem
-// aktuellen. Exporte ohne Kopfangabe (vor v1.2.0) gelten als unbekannt.
-func (d *DB) checkExportSchema(rec importRecord, cfg importCfg) error {
-	if cfg.allowDrift {
-		return nil
-	}
-	if rec.SchemaVersion == nil {
-		return fmt.Errorf("%w: Export ohne Schemaangabe (vor v1.2.0) — Stand nicht prüfbar, "+
-			"mit orm.AllowSchemaDrift() bewusst zulassen", ErrExportSchemaMismatch)
-	}
-	if *rec.SchemaVersion != d.schemaVersion {
-		return fmt.Errorf("%w: Export hat Schemaversion %d, diese Anlage %d",
-			ErrExportSchemaMismatch, *rec.SchemaVersion, d.schemaVersion)
-	}
-	if sum := d.reg.checksum(); rec.Models != "" && rec.Models != sum {
-		return fmt.Errorf("%w: Modelle weichen ab (Export %s, Anlage %s) bei gleicher Schemaversion %d",
-			ErrExportSchemaMismatch, rec.Models, sum, d.schemaVersion)
+// insertPending schreibt Zeilen in ihrer Reihenfolge; aufeinander folgende
+// desselben Models gehen zusammen.
+func insertPending(ctx context.Context, h Handle, rows []pendingRow) error {
+	for len(rows) > 0 {
+		first := rows[0]
+		var vals [][]any
+		for len(rows) > 0 && rows[0].m == first.m {
+			vals, rows = append(vals, rows[0].vals), rows[1:]
+		}
+		if err := insertRows(ctx, h, first.m.sqlc.rows, vals); err != nil {
+			return fmt.Errorf("orm: Import: %s einfügen: %w", first.m.name, err)
+		}
 	}
 	return nil
 }
 
-// importRow dekodiert eine Zeile und kodiert sie für das Ziel — dabei
-// werden encrypted-Felder mit dem aktuellen Schlüssel neu verschlüsselt.
-func (d *DB) importRow(m *model, raw json.RawMessage, tenant ID, geo, replicas string) (pendingRow, error) {
-	inst := reflect.New(m.goType)
-	if err := json.Unmarshal(raw, inst.Interface()); err != nil {
-		return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s: %w", m.name, err)
+// insertEvents hängt Events in ihrer Reihenfolge ans Ende der Zielregion.
+func (d *DB) insertEvents(ctx context.Context, tx Tx, events []pendingEvent, tenant ID, geo string) error {
+	rows := map[*model][][]any{}
+	for _, e := range events {
+		rows[e.m] = append(rows[e.m],
+			[]any{e.aggID, e.aggSeq, geo, e.eventID, e.occurred, e.typeID, e.data, tenant.String()})
 	}
-	rv := inst.Elem()
-	cols := make([]string, 0, len(m.fields)+3)
-	vals := make([]any, 0, len(m.fields)+3)
-	for _, f := range m.fields {
-		v, err := encodeField(d, f, rv.FieldByIndex(f.index))
-		if err != nil {
-			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s: %w", m.name, f.name, err)
+	for _, m := range d.reg.ordered {
+		if len(rows[m]) == 0 {
+			continue
 		}
-		cols = append(cols, f.column)
-		vals = append(vals, v)
-	}
-	// Lookup-Indizes sind abgeleitete Daten: beim Import mit dem AKTUELLEN
-	// Schlüssel neu berechnen — ein Import ist damit nebenbei der Weg, die
-	// Indizes nach einem Schlüsselwechsel nachzuziehen.
-	for _, f := range m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-		if err != nil {
-			return pendingRow{}, fmt.Errorf("orm: Import: Zeile %s.%s (lookup): %w", m.name, f.name, err)
+		if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+			return err
 		}
-		cols = append(cols, f.lookupColumn())
-		vals = append(vals, v)
+		top, err := d.lastGeoSeq(ctx, tx.q(), m, geo)
+		if err != nil {
+			return err
+		}
+		for i := range rows[m] {
+			top++
+			rows[m][i] = append(rows[m][i], top)
+		}
+		if err := insertRows(ctx, tx, m.es.rows, rows[m]); err != nil {
+			return fmt.Errorf("orm: Import: Events von %s einfügen: %w", m.name, err)
+		}
 	}
-	cols = append(cols, "tenant_id", "geo")
-	vals = append(vals, tenant.String(), geo)
-	if m.opts.geoMode == geoFlexible {
-		cols = append(cols, "geo_replicas")
-		vals = append(vals, replicas)
-	}
-	return pendingRow{m: m, cols: cols, vals: vals}, nil
+	return nil
 }
 
-func (d *DB) importEvent(m *model, raw json.RawMessage) (pendingEvent, error) {
-	var ev importEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return pendingEvent{}, fmt.Errorf("orm: Import: Event %s: %w", m.name, err)
-	}
-	typeID, ok := d.esTypes.idOf(ev.Type)
-	if !ok {
-		return pendingEvent{}, fmt.Errorf("%w: %q (%s) — der Typ ist in dieser Anlage nicht deklariert",
-			ErrUnknownEventType, ev.Type, m.name)
-	}
-	if ev.Subject == "" || ev.AggregateSeq < 1 {
-		return pendingEvent{}, fmt.Errorf("orm: Import: Event %s ohne Aggregat-Bezug (subject=%q, aggregateseq=%d)",
-			m.name, ev.Subject, ev.AggregateSeq)
-	}
-	return pendingEvent{
-		m: m, aggID: ev.Subject, aggSeq: ev.AggregateSeq, eventID: ev.ID,
-		occurred: ev.Time.UTC().Format(time.RFC3339Nano), typeID: typeID, data: string(ev.Data),
-	}, nil
-}
-
-// flushImport schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
+// flush schreibt einen Stapel in einer Transaktion. Die Geo-Sequenz
 // der Events wird erst hier vergeben — am Ende der Zielregion, wie beim
 // Umzug (siehe moveEvents).
-func (d *DB) flushImport(ctx context.Context, p *pending, tenant ID, geo string) error {
-	if p.len() == 0 {
-		return nil
-	}
-	err := d.Tx(ctx, func(tx Tx) error {
+func (j *importJob) flush(ctx context.Context, p *pending, links []selfLink) error {
+	d, tenant, geo := j.t.d, j.id, j.geo
+	var orphans map[string]int
+	err := d.Tx(ctx, func(tx Tx) (err error) {
 		q := tx.q()
-		for _, r := range p.rows {
-			if _, err := q.ExecContext(ctx, insertSQL(r.m.table, r.cols), r.vals...); err != nil {
-				return fmt.Errorf("orm: Import: %s einfügen: %w", r.m.name, err)
-			}
+		if err := j.fence(ctx, q); err != nil {
+			return err
 		}
-		tops := map[*model]int64{}
-		for _, e := range p.events {
-			top, ok := tops[e.m]
-			if !ok {
-				if err := q.QueryRowContext(ctx, e.m.es.sqlGeoSeq, geo).Scan(&top); err != nil {
-					return err
-				}
-			}
-			top++
-			tops[e.m] = top
-			args := []any{e.aggID, e.aggSeq, geo, top, e.eventID, e.occurred, e.typeID, e.data}
-			if e.m.tenanted() {
-				args = append(args, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, e.m.es.sqlInsert, args...); err != nil {
-				return fmt.Errorf("orm: Import: Event %s einfügen: %w", e.m.name, err)
-			}
+		if err := j.claimIDs(ctx, q, p); err != nil {
+			return err
 		}
-		for _, s := range p.snaps {
-			cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
-			vals := []any{s.s.AggregateID, s.s.AggregateSeq, geo, s.s.TakenAt, []byte(s.s.State)}
-			if s.m.tenanted() {
-				cols = append(cols, "tenant_id")
-				vals = append(vals, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, insertSQL(esSnapsTable(s.m), cols), vals...); err != nil {
-				return fmt.Errorf("orm: Import: Snapshot %s einfügen: %w", s.m.name, err)
-			}
+		if orphans, err = j.checkRefs(ctx, tx, p); err != nil {
+			return err
 		}
-		return nil
+		if err := j.checkKeptSelfLinks(ctx, q, links); err != nil {
+			return err
+		}
+		if err := insertPending(ctx, tx, p.rows); err != nil {
+			return err
+		}
+		// Events zuletzt: Ab hier ist die Region bis zum Commit für alle gesperrt.
+		return d.insertEvents(ctx, tx, p.events, tenant, geo)
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		j.changed = true
+		j.countOrphans(orphans)
 	}
-	p.rows, p.events, p.snaps = nil, nil, nil
-	return nil
+	return err
 }
 
 // reprojectTenant baut das Read-Model eines ES-Models für einen Tenant aus
@@ -446,8 +396,9 @@ func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo strin
 		cursor = ids[len(ids)-1]
 		err = d.Tx(ctx, func(tx Tx) error {
 			for _, aggID := range ids {
-				if err := d.projectAggregate(ctx, tx.q(), m, aggID, tenant, geo); err != nil {
-					return err
+				err := withoutPanic(func() error { return d.projectAggregate(ctx, tx.q(), m, aggID, tenant, geo) })
+				if err != nil {
+					return fmt.Errorf("orm: Aggregat %s: %w", aggID, err)
 				}
 			}
 			return nil
@@ -458,47 +409,14 @@ func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo strin
 	}
 }
 
-// --- Tenant-Zustand ---
-
-// beginImport markiert den Tenant als „im Import" — die Marke bleibt bei
-// einem Abbruch stehen und macht ihn erkennbar unvollständig. Der
-// Tenant-Status geht zusätzlich auf archived, damit auch eine Instanz mit
-// altem Cache keine Schreibzugriffe durchlässt.
-func (t *TenantRegistry) beginImport(ctx context.Context, id ID) error {
-	if _, err := t.d.q().ExecContext(ctx,
-		`UPDATE ormpp_tenants SET status = 'archived' WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	if _, err := t.d.q().ExecContext(ctx, `
-		INSERT INTO ormpp_tenant_imports (tenant_id, started_at, started_by) VALUES (?, ?, ?)
-		ON CONFLICT (tenant_id) DO UPDATE SET started_at = excluded.started_at, started_by = excluded.started_by`,
-		id.String(), nowUTC().Format(time.RFC3339Nano), t.d.instanceID.String()); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	t.cache[id] = "importing"
-	t.mu.Unlock()
-	return nil
-}
-
-func (t *TenantRegistry) finishImport(ctx context.Context, id ID) error {
-	if _, err := t.d.q().ExecContext(ctx,
-		`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	if _, err := t.d.q().ExecContext(ctx,
-		`UPDATE ormpp_tenants SET status = 'active' WHERE tenant_id = ?`, id.String()); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	t.cache[id] = "active"
-	t.mu.Unlock()
-	return nil
-}
-
-// tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält.
+// tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält; es
+// zählt alles, was deleteTenantData löscht.
 func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
-	for _, tbl := range d.tenantTables() {
+	tables := d.tenantTables()
+	for tbl := range d.replacedTables() {
+		tables = append(tables, tbl)
+	}
+	for _, tbl := range append(tables, dualWriteTables...) {
 		var n int
 		if err := d.qr().QueryRowContext(ctx,
 			fmt.Sprintf(`SELECT COUNT(*) FROM %q WHERE "tenant_id" = ?`, tbl), id.String()).Scan(&n); err != nil {
@@ -509,6 +427,39 @@ func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// dualWriteTables halten je Tenant, was ein laufender Umbau noch nachzieht.
+var dualWriteTables = []string{"ormpp_dualwrite_queue", "ormpp_dualwrite_ids"}
+
+// replacedTables sind die Alt-Tabellen mit Tenants eines laufenden Umbaus.
+func (d *DB) replacedTables() map[string]*model {
+	tables := map[string]*model{}
+	for tbl, cr := range d.replaces() {
+		if cr.oldM.tenanted() {
+			tables[tbl] = cr.oldM
+		}
+	}
+	return tables
+}
+
+// deleteEventData löscht Ereignisse, Snapshots und Read-Models eines Tenants.
+func (d *DB) deleteEventData(ctx context.Context, q queryer, id ID) error {
+	for _, m := range d.reg.ordered {
+		if m.kind != kindEventSourced || !m.tenanted() {
+			continue
+		}
+		for _, tbl := range []string{m.table, esEventsTable(m), esArchiveTable(m), esSnapsTable(m)} {
+			if _, err := q.ExecContext(ctx,
+				fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), id.String()); err != nil {
+				return fmt.Errorf("orm: %s leeren: %w", tbl, err)
+			}
+		}
+		if err := d.capCheckpoints(ctx, q, m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // tenantTables listet alle Tabellen mit tenant_id — in Löschreihenfolge
@@ -532,19 +483,16 @@ func (d *DB) tenantTables() []string {
 	return out
 }
 
-// wipeTenant löscht alle Daten eines Tenants, lässt die Tenant-Zeile aber
-// stehen (anders als Purge, das auch den Namen entfernt).
-func (d *DB) wipeTenant(ctx context.Context, id ID) error {
-	return d.Tx(ctx, func(tx Tx) error { return d.deleteTenantData(ctx, tx, id) })
-}
-
 // deleteTenantData löscht die Nutzdaten eines Tenants inklusive der
 // Alt-Tabellen einer laufenden Migration.
 func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 	tid := id.String()
-	if _, err := tx.q().ExecContext(ctx,
-		`DELETE FROM ormpp_tenant_imports WHERE tenant_id = ?`, tid); err != nil {
-		return err
+	for _, m := range d.reg.ordered {
+		if m.tenanted() && m.kind == kindCRUD {
+			if err := unlinkSelfRefs(ctx, tx.q(), m, m.table, tid); err != nil {
+				return err
+			}
+		}
 	}
 	for _, tbl := range d.tenantTables() {
 		if _, err := tx.q().ExecContext(ctx,
@@ -552,16 +500,41 @@ func (d *DB) deleteTenantData(ctx context.Context, tx Tx, id ID) error {
 			return fmt.Errorf("orm: %s leeren: %w", tbl, err)
 		}
 	}
-	d.dwMu.Lock()
-	active := d.activeReplace
-	d.dwMu.Unlock()
-	for tbl, cr := range active {
-		if !cr.oldM.tenanted() {
-			continue
+	for _, m := range d.reg.ordered {
+		if m.kind == kindEventSourced && m.tenanted() {
+			if err := d.capCheckpoints(ctx, tx.q(), m); err != nil {
+				return err
+			}
+		}
+	}
+	for tbl, oldM := range d.replacedTables() {
+		if err := unlinkSelfRefs(ctx, tx.q(), oldM, tbl, tid); err != nil {
+			return err
 		}
 		if _, err := tx.q().ExecContext(ctx,
 			fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
 			return fmt.Errorf("orm: Alt-Tabelle %s leeren: %w", tbl, err)
+		}
+	}
+	// Zuletzt: Das Leeren der Alt-Tabellen trägt selbst noch Änderungen ein.
+	for _, tbl := range dualWriteTables {
+		if _, err := tx.q().ExecContext(ctx, fmt.Sprintf("DELETE FROM %q WHERE tenant_id = ?", tbl), tid); err != nil {
+			return fmt.Errorf("orm: %s leeren: %w", tbl, err)
+		}
+	}
+	return nil
+}
+
+// unlinkSelfRefs löst die restrict-Verweise eines Models auf sich selbst:
+// SQLite prüft sie je gelöschter Zeile und nicht erst am Ende der Anweisung.
+func unlinkSelfRefs(ctx context.Context, q queryer, m *model, table, tenant string) error {
+	for _, f := range m.fields {
+		if f.ref != m || !f.nullable || f.refOn != odRestrict {
+			continue
+		}
+		if _, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE %q SET %q = NULL WHERE tenant_id = ?`,
+			table, f.column), tenant); err != nil {
+			return fmt.Errorf("orm: %s.%s lösen: %w", table, f.column, err)
 		}
 	}
 	return nil

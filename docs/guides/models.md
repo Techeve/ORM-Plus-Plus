@@ -34,16 +34,18 @@ type ProviderAccount struct {
 | Tag | Bedeutung |
 |---|---|
 | `pk` | Primärschlüssel (genau einer; `orm.ID` ist UUIDv7) |
-| `index`, `unique` | Sekundär-/Unique-Index |
+| `index` | Sekundärindex; in tenant-gebundenen Models steht `tenant_id` vorn |
+| `prefix` | Index für die Suche nach Wortanfang (`orm.Prefix`); nur `string`-Felder |
+| `unique` | Eindeutig pro Tenant: Index mit `tenant_id` vorn; mit Topologie [je Region](/guides/geo/) |
 | `json` | Verschachtelte Werte als JSON(B)-Spalte |
 | `version` | Spalte für optimistisches Locking bei `Update` |
 | `autocreate`, `autoupdate` | Zeitstempel-Pflege durch die Engine |
 | `ref=Model[,ondelete=…]` | Referenz auf ein anderes Model |
-| `enum=a\|b\|c` | Wertemenge für String-Felder (CHECK nativ, Engine-Prüfung überall) |
-| `default=…` | Default, wenn das Feld beim Insert den Zero-Value hat |
+| `enum=a\|b\|c` | Wertemenge für String-Felder (CHECK nativ, Engine-Prüfung überall); leer nur mit `""` in der Menge oder mit `default` |
+| `default=…` | Default, wenn das Feld beim Anlegen den Zero-Value hat |
 | `encrypted` | Feld wird verschlüsselt gespeichert |
 | `immutable` | Write-once: nach dem Insert unveränderlich |
-| `required` | Muss beim Insert gesetzt sein (Zero-Value ⇒ `ErrRequiredField`) |
+| `required` | Muss beim Insert gesetzt sein (Zero-Value ⇒ `ErrRequiredField`) und darf auch später nicht leer werden |
 | `deprecated` | Feld ist zur Entfernung markiert (Expand/Contract) |
 | `-` | Feld wird nicht persistiert |
 
@@ -52,6 +54,27 @@ type ProviderAccount struct {
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit
 in jeder Tabelle vorhanden und werden über den Context gesteuert.
 
+Nicht speichern lassen sich Zeiten mit einem Jahr außerhalb 0–9999 (UTC),
+`NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`). Das gilt
+auch für Text mit NUL-Byte oder ungültigem UTF-8, für JSON mit `\u0000` oder
+tiefer als 1000 Ebenen und für doppelte Schlüssel in neu geschriebenem JSON.
+
+**Grenzen:** Indexierter Text fasst je Index höchstens 1500 Byte (Felder in
+`index`, `unique`, `prefix` und zusammengesetzten Indizes, `encrypted` zählt
+nicht). JSON-Zahlen müssen in `float64` passen und haben ausgeschrieben höchstens
+400 Stellen. Ein vorhandener Wert darüber darf stehen bleiben, solange er sich
+nicht ändert.
+
+## Was Migrate ablehnt
+
+- ein eingebettetes Struct mit exportierten Feldern (außer `orm.Aggregate`):
+  Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen
+  oder mit `orm:"-"` ausnehmen
+- ein Feld auf einer Spalte der Engine (`geo`, `tenant_id`, bei `GeoFlexible`
+  `geo_replicas`) oder auf der Suchspalte `<spalte>_lookup` eines `lookup`-Felds
+- `orm.Unique`/`orm.Index` ohne Felder, mit unbekanntem Feld oder über ein
+  `encrypted`-Feld ohne `lookup`
+
 ## Scope- und Geo-Optionen
 
 ```go
@@ -59,7 +82,7 @@ orm.TenantFree()   // Model ohne Tenant-Spalte/-Filter (technische Tabellen)
 
 orm.GeoScoped()    // jeder Datensatz in genau einer Region (Default)
 orm.GeoGlobal()    // Model in allen Regionen (Stammdaten: Tenants, Nutzer, Pläne)
-orm.GeoFlexible()  // pro Datensatz wählbar: Heimatregion + lesende Replikate
+orm.GeoFlexible()  // Heimatregion pro Datensatz wählbar
 ```
 
 ## Composite-Constraints
@@ -72,7 +95,7 @@ orm.Register[Record](db, orm.CRUD(),
 ```
 
 Tenant- und Geo-Spalten werden automatisch in Unique-Constraints einbezogen —
-Eindeutigkeit gilt pro Tenant.
+Eindeutigkeit gilt pro Tenant, mit Topologie [je Region](/guides/geo/).
 
 ## Referenzen
 
@@ -90,6 +113,21 @@ Referenzen dürfen nur auf Datensätze **desselben Tenants** zeigen (Ausnahme:
 Ziel ist `TenantFree` oder `GeoGlobal`-Stammdaten). `ondelete`:
 `restrict` (Default) · `cascade` · `setnull` (nur Pointer-Felder).
 
+Kommt ein Referenzfeld nachträglich zu einer bestehenden Tabelle oder ändert
+sich seine Löschregel, rüstet ORM++ keinen Fremdschlüssel nach, sondern setzt
+Zielprüfung und Regel selbst durch. Zwei Grenzen: Steht in der Datenbank noch
+das strengere `RESTRICT`, bleibt es bei `ErrReferenceInUse`, und vorhandene
+verwaiste Verweise bleiben liegen.
+
+Bei ES-Models löst ein Lösch-Ereignis keine `ondelete`-Regel aus. Liegt das
+Referenzfeld selbst in einem ES-Model, ändert `ondelete` nur dessen Read-Model,
+nicht das Event-Log: Ein späteres Ereignis oder ein Rebuild schreibt wieder, was
+im Log steht.
+
 ## Feld-Verschlüsselung
 
 Siehe [Verschlüsselung](/guides/encryption/).
+
+## Schutz vor Veränderung
+
+Siehe [Zeilen gegen Veränderung schützen](/guides/integrity/).

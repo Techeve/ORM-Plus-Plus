@@ -5,7 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"reflect"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -38,9 +41,12 @@ type field struct {
 	index    []int  // reflect-Indexpfad
 	goType   reflect.Type
 	nullable bool // Pointer-Typ ⇒ NULL erlaubt
+	jsonSkip bool // json:"-": encoding/json lässt das Feld aus
+	notNull  bool // Spalte ist NOT NULL (CRUD): der Zero-Value wird gespeichert, nicht NULL
 
 	pk         bool
 	indexed    bool
+	prefix     bool // Index für die Suche nach Wortanfang
 	unique     bool
 	json       bool
 	version    bool
@@ -54,10 +60,15 @@ type field struct {
 	enum       []string
 	defaultVal string
 	hasDefault bool
+	defaultGo  reflect.Value // defaultVal im Typ des Feldes, bei Zeigern im Zieltyp
 
 	refModel string // Go-Struct-Name des Ziel-Models ("" = keine Referenz)
 	refOn    onDelete
 	ref      *model // aufgelöst in resolve()
+
+	// Aus dem Katalog (loadForeignKeys): der vorhandene Fremdschlüssel und was er tut.
+	hasFK  bool
+	fkRule onDelete
 
 	// Vorgebaute Prüf-Statements (resolve): Referenz-Existenz und
 	// restrict-Vorprüfung — nie im Hot Path zusammensetzen.
@@ -83,28 +94,78 @@ type model struct {
 	es      *esInfo // nur bei kindEventSourced
 	// referencedBy: Modelle, die per ref auf dieses Model zeigen (für restrict-Prüfung).
 	referencedBy []*model
+	// indexClash: Indexnamen, die schon einer anderen Tabelle gehören.
+	indexClash map[string]bool
 
 	// sqlc: die SQL-Gerüste eines Models werden EINMAL bei resolve gebaut
 	// (?-Platzhalter-Form; das Dialekt-Rebinding läuft weiter in dialq) —
 	// im Hot Path nur noch Lookup statt fmt.Sprintf pro Aufruf.
 	sqlc struct {
+		returned     []*field // Spalten in returning-Reihenfolge
+		onInsert     []*field // Vorgabe und autocreate: gelten nur beim Anlegen
+		upsertArgs   []int    // Werte, die upsert für eine vorhandene Zeile eigens braucht
 		selectList   string
 		insert       string
+		rows         insertPlan // zu insert, für viele Zeilen
 		getByPK      string
 		update       string
 		upsert       string
 		upsertUpdate string // Upsert-Schritt 1 auf Geo-Modellen (ohne Versionsbedingung)
+		returning    string // liefert nach einem Upsert die neue Version ("" ohne version-Feld)
 		deleteByPK   string
 	}
+	// textKeys: je Index die Felder mit begrenzter Länge (limits.go).
+	textKeys [][]*field
+
 	// updateFields: die Nicht-pk-/Nicht-immutable-Felder in SET-Reihenfolge.
 	updateFields []*field
+	hasEncrypted bool
+	pkPos        int // Stelle von pk in fields
+
 	// lookups: die encrypted,lookup-Felder (Index-Spalten in Schreibreihenfolge);
 	// updateLookups: davon die in Updates beschreibbaren (Feld nicht immutable).
 	lookups       []*field
 	updateLookups []*field
+
+	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
+	forms   formState
+	// engineRefs: Löschen braucht Regeln, die kein Fremdschlüssel durchsetzt.
+	engineRefs bool
+	// sealedRefs: Löschen leert über setnull Verweise in Verified-Zeilen.
+	sealedRefs bool
 }
 
 func (m *model) tenanted() bool { return !m.opts.tenantFree }
+
+// checksReads: gelesene Zeilen werden geprüft.
+func (m *model) checksReads() bool { return m.opts.verified && !m.opts.sealOnly }
+
+// readColumns sind die Spalten, die eine gelesene Zeile braucht: die Felder,
+// bei Verified auch die Suchindex-Spalten und row_mac.
+func (m *model) readColumns() []string {
+	var cols []string
+	if !m.opts.verified {
+		for _, f := range m.fields {
+			cols = append(cols, f.column)
+		}
+		return cols
+	}
+	for _, c := range m.macCols {
+		cols = append(cols, c.name)
+	}
+	return append(cols, rowMACColumn)
+}
+
+// selectWidth ist die Spaltenzahl von selectList.
+func (m *model) selectWidth() int {
+	switch {
+	case m.kind == kindEventSourced:
+		return len(m.fields) + 2 // id, aggregate_seq
+	case m.opts.verified:
+		return len(m.macCols) + 1 // row_mac
+	}
+	return len(m.fields)
+}
 
 // pkColumn liefert die Primärschlüssel-Spalte — bei ES-Modellen die
 // implizite "id" des Read-Models.
@@ -138,6 +199,8 @@ type registry struct {
 	byName  map[string]*model
 	ordered []*model // Registrierungsreihenfolge
 	errs    []error
+
+	resolved int // so viele Modelle hat resolve aufgelöst
 }
 
 func newRegistry() *registry {
@@ -182,7 +245,13 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		if !sf.IsExported() || sf.Anonymous {
+		if sf.Anonymous {
+			if losesFields(sf) {
+				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — %s", m.name, sf.Name, embeddedHint(sf))
+			}
+			continue
+		}
+		if !sf.IsExported() {
 			continue
 		}
 		tag := sf.Tag.Get("orm")
@@ -194,16 +263,29 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 			r.errf("%s.%s: %v", m.name, sf.Name, err)
 			continue
 		}
+		if f.json {
+			r.checkJSONSecrets(m, sf)
+		}
 		m.fields = append(m.fields, f)
 		if f.pk {
 			if m.pk != nil {
 				r.errf("%s: mehr als ein pk-Feld", m.name)
 			}
 			m.pk = f
+			m.pkPos = len(m.fields) - 1
 		}
+		m.hasEncrypted = m.hasEncrypted || f.encrypted
 		if f.version {
+			if m.version != nil {
+				r.errf("%s: mehr als ein version-Feld", m.name)
+			}
 			m.version = f
 		}
+		f.jsonSkip = sf.Tag.Get("json") == "-"
+		f.notNull = mode.kind == kindCRUD && !f.nullable
+	}
+	if other := r.byTable(m.table); other != nil {
+		r.errf("%s: Tabelle %q gehört schon zu Model %s", m.name, m.table, other.name)
 	}
 
 	if mode.kind == kindEventSourced {
@@ -216,17 +298,27 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		r.errf("%s: pk-Feld muss orm.ID sein", m.name)
 	}
 
-	for _, set := range append(mo.uniques, mo.indexes...) {
-		for _, fn := range set {
-			if m.fieldByName(fn) == nil {
-				r.errf("%s: Unique/Index nennt unbekanntes Feld %q", m.name, fn)
-			}
-		}
+	r.checkColumns(m)
+	r.checkRules(m, "Unique", mo.uniques)
+	r.checkRules(m, "Index", mo.indexes)
+
+	if mo.verified {
+		r.checkVerifiable(m)
+		m.macCols = compileMACCols(m.fields)
 	}
 
 	r.models[t] = m
 	r.byName[m.name] = m
 	r.ordered = append(r.ordered, m)
+}
+
+func (r *registry) checkVerifiable(m *model) {
+	if m.kind == kindEventSourced {
+		r.errf("%s: orm.Verified geht nur auf CRUD-Modellen", m.name)
+	}
+	if m.fieldByColumn(rowMACColumn) != nil {
+		r.errf("%s: die Spalte %q gehört bei orm.Verified der Engine", m.name, rowMACColumn)
+	}
 }
 
 var (
@@ -276,6 +368,10 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 		if d.version < 1 {
 			return fmt.Errorf("Event %q: Version muss ≥ 1 sein", d.name)
 		}
+		if path := secretField(d.payload, map[reflect.Type]bool{}); path != "" {
+			return fmt.Errorf("Event %q: %s ist encrypted oder lookup, Payloads stehen aber im Klartext im Event-Log — "+
+				`Geheimnis aus dem Payload nehmen oder mit json:"-" ausschließen`, d.name, path)
+		}
 		if _, dup := es.byName[d.name]; dup {
 			return fmt.Errorf("Event %q doppelt deklariert", d.name)
 		}
@@ -289,20 +385,17 @@ func compileES(m *model, t reflect.Type, decls []EventDecl) error {
 	}
 	m.es = es
 
-	// Append-Statements einmalig bauen. Spitze + Geo-Sequenz kombiniert:
-	// der Normalfall (bestehendes Aggregat) braucht dann nur EINE Abfrage
-	// vor dem Insert statt zwei.
+	// Append-Statements einmalig bauen.
 	ev := m.table + "_events" // esEventsTable ist hier noch nicht nutzbar (Zyklus vermeiden)
-	es.sqlTopAndSeq = fmt.Sprintf(`SELECT a.cur, a.geo,
-		COALESCE((SELECT MAX(e.seq) FROM %q e WHERE e.geo = a.geo), 0)
-		FROM (SELECT aggregate_seq AS cur, geo FROM %q WHERE aggregate_id = ?
-		      ORDER BY aggregate_seq DESC LIMIT 1) a`, ev, ev)
-	es.sqlGeoSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE geo = ?`, ev)
-	insCols := []string{"aggregate_id", "aggregate_seq", "geo", "seq", "event_id", "occurred_at", "type_id", "data"}
+	tenantCol := "''"
 	if m.tenanted() {
-		insCols = append(insCols, "tenant_id")
+		tenantCol = "tenant_id"
 	}
-	es.sqlInsert = insertSQL(ev, insCols)
+	es.sqlTop = fmt.Sprintf(`SELECT aggregate_seq, geo, %s, event_id FROM %q WHERE aggregate_id = ?`, tenantCol, ev)
+	es.sqlLastSeq = fmt.Sprintf(`SELECT COALESCE(MAX(seq), 0) FROM %q WHERE `, ev)
+	cols, kinds := logColumns(m)
+	es.rows = insertPlan{table: ev, cols: append(cols, "seq"), kinds: append(kinds, kInt)}
+	es.sqlInsert = es.rows.one()
 	return nil
 }
 
@@ -328,6 +421,8 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 				f.indexed = true
 			case "unique":
 				f.unique = true
+			case "prefix":
+				f.prefix = true
 			case "json":
 				f.json = true
 			case "version":
@@ -381,6 +476,13 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 	if f.required && f.hasDefault {
 		return nil, fmt.Errorf("required und default sind nicht kombinierbar")
 	}
+	if f.hasDefault {
+		v, err := parseDefault(f.goType, f.defaultVal)
+		if err != nil {
+			return nil, err
+		}
+		f.defaultGo = v
+	}
 	if f.enum != nil {
 		base := f.goType
 		if base.Kind() == reflect.Pointer {
@@ -431,8 +533,20 @@ func parseField(sf reflect.StructField, tag string) (*field, error) {
 			return nil, fmt.Errorf("lookup nur auf string-Feldern (normalisierter Gleichheits-Index)")
 		}
 	}
+	if f.prefix && !f.isText() {
+		return nil, fmt.Errorf("prefix nur auf string-Feldern ohne encrypted und json")
+	}
 	f.dk = decKindOf(f)
 	return f, nil
+}
+
+// isText: die Spalte trägt den Text des Feldes selbst.
+func (f *field) isText() bool {
+	base := f.goType
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	return base.Kind() == reflect.String && !f.json && !f.encrypted
 }
 
 // resolve löst Referenzen auf und validiert modellübergreifende Regeln.
@@ -441,7 +555,15 @@ func (r *registry) resolve() error {
 	if len(r.errs) > 0 {
 		return joinErrs(r.errs)
 	}
+	// Migrate darf mehrmals laufen. Ab dem ersten Mal lesen andere Goroutinen die
+	// Modelle, sie ändern sich dann nicht mehr.
+	if r.resolved == len(r.ordered) {
+		return nil
+	}
 	var errs []error
+	for _, m := range r.ordered {
+		m.referencedBy = nil
+	}
 	for _, m := range r.ordered {
 		for _, f := range m.fields {
 			if f.refModel == "" {
@@ -467,23 +589,48 @@ func (r *registry) resolve() error {
 			if target.tenanted() {
 				f.refSQL += ` AND tenant_id = ?`
 			}
-			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q = ? LIMIT 1", m.table, f.column)
+			f.restrictSQL = fmt.Sprintf("SELECT 1 FROM %q WHERE %q", m.table, f.column)
 		}
 	}
 	if len(errs) > 0 {
 		return joinErrs(errs)
 	}
+	r.markSealedRefs()
+	r.markEngineRefs() // bis loadForeignKeys gilt: kein Fremdschlüssel bekannt
+	r.markIndexClashes()
 	for _, m := range r.ordered {
 		m.buildSQL()
+		m.textKeys = textKeys(m)
 	}
+	r.resolved = len(r.ordered)
 	return nil
+}
+
+// markSealedRefs: bei welchen Modellen trifft das Löschen über setnull —
+// direkt oder über Kaskaden — ein Verified-Model?
+func (r *registry) markSealedRefs() {
+	for _, m := range r.ordered {
+		m.sealedRefs = false
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, m := range r.ordered {
+			for _, f := range m.fields {
+				nulls := f.refOn == odSetNull && m.opts.verified
+				cascades := f.refOn == odCascade && m.sealedRefs
+				if f.ref != nil && !f.ref.sealedRefs && (nulls || cascades) {
+					f.ref.sealedRefs, changed = true, true
+				}
+			}
+		}
+	}
 }
 
 // buildSQL baut die SQL-Gerüste eines Models genau einmal (bei resolve).
 // Spalten- und Werte-Reihenfolge sind der Vertrag zwischen diesem Cache
 // und prepareWrite: Felder in Deklarationsreihenfolge, dann die
 // Lookup-Index-Spalten, dann tenant_id (falls tenant-gebunden), geo,
-// geo_replicas (falls GeoFlexible).
+// geo_replicas (falls GeoFlexible), zuletzt row_mac (falls Verified).
 func (m *model) buildSQL() {
 	cols := make([]string, len(m.fields))
 	for i, f := range m.fields {
@@ -503,20 +650,29 @@ func (m *model) buildSQL() {
 		m.sqlc.selectList = quoteAll(cols...) + `, "id", "aggregate_seq"`
 		return
 	}
-	m.sqlc.selectList = quoteAll(cols...)
+	m.sqlc.selectList = quoteAll(m.readColumns()...)
 
-	insCols := append([]string{}, cols...)
+	rows := insertPlan{table: m.table}
+	insertColumn := func(name string, kind colKind) {
+		rows.cols, rows.kinds = append(rows.cols, name), append(rows.kinds, kind)
+	}
+	for _, f := range m.fields {
+		insertColumn(f.column, colKindOf(f))
+	}
 	for _, f := range m.lookups {
-		insCols = append(insCols, f.lookupColumn())
+		insertColumn(f.lookupColumn(), kBlob)
 	}
 	if m.tenanted() {
-		insCols = append(insCols, "tenant_id")
+		insertColumn("tenant_id", kText)
 	}
-	insCols = append(insCols, "geo")
+	insertColumn("geo", kText)
 	if m.opts.geoMode == geoFlexible {
-		insCols = append(insCols, "geo_replicas")
+		insertColumn("geo_replicas", kText)
 	}
-	m.sqlc.insert = insertSQL(m.table, insCols)
+	if m.opts.verified {
+		insertColumn(rowMACColumn, kBlob)
+	}
+	m.sqlc.rows, m.sqlc.insert = rows, rows.one()
 
 	g := fmt.Sprintf("SELECT %s FROM %q WHERE %q = ?", m.sqlc.selectList, m.table, m.pk.column)
 	if m.tenanted() {
@@ -524,19 +680,46 @@ func (m *model) buildSQL() {
 	}
 	m.sqlc.getByPK = g
 
-	var sets, upserts []string
-	for _, f := range m.fields {
+	var sets, upserts, upsertSets []string
+	m.updateFields = nil
+	m.buildReturning()
+	for i, f := range m.fields {
 		if f.pk || f.immutable {
 			continue
 		}
 		m.updateFields = append(m.updateFields, f)
 		sets = append(sets, fmt.Sprintf("%q = ?", f.column))
-		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", f.column, f.column))
+		if f.version {
+			// Die Version zählt die Datenbank: das übergebene Objekt kann veraltet sein.
+			next := fmt.Sprintf("%q = %q.%q + 1", f.column, m.table, f.column)
+			upserts, upsertSets = append(upserts, next), append(upsertSets, next)
+			continue
+		}
+		value := "?"
+		if slices.Contains(m.sqlc.onInsert, f) && f.emptyIsUnset() {
+			value = fmt.Sprintf("COALESCE(NULLIF(?, ''), %q.%q)", m.table, f.column)
+		}
+		if slices.Contains(m.sqlc.onInsert, f) {
+			// excluded trüge die Vorgabe: eine vorhandene Zeile bekommt den übergebenen Wert.
+			upserts = append(upserts, fmt.Sprintf("%q = %s", f.column, value))
+			m.sqlc.upsertArgs = append(m.sqlc.upsertArgs, i)
+		} else {
+			upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", f.column, f.column))
+		}
+		upsertSets = append(upsertSets, fmt.Sprintf("%q = %s", f.column, value))
 	}
 	for _, f := range m.updateLookups {
 		lc := f.lookupColumn()
 		sets = append(sets, fmt.Sprintf("%q = ?", lc))
+		upsertSets = append(upsertSets, fmt.Sprintf("%q = ?", lc))
 		upserts = append(upserts, fmt.Sprintf("%q = excluded.%q", lc, lc))
+	}
+	if m.opts.verified {
+		set := fmt.Sprintf("%q = ?", rowMACColumn)
+		sets = append(sets, set)
+		if len(upsertSets) > 0 {
+			upsertSets = append(upsertSets, set)
+		}
 	}
 	u := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(sets, ", "), m.pk.column)
 	if m.tenanted() {
@@ -547,19 +730,22 @@ func (m *model) buildSQL() {
 	}
 	m.sqlc.update = u
 
-	if len(upserts) > 0 {
-		m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO UPDATE SET %s",
-			m.pk.column, strings.Join(upserts, ", "))
-	} else {
-		m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO NOTHING", m.pk.column)
+	if len(upserts) == 0 {
+		upserts = []string{fmt.Sprintf("%q = excluded.%q", m.pk.column, m.pk.column)}
+	}
+	m.sqlc.upsert = m.sqlc.insert + fmt.Sprintf(" ON CONFLICT (%q) DO UPDATE SET %s",
+		m.pk.column, strings.Join(upserts, ", "))
+	if m.tenanted() {
+		// Die ID einer Zeile eines anderen Tenants darf sie nicht überschreiben.
+		m.sqlc.upsert += fmt.Sprintf(` WHERE %q."tenant_id" = excluded."tenant_id"`, m.table)
 	}
 	// Zweistufiger Upsert (Geo-Modelle): ON CONFLICT bräuchte auf
 	// partitionierten Tabellen (pk, geo) als Ziel und legte einen
 	// umgezogenen Datensatz unter altem Context-Geo doppelt an. Deshalb
 	// UPDATE nach pk (über alle Partitionen), bei 0 Zeilen INSERT —
 	// ohne Versionsbedingung, wie der native Upsert.
-	if len(sets) > 0 {
-		uu := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(sets, ", "), m.pk.column)
+	if len(upsertSets) > 0 {
+		uu := fmt.Sprintf("UPDATE %q SET %s WHERE %q = ?", m.table, strings.Join(upsertSets, ", "), m.pk.column)
 		if m.tenanted() {
 			uu += ` AND tenant_id = ?`
 		}
@@ -571,6 +757,31 @@ func (m *model) buildSQL() {
 		dq += ` AND tenant_id = ?`
 	}
 	m.sqlc.deleteByPK = dq
+}
+
+// emptyIsUnset: Leer heißt hier nicht angegeben, eine vorhandene Zeile behält ihren
+// Wert. Das gilt für den Anlagezeitpunkt und für ein enum, dessen Menge "" nicht hat.
+func (f *field) emptyIsUnset() bool {
+	return f.autoCreate || len(f.enum) > 0 && !slices.Contains(f.enum, "")
+}
+
+// buildReturning: Version und Vorgabefelder liest Upsert aus der gespeicherten Zeile zurück.
+func (m *model) buildReturning() {
+	m.sqlc.onInsert, m.sqlc.returned, m.sqlc.upsertArgs, m.sqlc.returning = nil, nil, nil, ""
+	var cols []string
+	for _, f := range m.fields {
+		onInsert := !f.version && !f.autoUpdate && (f.autoCreate || f.hasDefault && !f.nullable)
+		if onInsert {
+			m.sqlc.onInsert = append(m.sqlc.onInsert, f)
+		}
+		if onInsert || f.version {
+			m.sqlc.returned = append(m.sqlc.returned, f)
+			cols = append(cols, f.column)
+		}
+	}
+	if len(cols) > 0 {
+		m.sqlc.returning = " RETURNING " + quoteAll(cols...)
+	}
 }
 
 // sortedByDeps liefert die Modelle topologisch sortiert (Referenzziele zuerst),
@@ -629,11 +840,80 @@ func (r *registry) checksum() string {
 				b.WriteString(":lookup")
 			}
 		}
+		if m.opts.verified {
+			// Wie bei lookup nur gesetzt; SealOnly ändert die Checksumme nicht.
+			b.WriteString("|verified")
+		}
 		lines = append(lines, b.String())
 	}
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+func (r *registry) byTable(table string) *model {
+	for _, m := range r.ordered {
+		if m.table == table {
+			return m
+		}
+	}
+	return nil
+}
+
+// parseDefault wandelt den Text eines default-Tags in den Typ des Feldes.
+func parseDefault(t reflect.Type, text string) (reflect.Value, error) {
+	v := reflect.New(t).Elem()
+	var err error
+	switch t.Kind() {
+	case reflect.String:
+		v.SetString(text)
+	case reflect.Bool:
+		var b bool
+		b, err = strconv.ParseBool(text)
+		v.SetBool(b)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		var n int64
+		n, err = strconv.ParseInt(text, 10, t.Bits())
+		v.SetInt(n)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		var n uint64
+		n, err = strconv.ParseUint(text, 10, t.Bits())
+		v.SetUint(n)
+	case reflect.Float32, reflect.Float64:
+		var n float64
+		n, err = strconv.ParseFloat(text, t.Bits())
+		v.SetFloat(n)
+	case reflect.Pointer: // wirkt nur als Spaltendefault, nil bleibt NULL
+		if t.Elem() == timeType {
+			return reflect.Value{}, checkTimeDefault(text)
+		}
+		switch t.Elem().Kind() {
+		case reflect.Struct, reflect.Array, reflect.Slice, reflect.Map:
+			return reflect.Value{}, nil // ID, JSON: der Text gilt wie geschrieben
+		}
+		return parseDefault(t.Elem(), text)
+	default:
+		return v, fmt.Errorf("default geht nur auf String-, Zahl- und Bool-Feldern")
+	}
+	if err != nil {
+		return v, fmt.Errorf("default %q passt nicht zu %s", text, t)
+	}
+	if problem := unstorable(v); problem != "" {
+		return v, fmt.Errorf("%w: default %q: %s", ErrInvalidValue, text, problem)
+	}
+	return v, nil
+}
+
+// yearOutside: ein Jahr mit Vorzeichen oder mehr als vier Stellen liest niemand zurück.
+var yearOutside = regexp.MustCompile(`^([+-]|\d{5,}-)`)
+
+// checkTimeDefault: der Text eines Zeit-Defaults steht wie geschrieben in der Spalte.
+func checkTimeDefault(text string) error {
+	at, err := time.Parse(time.RFC3339Nano, text)
+	if yearOutside.MatchString(text) || err == nil && unstorable(reflect.ValueOf(at)) != "" {
+		return fmt.Errorf("%w: default %q: das Jahr (UTC) liegt nicht zwischen 0 und 9999", ErrInvalidValue, text)
+	}
+	return nil
 }
 
 func joinErrs(errs []error) error {

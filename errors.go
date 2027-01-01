@@ -16,12 +16,15 @@ var (
 	ErrWaitTimeout       = errors.New("orm: WaitFor-Frist abgelaufen")
 	ErrSchemaDrift       = errors.New("orm: Modelle geändert ohne SchemaVersion-Erhöhung")
 	ErrMigrationPending  = errors.New("orm: Migration nicht abgeschlossen")
+	ErrUnboundCiphertext = errors.New("orm: verschlüsselter Wert ist nicht an seine Zeile gebunden")
+	ErrIntegrity         = errors.New("orm: Zeile wurde außerhalb von ORM++ verändert")
+	// Deprecated: ORM++ liefert diesen Fehler nie, es gibt keine lesenden Kopien.
 	ErrReadOnlyReplica   = errors.New("orm: Schreibzugriff auf Replikat (WriteHomeOnly)")
 	ErrUnknownTenant     = errors.New("orm: Tenant existiert nicht oder ist archiviert")
 	ErrRequiredField     = errors.New("orm: required-Feld nicht gesetzt")
 	ErrInvalidReference  = errors.New("orm: Referenzziel existiert nicht oder fremder Tenant")
 	ErrReferenceInUse    = errors.New("orm: Datensatz wird noch referenziert")
-	ErrInvalidValue      = errors.New("orm: Wert außerhalb der enum-Wertemenge")
+	ErrInvalidValue      = errors.New("orm: unzulässiger Wert")
 	ErrRequiresTx        = errors.New("orm: Operation nur innerhalb einer Transaktion")
 	ErrTenantNotArchived = errors.New("orm: Purge erfordert archivierten Tenant")
 
@@ -29,4 +32,6 @@ var (
 	ErrImportIncomplete     = errors.New("orm: Tenant ist unvollständig — Import abgebrochen, erneut importieren")
 	ErrExportSchemaMismatch = errors.New("orm: Export stammt von einem anderen Schemastand")
 	ErrUnknownEventType     = errors.New("orm: Event-Typ ist in dieser Anlage nicht deklariert")
+	ErrTenantBusy           = errors.New("orm: für den Tenant läuft bereits ein Import oder Purge")
+	ErrInvalidExport        = errors.New("orm: Export-Strom ist fehlerhaft")
 )

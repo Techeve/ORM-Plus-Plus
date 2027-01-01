@@ -189,6 +189,7 @@ In geo-partitionierten Clustern (Yugabyte: EU-Daten liegen nur auf EU-Knoten usw
 | `ormpp_deprecated` | Markierte, noch nicht entfernte Felder/Tabellen | `model`, `column`, `deprecated_in_version` |
 | `ormpp_leases` | Koordination (Migrations-Leader, Projektions-Worker) | `name`, `holder_instance`, `fencing_token`, `expires_at` |
 | `ormpp_tenants` | Eingebautes Tenant-Register (GeoGlobal); Insert-Verifikation, write-once-Regel | `tenant_id`, `name`, `status` (active/archived), `created_at` |
+| `ormpp_lookup_key` | Schlüssel des Suchindex, verpackt mit dem Hauptschlüssel (1 Zeile) | `wrapped`, `created_at` |
 | `ormpp_outbox` / `ormpp_checkpoints` | Event-Trigger-Kette und Projektions-Stände | — |
 
 Das Instanzregister ist der Schlüssel für Dual-Write: Jede Instanz trägt sich bei `Open()` mit ihrer Schema-Version ein und heartbeatet; Instanzen ohne Heartbeat > TTL gelten als beendet. `FinalizeMigration` verweigert, solange eine lebende Instanz eine ältere Version meldet.
@@ -213,7 +214,7 @@ Pro ES-Model drei Tabellen (Beispiel `zones`) plus zwei geteilte Systemtabellen:
 1. **Kein CloudEvents-Envelope in der Zeile** — `specversion`/`source`/`datacontenttype`/`time` sind konstant oder ableitbar; der Envelope wird beim Lesen/Export aus den Spalten rekonstruiert. CloudEvents ist Austauschformat, nicht Speicherformat.
 2. **Typ-String nur im Wörterbuch** — `type_id SMALLINT` (2 Bytes) statt ~36 Bytes Typ-String pro Event.
 3. **`data` enthält nur das Delta** — nie den vollen Zustand; der wohnt in Read-Model und Snapshots.
-4. **Keine Outbox für ES-Modelle** — das Event-Log *ist* die Outbox; Projektionen, `OnEvent`-Reaktoren und Geo-Replikate sind Cursor über dieselbe Tabelle (`ormpp_checkpoints`). Jedes Event liegt exakt einmal auf der Platte. `ormpp_outbox` existiert nur für CRUD-Modelle (Dual-Write-Nachzug, GeoFlexible-Replikation).
+4. **Keine Outbox für ES-Modelle** — das Event-Log *ist* die Outbox; Projektionen, `OnEvent`-Reaktoren und (geplant) Geo-Replikate sind Cursor über dieselbe Tabelle (`ormpp_checkpoints`). Jedes Event liegt exakt einmal auf der Platte. `ormpp_outbox` existiert nur für CRUD-Modelle (Dual-Write-Nachzug, geplant: GeoFlexible-Replikation).
 
 Fixkosten ≈ 100–120 Bytes/Event + Payload.
 
@@ -250,13 +251,12 @@ Drei Modi bei der Registrierung:
 | Modus | Bedeutung | Umsetzung |
 |---|---|---|
 | `orm.GeoScoped()` | Genau eine Region pro Datensatz (Normalfall) | Geo-Partitionierung wie gehabt |
-| `orm.GeoGlobal()` | Model ist **immer in allen Regionen** vorhanden (Stammdaten: Tenants, Nutzer, Pläne) | YB: natives Replika-Placement + Follower-Reads, keine App-Kopien; PG/SQLite: wirkungslos (eine Region). Schreiben zahlt Cross-Region-Konsens — Registry warnt bei schreibintensiven Modellen |
-| `orm.GeoFlexible()` | **Pro Datensatz** wählbar: Heimatregion (autoritativ) + Replikat-Regionen (lesende Kopien) | `home_geo`-Spalte + `geo_replicas`-Liste; Kopien in den Partitionen der Zielregionen |
+| `orm.GeoGlobal()` | Model ist **immer in allen Regionen** vorhanden (Stammdaten: Tenants, Nutzer, Pläne) | YB: Replikation laut Cluster-Konfiguration, keine App-Kopien (Follower-Reads: geplant, Stufe 2); PG/SQLite: wirkungslos (eine Region). Schreiben zahlt Cross-Region-Konsens — Registry warnt bei schreibintensiven Modellen |
+| `orm.GeoFlexible()` | **Pro Datensatz** wählbar: die Heimatregion; weitere Regionen als Angabe (lesende Kopien: geplant, nicht gebaut) | `geo`-Spalte + `geo_replicas`-Liste |
 
-`GeoFlexible` im Detail:
+`GeoFlexible` im Detail. **Stand heute:** Replikate sind nur Angaben am Datensatz, es gibt keine lesenden Kopien, und jede Instanz schreibt direkt in die Heimatregion. `orm.WriteForwarding()`, `orm.WriteHomeOnly()` und `ErrReadOnlyReplica` sind veraltet. Fächern, lokales Lesen und Nachreplizieren unten sind geplant (Stufe 2):
 - Deklaration pro Datensatz: `orm.WithGeo(ctx, "eu-central", orm.ReplicateTo("us-east"))` oder `orm.ReplicateAll()` (folgt der Topologie automatisch).
 - Schreiben geht atomar in die Heimat-Partition + Outbox; die Trigger-Kette fächert an die Replikat-Partitionen auf (at-least-once, checkpointed — dieselbe Maschinerie wie Projektionen). Replikate sind strikt lesend ⇒ keine Konflikte.
-- Schreibzugriff auf ein Replikat: per Model-Option `orm.WriteForwarding()` (an Heimat weiterleiten) oder `orm.WriteHomeOnly()` (Fehler).
 - Lesen ist lokal-bevorzugt: lokale Kopie wenn vorhanden, sonst Heimatregion.
 - Umzug/Änderung: `repo.SetGeo(ctx, id, neueHeimat, orm.ReplicateTo(...))` — engine-geführt.
 - Topologie-Integration: neue Region ⇒ `GeoGlobal`/`ReplicateAll`-Daten werden in der `bootstrapping`-Phase nachrepliziert; Draining ⇒ Replikate werden verworfen, nur Heimat-Datensätze ziehen per Backfill um.

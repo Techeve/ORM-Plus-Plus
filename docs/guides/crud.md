@@ -18,7 +18,7 @@ type Repository[T any] interface {
 	Get(ctx, id orm.ID) (*T, error)           // ErrNotFound
 	GetForUpdate(ctx, id orm.ID) (*T, error)  // nur in Tx (sonst ErrRequiresTx)
 	Update(ctx, entity *T) error              // ErrVersionConflict bei `version`
-	Upsert(ctx, entity *T) error
+	Upsert(ctx, entity *T) error              // anlegen oder überschreiben
 	Delete(ctx, id orm.ID) error
 	Query(ctx) QueryBuilder[T]
 }
@@ -36,6 +36,20 @@ err = accounts.Update(ctx, acc)    // Versionskonflikt ⇒ ErrVersionConflict
 err = accounts.Delete(ctx, acc.ID)
 ```
 
+**`Upsert`** legt die Zeile an oder überschreibt die vorhandene mit den
+übergebenen Werten, **auch mit leeren**. `default` und `autocreate` gelten nur
+beim Anlegen. Was eine vorhandene Zeile in jedem Fall behalten soll, bekommt das
+Tag `immutable`. Zwei Ausnahmen: `autocreate`-Felder und `enum`-Felder ohne `""`
+in der Menge behalten bei leerem Wert den gespeicherten. Version, Vorgabe- und
+`autocreate`-Felder stehen danach so im Objekt, wie sie gespeichert sind. Gehört
+die ID einem anderen Tenant, meldet `Upsert` `ErrUniqueConflict`.
+
+`Update` verlangt die `required`-Felder wie `Insert`. Eine neue Zeile beginnt mit
+Version 0, ein mitgegebener Wert wird nicht übernommen.
+
+`Delete` und die `ondelete`-Regeln gelten ganz oder gar nicht, auch in einer
+eigenen `Tx`, die danach nutzbar bleibt.
+
 ## Query-Builder
 
 ```go
@@ -49,10 +63,20 @@ list, err := accounts.Query(ctx).
 	All()
 ```
 
-Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `IsNull`,
-`NotNull`, `And`, `Or`, `Not`. Feldnamen sind die **Go-Feldnamen** des Structs;
+Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
+`IsNull`, `NotNull`, `And`, `Or`, `Not`. Feldnamen sind die **Go-Feldnamen** des Structs;
 unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit. Der Tenant-Filter
 (und Geo-Scope) wird **immer** automatisch injiziert.
+
+`And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen
+keine. Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
+`In` nimmt höchstens 65535 Werte, `Like`- und `Prefix`-Muster höchstens 1000
+Zeichen.
+
+Für die Suche beim Tippen gibt es `orm.Prefix("Name", text)`: Treffer am
+Wortanfang, ohne Unterscheidung von Groß- und Kleinschreibung. Mit dem Tag
+`orm:"prefix"` trägt ein Index die Suche, solange der Text mit einem
+ASCII-Zeichen beginnt. Teiltreffer in der Mitte bleiben bei `Like`.
 
 Weitere Terminatoren: `All()`, `Iter()` (Cursor-Streaming statt Speicher),
 `First()`, `Count()`, `Exists()`, `UpdateSet(...)`, `Delete()`.
@@ -70,10 +94,18 @@ n, err := accounts.Query(ctx).
 n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 ```
 
-Die **Einfüge-Strategie wählt der Dialekt-Adapter**, nicht der Aufrufer:
-Postgres nutzt Multi-Row-`INSERT` und schaltet ab einer Schwelle auf `COPY`,
-Yugabyte batcht tablet-gerecht, SQLite fährt Prepared Statements in einer Tx.
-Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in jedem Pfad.
+Die **Einfüge-Strategie wählt die Engine**, nicht der Aufrufer: PostgreSQL und
+YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement
+je Transaktion. Scheitert `InsertMany` in einer eigenen `Tx`, bleibt nichts davon
+zurück. `Limit` und `Offset` gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind
+sie ein Fehler. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in
+jedem Pfad.
+
+`UpdateSet` und `Delete` ändern alles oder nichts. `UpdateSet` prüft jede
+Zuweisung, auch wenn keine Zeile passt: Der Wert muss ohne Verlust in den
+Feldtyp passen (sonst `ErrInvalidValue`), `required`, `enum` und Verweise gelten
+wie beim Insert. `nil` leert ein Zeigerfeld. Ein `json`-Feld nimmt auch
+JSON-Text, der in den Feldtyp gelesen und geprüft wird; `"null"` wirkt wie `nil`.
 
 ## Pessimistisches Sperren & Transaktionen
 
@@ -88,5 +120,17 @@ err := db.Tx(ctx, func(tx orm.Tx) error {
 
 `SELECT ... FOR UPDATE` auf Postgres/Yugabyte; SQLite emuliert über die
 serialisierte Schreib-Connection — verhaltensgleich. Rollback bei
-Fehler-Rückgabe oder Panic; verschachtelte `Tx` nutzen Savepoints.
+Fehler-Rückgabe oder Panic; verschachtelte `Tx` gibt es nicht —
+im Rückruf immer `tx` statt `db` zum Schreiben verwenden.
 Event-Appends dürfen in derselben Transaktion mit CRUD-Schreibvorgängen stehen.
+
+**Konflikte werden wiederholt:** Bricht die Datenbank eine Transaktion wegen
+eines Schreibkonflikts oder Deadlocks ab (SQLSTATE `40001`/`40P01`, auch beim
+Commit), führt `Tx` den Rückruf bis zu zehnmal mit wachsender Wartezeit und
+Jitter erneut aus; ein beendeter Kontext bricht sofort ab. **Der Rückruf muss
+deshalb idempotent sein** — Mails, externe Aufrufe oder Zähler im Speicher
+gehören hinter das `Tx`, nicht hinein. Einzelne Schreibanweisungen außerhalb
+einer Transaktion (`Insert`, `Update`, `Delete`, `UpdateSet`) wiederholt
+ORM++ bei denselben Fehlern ebenso; scheitern alle Versuche, erhält der
+Aufrufer den Datenbankfehler. Kennt ein YugabyteDB-Knoten eine
+Schemaänderung noch nicht, dauert die Wiederholung bis zu 15 Sekunden.

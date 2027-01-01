@@ -15,7 +15,7 @@ so läuft ORM++ im echten Leben (Rollout neuer App-Versionen):
 | Thema | Was gezeigt wird |
 |---|---|
 | Modelle & Tags | `pk`, `index`, `unique`, `enum`+`default`, `required`, `immutable`, `ref`+`ondelete`, `json`, `version`, `autocreate`/`autoupdate`, `deprecated`, `encrypted`, `-` |
-| Model-Varianten | CRUD, `TenantFree` (Konfigtabelle ohne Tenant), `GeoFlexible` (Heimat + Replikate pro Datensatz), EventSourced |
+| Model-Varianten | CRUD, `TenantFree` (Konfigtabelle ohne Tenant), `GeoFlexible` (Heimatregion pro Datensatz), EventSourced |
 | Tenants | eingebautes Register, `WithTenant` (fail-closed: ohne Tenant ⇒ `ErrNoTenant`), Isolation |
 | CRUD | Insert/Get/Update, optimistisches Locking (`ErrVersionConflict`), Referenzprüfung, `InsertMany` mit `Chunked` |
 | Query-Builder | `Like`/`In`/`And`, `OrderBy`/`Limit`, `Count`, `Iter` (Cursor-Streaming), mengenbasiertes `UpdateSet`/`Delete` |

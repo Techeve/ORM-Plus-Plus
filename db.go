@@ -3,11 +3,15 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +31,7 @@ type Handle interface {
 type DB struct {
 	sql     *sql.DB
 	sqlRead *sql.DB // getrennter Lese-Pool (SQLite/WAL); nil = sql verwenden
+	sqlReg  *sql.DB // eigener Pool des Tenant-Registers; nil = Lese-Pool verwenden
 	dial    dialect
 	opts    openOptions
 	reg     *registry
@@ -36,6 +41,8 @@ type DB struct {
 	regions       map[string]bool // deklarierte Topologie; leer = implizit "local"
 	regionDecls   []RegionDecl    // inkl. Placement — persistiert in ormpp_geo_regions
 	migrated      bool
+	indexes       indexSync
+	indexRetry    time.Duration // Abstand der Versuche des Index-Abgleichs
 
 	// Migration (Phase 3):
 	instanceID    ID
@@ -43,25 +50,61 @@ type DB struct {
 	migrations    map[int][]MigrationStep // Version → Schritte (MigrationTo)
 	dwMu          sync.Mutex
 	activeReplace map[string]*compiledReplace // Alt-Tabelle → Schritt (Dual-Write-Drain)
-	lastBeat      time.Time                   // nur vom Worker-Goroutine benutzt
-	leaseUntil    map[string]time.Time        // Lease-Gültigkeit im Speicher (nur Worker-Goroutine)
-	reconciled    map[*model]bool             // Nachprojektion je Model erledigt (nur Worker-Goroutine)
+	drainMu       sync.Mutex                  // ein Dual-Write-Nachlauf je Instanz
+
+	// Hintergrundarbeit:
+	workMu     sync.Mutex // workers, leaseUntil, leaseRetry
+	workers    []*regionWorker
+	leaseUntil map[string]time.Time // Lease-Gültigkeit im Speicher
+	leaseRetry map[string]time.Time // nächster Versuch bei fremder Lease
+	workSlots  chan struct{}        // begrenzt gleichzeitige Aufgaben auf den halben Pool
 
 	// Event Sourcing (Phase 2):
 	esTypes   *typeDict                   // Typ-Wörterbuch, geladen bei Migrate
 	upcasters map[string]map[int]upcaster // Event-Name → fromVersion → Upcaster
+	appendMu  sync.Mutex
+	appends   map[appendKey]*appendQueue // laufende Appends je Log und Region
 	reactorMu sync.Mutex
 	reactors  []*reactor
 	watchMu   sync.Mutex
 	watchers  map[*watcher]struct{}
-	wake      chan struct{} // weckt den Worker nach Append
 
+	macKeys  sync.Map                    // Hauptschlüssel → *macKeys (Verified)
+	enforced atomic.Pointer[enforcement] // was beim Lesen zurückgewiesen wird (enforce.go)
+
+	lookup        lookupState  // Suchindex der encrypted,lookup-Felder
+	oldWriterSeen atomic.Bool  // eine ältere Instanz läuft neben umgestellten Suchwerten
+	format        atomic.Int32 // Stand im Instanzregister
+
+	// Fehlerinjektion der Tests: wird vor der Arbeit je Region gerufen.
+	faultHook      func(ctx context.Context, geo string) error
+	copyBatch      int           // Zeilen je Kopierschritt beim Tabellenumbau; 0 = Standard
+	afterCopyBatch func() error  // Testhaken: nach jedem Kopierschritt
+	afterModelMove func(string)  // Testhaken: nach jedem umgezogenen Model
+	afterMoveBatch func() error  // Testhaken: nach jedem Stapel des Event-Logs
+	lockPatience   time.Duration // wie lange eine DDL auf ihre Sperre wartet; 0 = Standard
+	regionTimeout  time.Duration // Frist je Region und Aufgabe
+	regionPause    time.Duration // Pause einer scheiternden Region
+	beatEvery      time.Duration // Abstand der Herzschläge
+	appendWait     time.Duration // Frist je Zeilensperre im gemeinsamen Schreiber
+
+	// Schrittweiten der Hintergrundarbeit, siehe worker_state.go.
+	aggregateTimeout time.Duration // Frist je Aggregat innerhalb eines Laufs
+	foldStep         int64         // Events je Abschnitt eines langen Aggregats
+	foldChunk        int           // Aggregate je Schreibtransaktion
+	archiveSlice     int64         // Events je Archiv-Transaktion
+	work             workState
+
+	afterBackfillBatch func() // Testhaken: nach jedem Stapel eines ReplaceModel
+
+	beatCancel   context.CancelFunc
+	beatWG       sync.WaitGroup
 	workerCancel context.CancelFunc
 	workerWG     sync.WaitGroup
 }
 
 func (d *DB) db() *DB    { return d }
-func (d *DB) q() queryer { return dialq{q: d.sql, dial: d.dial} }
+func (d *DB) q() queryer { return dialq{q: autocommit{d.sql}, dial: d.dial} }
 func (d *DB) inTx() bool { return false }
 
 // qr liefert den Lese-Queryer: der getrennte Lese-Pool, wo vorhanden
@@ -71,7 +114,19 @@ func (d *DB) qr() queryer {
 	if d.sqlRead != nil {
 		return dialq{q: d.sqlRead, dial: d.dial}
 	}
-	return dialq{q: d.sql, dial: d.dial}
+	return dialq{q: failover{autocommit{d.sql}}, dial: d.dial}
+}
+
+// onConn führt fn auf einer festen Verbindung aus, für zusammengehörige DDL: im
+// Verbund verteilt der Pool die Anweisungen auf Knoten, und ein Knoten kennt die
+// DDL eines anderen erst nach einem Moment.
+func (d *DB) onConn(ctx context.Context, fn func(q queryer) error) error {
+	conn, err := d.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	return fn(dialq{q: autocommit{conn}, dial: d.dial})
 }
 
 // readQ wählt den richtigen Lese-Queryer für ein Handle.
@@ -88,8 +143,27 @@ type Tx interface {
 }
 
 type txHandle struct {
-	parent *DB
-	tx     *sql.Tx
+	parent     *DB
+	tx         *sql.Tx
+	onCommit   []func()
+	onRollback []func()
+}
+
+// afterCommit führt fn nach dem Commit aus, außerhalb einer Tx sofort.
+func afterCommit(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onCommit = append(t.onCommit, fn)
+		return
+	}
+	fn()
+}
+
+// afterRollback nimmt Änderungen an Objekten im Speicher zurück, wenn die Tx
+// scheitert oder wiederholt wird.
+func afterRollback(h Handle, fn func()) {
+	if t, ok := h.(*txHandle); ok {
+		t.onRollback = append(t.onRollback, fn)
+	}
 }
 
 func (t *txHandle) db() *DB    { return t.parent }
@@ -117,24 +191,43 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 			return nil, err
 		}
 	}
+	var regDB *sql.DB
+	if rp, ok := driver.(registryPooler); ok {
+		if regDB, err = rp.connectRegistry(); err != nil {
+			_ = sdb.Close()
+			return nil, err
+		}
+	}
 	host, _ := os.Hostname()
 	d := &DB{
-		sql:           sdb,
-		sqlRead:       rdb,
-		dial:          dial,
-		opts:          o,
-		reg:           newRegistry(),
-		schemaVersion: 1,
-		regions:       map[string]bool{},
-		upcasters:     map[string]map[int]upcaster{},
-		watchers:      map[*watcher]struct{}{},
-		wake:          make(chan struct{}, 1),
-		instanceID:    NewID(),
-		hostname:      host,
-		migrations:    map[int][]MigrationStep{},
-		leaseUntil:    map[string]time.Time{},
-		reconciled:    map[*model]bool{},
+		sql:              sdb,
+		sqlRead:          rdb,
+		sqlReg:           regDB,
+		dial:             dial,
+		opts:             o,
+		reg:              newRegistry(),
+		schemaVersion:    1,
+		regions:          map[string]bool{},
+		upcasters:        map[string]map[int]upcaster{},
+		watchers:         map[*watcher]struct{}{},
+		appends:          map[appendKey]*appendQueue{},
+		instanceID:       NewID(),
+		hostname:         host,
+		migrations:       map[int][]MigrationStep{},
+		leaseUntil:       map[string]time.Time{},
+		leaseRetry:       map[string]time.Time{},
+		workSlots:        make(chan struct{}, max(dial.maxConns()/2, 1)),
+		regionTimeout:    workerTaskTimeout,
+		regionPause:      workerTaskPause,
+		beatEvery:        heartbeatEvery,
+		appendWait:       appendLockWait,
+		aggregateTimeout: aggregateTaskTimeout,
+		foldStep:         foldStepEvents,
+		foldChunk:        foldChunkAggregates,
+		archiveSlice:     archiveSliceEvents,
+		indexRetry:       indexRetryIn,
 	}
+	d.format.Store(int32(currentFormat))
 	d.tenants = newTenantRegistry(d)
 	return d, nil
 }
@@ -142,16 +235,25 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 // Close stoppt die Worker, meldet die Instanz im Register ab (Leases werden
 // freigegeben) und schließt den Verbindungspool.
 func (d *DB) Close() error {
+	d.stopIndexSync()
 	if d.workerCancel != nil {
 		d.workerCancel()
 		d.workerWG.Wait()
 		d.workerCancel = nil
+	}
+	if d.beatCancel != nil {
+		d.beatCancel()
+		d.beatWG.Wait()
+		d.beatCancel = nil
 	}
 	if d.migrated {
 		d.deregisterInstance(bgCtx())
 	}
 	if d.sqlRead != nil {
 		_ = d.sqlRead.Close()
+	}
+	if d.sqlReg != nil {
+		_ = d.sqlReg.Close()
 	}
 	return d.sql.Close()
 }
@@ -206,8 +308,8 @@ func (d *DB) persistTopology(ctx context.Context) error {
 		if _, err := d.q().ExecContext(ctx, `
 			INSERT INTO ormpp_geo_regions (name, status, placement, topology_version, created_at)
 			VALUES (?, 'active', ?, 1, ?)
-			ON CONFLICT (name) DO UPDATE SET placement = excluded.placement`,
-			r.name, r.placement, nowUTC().Format(time.RFC3339Nano)); err != nil {
+			ON CONFLICT (name) DO UPDATE SET placement = excluded.placement, status = excluded.status`,
+			r.name, r.placement, nowUTC().Format(timeFormat)); err != nil {
 			return fmt.Errorf("orm: Region %s registrieren: %w", r.name, err)
 		}
 	}
@@ -255,6 +357,56 @@ func (d *DB) dataGeo(ctx context.Context) (string, error) {
 	return d.defaultGeo()
 }
 
+// homeGeo liefert das Geo, auf das Zugriffe auf ein Model beschnitten
+// werden: die Heimatregion des Tenants aus WithGeo. So fasst eine Abfrage
+// nur diese Partition an und hängt nicht an Regionen, die nichts mit dem
+// Tenant zu tun haben (fällt eine aus, bleibt der Tenant unberührt).
+//
+// Ausgenommen sind Fälle ohne bekannte Heimat: SingleTenant und
+// TenantFree-Zeilen tragen das Geo des schreibenden Knotens, GeoFlexible
+// legt die Heimat je Datensatz fest, GeoGlobal ist nicht partitioniert, und
+// ohne WithGeo gibt es nichts zu beschneiden. Die Regel hängt an der
+// Topologie, nicht am Backend (Verhaltensgleichheit).
+func (d *DB) homeGeo(ctx context.Context, m *model) (string, bool) {
+	if !m.tenanted() || !d.geoEngine(m) || m.opts.geoMode == geoFlexible {
+		return "", false
+	}
+	if t, ok := tenantFrom(ctx); !ok || t == SingleTenant {
+		return "", false
+	}
+	g, ok := geoFrom(ctx)
+	if !ok || !d.validGeo(g.home) {
+		return "", false
+	}
+	return g.home, true
+}
+
+// homeGeoOr liefert die Heimatregion oder "" (keine Beschneidung).
+func (d *DB) homeGeoOr(ctx context.Context, m *model) string {
+	geo, _ := d.homeGeo(ctx, m)
+	return geo
+}
+
+// scopeToHome hängt die Heimat-Bedingung an eine fertige WHERE-Klausel.
+func (d *DB) scopeToHome(ctx context.Context, m *model, query string, args []any) (string, []any) {
+	geo, ok := d.homeGeo(ctx, m)
+	if !ok {
+		return query, args
+	}
+	cond, args := d.geoIs(geo, args[:len(args):len(args)])
+	return query + ` AND ` + cond, args
+}
+
+// geoIs ist die Bedingung auf eine Region. Mit Topologie steht sie als fester Wert
+// in der Abfrage: Als Parameter bezöge PostgreSQL beim Planen jede Partition ein
+// und wartete auf eine Sperre, die eine fremde Region gerade hält.
+func (d *DB) geoIs(geo string, args []any) (string, []any) {
+	if len(d.regions) == 0 {
+		return `"geo" = ?`, append(args, geo)
+	}
+	return `"geo" = ` + sqlLit(geo), args
+}
+
 // defaultGeo liefert das Daten-Geo, wenn keins im Context steht.
 func (d *DB) defaultGeo() (string, error) {
 	if len(d.regions) == 0 {
@@ -270,16 +422,25 @@ func (d *DB) defaultGeo() (string, error) {
 
 // StartWorkers startet die Hintergrund-Verarbeitung dieser Instanz:
 // eingebaute Projektionen, OnEvent-Reaktoren und Snapshot-Erzeugung.
-// Auf SQLite trivial ein Prozess (Lease-Koordination kommt mit Phase 3/4).
+// Mit partitionierten Regionen arbeitet je Region ein eigener Worker.
 // ctx-Abbruch oder Close stoppt die Worker sauber.
 func (d *DB) StartWorkers(ctx context.Context) error {
 	if d.workerCancel != nil {
 		return nil
 	}
+	if err := d.checkReactors(); err != nil {
+		return err
+	}
 	wctx, cancel := context.WithCancel(ctx)
 	d.workerCancel = cancel
-	d.workerWG.Add(1)
-	go d.workerLoop(wctx)
+	workers := d.regionWorkers()
+	d.workMu.Lock()
+	d.workers = workers
+	d.workMu.Unlock()
+	for _, w := range workers {
+		d.startLoop(wctx, w.wake, w.processOnce)
+	}
+	d.startLoop(wctx, nil, d.processDualWrite)
 	return nil
 }
 
@@ -297,23 +458,93 @@ func (d *DB) Keys() KeyProvider { return d.opts.keys }
 func (d *DB) Tenants() *TenantRegistry { return d.tenants }
 
 // Tx führt fn in einer Transaktion aus; Fehler oder Panic ⇒ Rollback.
+//
+// Bricht die Datenbank die Transaktion wegen eines Schreibkonflikts oder
+// Deadlocks ab (SQLSTATE 40001/40P01, auch beim Commit), läuft fn bis zu
+// zehnmal mit Jitter neu — fn muss deshalb wiederholbar sein: Wirkungen
+// außerhalb der Transaktion (Mails, externe Aufrufe, Zähler im Speicher)
+// gehören hinter das Tx. Ein beendeter Kontext bricht sofort ab. Kennt ein
+// YugabyteDB-Knoten eine Schemaänderung noch nicht, dauert es bis zu 15 s.
 func (d *DB) Tx(ctx context.Context, fn func(tx Tx) error) error {
+	return retryConflicts(ctx, func() error { return d.txOnce(ctx, fn) })
+}
+
+// txOnce ist Tx ohne Wiederholung — für Aufrufer, die Konflikte selbst
+// behandeln (Append wendet Events im Speicher an und darf nicht doppelt
+// laufen).
+func (d *DB) txOnce(ctx context.Context, fn func(tx Tx) error) error {
 	stx, err := d.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	th := &txHandle{parent: d, tx: stx}
-	defer func() {
-		if p := recover(); p != nil {
-			_ = stx.Rollback()
-			panic(p)
+	committed := false
+	defer func() { // greift auch bei Panic und runtime.Goexit
+		if committed {
+			return
+		}
+		_ = stx.Rollback()
+		for _, undo := range slices.Backward(th.onRollback) {
+			undo()
 		}
 	}()
 	if err := fn(th); err != nil {
-		_ = stx.Rollback()
+		_ = stx.Rollback() // gibt die Verbindung für die Nachfrage frei
+		return nameTable(ctx, d.q(), err)
+	}
+	if err := stx.Commit(); err != nil {
 		return err
 	}
-	return stx.Commit()
+	committed = true
+	for _, done := range th.onCommit {
+		done()
+	}
+	return nil
+}
+
+// readSnapshot öffnet eine Lese-Tx, in der alle Abfragen denselben Stand sehen.
+func (d *DB) readSnapshot(ctx context.Context) (q queryer, done func(), err error) {
+	pool := d.sql
+	if d.sqlRead != nil {
+		pool = d.sqlRead
+	}
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	if stmt := d.dial.readSnapshotSQL(); stmt != "" {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			return nil, nil, err
+		}
+	}
+	return (&txHandle{parent: d, tx: tx}).q(), func() { _ = tx.Rollback() }, nil
+}
+
+// inTransaction nutzt die laufende Transaktion des Handles oder öffnet eine.
+func inTransaction(ctx context.Context, h Handle, fn func(h Handle) error) error {
+	if h.inTx() {
+		return fn(h)
+	}
+	return h.db().Tx(ctx, func(tx Tx) error { return fn(tx) })
+}
+
+// atomically nimmt bei einem Fehler nur zurück, was fn geschrieben hat. Die
+// umgebende Transaktion bleibt benutzbar, wie nach einer einzelnen Anweisung.
+func atomically(ctx context.Context, h Handle, fn func() error) error {
+	if _, err := h.q().ExecContext(ctx, `SAVEPOINT ormpp_set`); err != nil {
+		return err
+	}
+	err := fn()
+	if err != nil {
+		if _, rbErr := h.q().ExecContext(ctx, `ROLLBACK TO SAVEPOINT ormpp_set`); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+	}
+	if _, relErr := h.q().ExecContext(ctx, `RELEASE SAVEPOINT ormpp_set`); err == nil {
+		err = relErr
+	}
+	return err
 }
 
 // Migrate validiert die Registry, bootstrapt Systemtabellen, registriert die
@@ -328,6 +559,10 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		if plan.BatchSize <= 0 {
 			plan.BatchSize = 1000
 		}
+	}
+	// Mit 0 gälte jede Datenbank als leer, die Drift-Prüfung liefe nie.
+	if d.schemaVersion < 1 {
+		return fmt.Errorf("orm: SchemaVersion %d — Versionen beginnen bei 1", d.schemaVersion)
 	}
 	if err := d.reg.resolve(); err != nil {
 		return err
@@ -347,16 +582,43 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 			}
 		}
 	}
+	if err := d.checkTableNames(); err != nil {
+		return err
+	}
+	if err := d.checkIntegrityKey(); err != nil {
+		return err
+	}
+	if err := d.checkMigrationSteps(); err != nil {
+		return err
+	}
+	d.stopIndexSync()
 	if err := d.bootstrapSystemTables(ctx); err != nil {
 		return err
 	}
-	if err := d.registerInstance(ctx); err != nil {
+	// Vor jeder Änderung am Schema der Anwendung.
+	if err := d.checkSealed(ctx); err != nil {
 		return err
 	}
+	if err := d.checkNewEnumColumns(ctx); err != nil {
+		return err
+	}
+	if err := d.awaitBoundReaders(ctx); err != nil {
+		return err
+	}
+	if err := d.joinRegister(ctx); err != nil {
+		return err
+	}
+	d.startHeartbeat()
 	// Vor jeder DDL: ein deklariertes Placement, das es nicht gibt, soll
 	// als solches gemeldet werden und nicht als Tablespace-Fehler mitten
 	// im CREATE TABLE.
 	if err := d.verifyPlacements(d.regionPlacements()); err != nil {
+		return err
+	}
+
+	// Vor jedem Anlegen: Ein abgebrochener Umbau lässt sonst eine Tabelle fehlen,
+	// die gleich leer neu entstünde.
+	if err := d.healSwaps(ctx); err != nil {
 		return err
 	}
 
@@ -366,15 +628,39 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	}
 	sum := d.reg.checksum()
 
-	switch {
-	case st.current == 0:
-		// Erstinstallation: direkt auf die deklarierte Version, keine Schritte.
-		if err := d.applySchema(ctx); err != nil {
+	if st.current == 0 {
+		// Mehrere Instanzen starten gleichzeitig auf einer leeren Datenbank:
+		// eine legt an, die anderen warten und finden den fertigen Stand vor.
+		ok, err := d.awaitLease(ctx, migrationLease, migrationLeaseTTL, func() (bool, error) {
+			st, err = d.readSchemaState(ctx)
+			return st.current > 0, err
+		})
+		if err != nil {
 			return err
 		}
-		if err := d.writeSchemaState(ctx, d.q(), schemaState{
-			current: d.schemaVersion, phase: phaseIdle, checksum: sum,
-		}); err != nil {
+		if ok {
+			held, release := d.holdLease(ctx, migrationLease, migrationLeaseTTL)
+			defer release()
+			ctx = held
+			if st, err = d.readSchemaState(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Vor dem Upgrade: auch seine Schritte lesen schon mit dem, was nachgewiesen ist.
+	if err := runSteps(ctx, d.reopenBinding, d.markFilled, d.loadEnforcement); err != nil {
+		return err
+	}
+	// Vor dem Upgrade: auch eines, das auf halbem Weg scheitert, kann schon
+	// Zeilen ohne Hash geschrieben haben.
+	if err := d.dropSealedMarks(ctx, st); err != nil {
+		return err
+	}
+
+	switch {
+	case st.current == 0:
+		if err := d.install(ctx, st, sum); err != nil {
 			return err
 		}
 	case d.schemaVersion < st.current:
@@ -391,13 +677,25 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		}
 	}
 
+	if d.schemaVersion >= max(st.current, st.target) {
+		if err := d.recordRules(ctx); err != nil {
+			return err
+		}
+	}
+	// Auch ohne neue Schema-Version: nachgelaufener Klartext und Vermerke früherer Stände.
+	if err := d.settleReleases(ctx, plan.BatchSize); err != nil {
+		return err
+	}
+
 	// Bewusst außerhalb der Versions-Fallunterscheidung: ES-Nebentabellen
 	// (inkl. der geo-Spalte der Snapshots) müssen auch bei unveränderter
 	// Schema-Version entstehen — Bibliotheks-Upgrades ändern die
 	// App-Schema-Version nicht. Idempotent, No-op wenn alles da ist.
 	for _, m := range d.reg.ordered {
 		if m.kind == kindEventSourced {
-			if err := d.ensureESTables(ctx, m); err != nil {
+			// Wiederholbar: YugabyteDB bricht auch Katalogabfragen ab, während
+			// eine andere Instanz Indizes baut.
+			if err := retryConflicts(ctx, func() error { return d.ensureESTables(ctx, m) }); err != nil {
 				return err
 			}
 		}
@@ -412,6 +710,15 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.reconcileGeoPartitions(ctx); err != nil {
 		return err
 	}
+	if err := d.reformat(ctx, d.timeReformat(), plan.BatchSize); err != nil {
+		return err
+	}
+	if err := d.convertEncrypted(ctx, plan.BatchSize); err != nil {
+		return err
+	}
+	if err := d.settleForms(ctx, plan.BatchSize); err != nil {
+		return err
+	}
 	if err := d.tenants.bootstrap(ctx); err != nil {
 		return err
 	}
@@ -421,8 +728,54 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.validateUpcasters(); err != nil {
 		return err
 	}
+	// Zuletzt und auf jeder Instanz: erst jetzt steht das Schema fest.
+	if err := d.loadForeignKeys(ctx); err != nil {
+		return err
+	}
 	d.migrated = true
+	return d.startIndexSync(ctx)
+}
+
+// convertEncrypted bringt die gespeicherten Werte verschlüsselter Felder auf den heutigen Stand und
+// hält fest, was danach beim Lesen gilt.
+func (d *DB) convertEncrypted(ctx context.Context, batch int) error {
+	if err := d.bindEncrypted(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.lookupFillReformat(), batch); err != nil {
+		return err
+	}
+	if err := d.convertLookups(ctx, batch); err != nil {
+		return err
+	}
+	if err := d.reformat(ctx, d.fillReformat(), batch); err != nil {
+		return err
+	}
+	return runSteps(ctx, d.markFilled, d.markBound, d.loadEnforcement)
+}
+
+func runSteps(ctx context.Context, steps ...func(context.Context) error) error {
+	for _, step := range steps {
+		if err := step(ctx); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// install bringt eine Datenbank ohne Stand direkt auf die deklarierte Version, ohne Schritte.
+func (d *DB) install(ctx context.Context, st schemaState, sum string) error {
+	if err := d.applySchema(ctx); err != nil {
+		return err
+	}
+	// Eine abgebrochene Installation hat Tabellen ohne ihre Indizes hinterlassen. Steht
+	// schon ein Stand 0 da, ist die Anlage in Betrieb: dort meldet der Abgleich Dubletten.
+	if st.checksum == "" {
+		if err := d.addMissingIndexes(ctx); err != nil {
+			return err
+		}
+	}
+	return d.writeSchemaState(ctx, d.q(), schemaState{current: d.schemaVersion, phase: phaseIdle, checksum: sum})
 }
 
 // execDDL fuehrt eine Schema-Anweisung aus und wiederholt sie bei einem
@@ -435,46 +788,125 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 // Anwendung. Betroffen ist genau der Fall, den die Architektur vorsieht:
 // mehrere Instanzen rufen beim Rollout gleichzeitig Migrate.
 //
-// Meldet YB einen Fehlschlag, hat die DDL trotzdem gelegentlich
-// committet; der naechste Versuch laeuft dann in "already exists". Ab dem
-// zweiten Versuch gilt das deshalb als Erfolg — das Ziel ist erreicht.
-// Auf PostgreSQL und SQLite wird keiner der Zweige je betreten.
-func (d *DB) execDDL(ctx context.Context, stmt string) error {
-	var err error
-	for attempt := 0; attempt < 8; attempt++ {
-		if _, err = d.q().ExecContext(ctx, stmt); err == nil {
+// "Existiert bereits" ist bei CREATE und ADD COLUMN der Zielzustand: eine
+// andere Instanz war schneller, oder YB hat trotz gemeldetem Fehlschlag
+// committet. YB meldet das aber schon, bevor das Objekt fuer diese
+// Verbindung sichtbar ist — Erfolg ist es deshalb erst, wenn sie es sieht.
+// Bis dahin wird die Anweisung wiederholt: bricht die andere Instanz ab,
+// legt diese das Objekt an.
+//
+// Eine Sperre, die nicht frei wird, hält den Aufruf höchstens ddlLockPatience auf.
+func (d *DB) execDDL(ctx context.Context, q queryer, stmt string) error {
+	return d.retryLocked(ctx, ddlObject(stmt), func() error { return d.applyDDL(ctx, q, stmt) })
+}
+
+func (d *DB) applyDDL(ctx context.Context, q queryer, stmt string) error {
+	deadline := time.Now().Add(ddlVisibleTimeout)
+	for conflicts := 0; ; {
+		_, err := q.ExecContext(ctx, d.boundedDDL(stmt))
+		if err == nil {
 			return nil
 		}
-		// "existiert bereits" bei einem CREATE ist der Zielzustand, nicht
-		// ein Fehler: YugabyteDB meldet unter gleichzeitiger DDL einen
-		// Fehlschlag, obwohl die Anweisung committet hat — der naechste
-		// Versuch (oder eine andere Instanz) trifft dann auf das fertige
-		// Objekt. applySchema legt ohnehin nur an, was es zuvor als
-		// fehlend gelesen hat.
-		if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") &&
-			strings.Contains(err.Error(), "already exists") {
-			return nil
-		}
-		if !isTransientConflict(err) {
-			return err
+		pause := ddlVisiblePoll
+		if alreadyApplied(stmt, err) {
+			visible, readErr := d.ddlVisible(q, stmt)
+			if visible {
+				return nil
+			}
+			if readErr != nil && !isTransientConflict(readErr) {
+				return readErr
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("nach %s nicht sichtbar: %w", ddlVisibleTimeout, err)
+			}
+		} else {
+			conflicts++
+			if !isTransientConflict(err) || conflicts == ddlConflictAttempts {
+				return err
+			}
+			pause = time.Duration(conflicts) * 50 * time.Millisecond
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 50 * time.Millisecond):
+		case <-time.After(pause):
 		}
 	}
-	return err
 }
 
+const (
+	ddlConflictAttempts = 8
+	ddlVisiblePoll      = 100 * time.Millisecond
+	pgMaxName           = 63
+	ddlVisibleTimeout   = 30 * time.Second // auf ausgelasteten YB-Knoten dauert es mehrere Sekunden
+)
+
+var (
+	tablespaceSet   = regexp.MustCompile(`^\s*SET LOCAL default_tablespace = '(?:[^']|'')*';\s*`)
+	createTableStmt = regexp.MustCompile(`^\s*CREATE TABLE (?:IF NOT EXISTS )?"?([^"\s(]+)`)
+	addColumnStmt   = regexp.MustCompile(`^\s*ALTER TABLE "?([^"\s]+)"? ADD COLUMN "?([^"\s]+)`)
+)
+
+// ddlVisible prüft, ob diese Instanz die angelegte Tabelle bzw. Spalte sieht.
+// Andere Objekte (Indizes, Trigger) liest niemand gleich danach.
+func (d *DB) ddlVisible(q queryer, stmt string) (bool, error) {
+	stmt = ddlBody(stmt)
+	m := createTableStmt.FindStringSubmatch(stmt)
+	if m == nil {
+		m = addColumnStmt.FindStringSubmatch(stmt)
+	}
+	if m == nil {
+		return true, nil
+	}
+	for _, name := range m[1:] {
+		if len(name) > pgMaxName {
+			return true, nil // im Katalog gekürzt, unter diesem Namen nicht auffindbar
+		}
+	}
+	cols, err := d.dial.tableColumns(q, m[1])
+	if len(m) == 2 {
+		return len(cols) > 0, err
+	}
+	return slices.Contains(cols, m[2]), err
+}
+
+// ddlBody ist die Anweisung ohne die Tablespace-Vorgabe davor.
+func ddlBody(stmt string) string { return tablespaceSet.ReplaceAllString(stmt, "") }
+
+// alreadyApplied erkennt, dass eine andere Instanz dieselbe Anweisung schon
+// ausgeführt hat.
+func alreadyApplied(stmt string, err error) bool {
+	stmt = ddlBody(stmt)
+	msg := err.Error()
+	if strings.HasPrefix(strings.TrimSpace(stmt), "CREATE") {
+		return strings.Contains(msg, "already exists")
+	}
+	return strings.Contains(stmt, " ADD COLUMN ") &&
+		(strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate column"))
+}
+
+// isTransientConflict erkennt DDL-Fehler, nach denen eine Wiederholung hilft.
+// Zwei gleichzeitige CREATE derselben Tabelle melden auf PostgreSQL keinen
+// Konflikt, sondern verletzen einen Unique-Index des Katalogs.
 func isTransientConflict(err error) bool {
 	if err == nil {
 		return false
 	}
+	if isRetryable(err) {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "40001") ||
-		strings.Contains(msg, "Restart read required") ||
-		strings.Contains(msg, "could not serialize access")
+	for _, sign := range []string{
+		"40001", "Restart read required", "could not serialize access", "tuple concurrently updated",
+		"pg_type_typname_nsp_index", "pg_class_relname_nsp_index",
+		"deleted while still in use", // YugabyteDB: gleichzeitiges CREATE derselben Tabelle
+		"(SQLITE_BUSY)",              // Wechsel in den WAL-Modus beachtet busy_timeout nicht
+	} {
+		if strings.Contains(msg, sign) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DB) bootstrapSystemTables(ctx context.Context) error {
@@ -503,7 +935,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			app_version TEXT NOT NULL,
 			schema_version INTEGER NOT NULL,
 			started_at TEXT NOT NULL,
-			last_heartbeat TEXT NOT NULL
+			last_heartbeat TEXT NOT NULL,
+			format INTEGER NOT NULL DEFAULT 0,
+			origins INTEGER NOT NULL DEFAULT 0
 		)`,
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_leases (
 			name TEXT PRIMARY KEY,
@@ -532,8 +966,22 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			tbl TEXT NOT NULL,
 			pk TEXT NOT NULL,
 			op TEXT NOT NULL,
-			changed_at TEXT NOT NULL
-		)`, d.dial.autoPK()),
+			changed_at TEXT NOT NULL,
+			tenant_id TEXT NOT NULL DEFAULT '',
+			geo TEXT NOT NULL DEFAULT '',
+			attempts %s NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			retry_at TEXT NOT NULL DEFAULT ''
+		)`, d.dial.autoPK(), d.dial.columnType(kInt)),
+		`CREATE TABLE IF NOT EXISTS ormpp_dualwrite_ids (
+			tbl TEXT NOT NULL,
+			tenant_id TEXT NOT NULL,
+			old_id TEXT NOT NULL,
+			new_id TEXT NOT NULL,
+			old_state TEXT NOT NULL DEFAULT '',
+			mac TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (tbl, tenant_id, old_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS ormpp_tenants (
 			tenant_id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -555,7 +1003,9 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_checkpoints (
 			consumer TEXT NOT NULL,
 			geo TEXT NOT NULL,
-			seq %s NOT NULL,
+			seq %[1]s NOT NULL,
+			epoch %[1]s NOT NULL DEFAULT 0,
+			model TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (consumer, geo)
 		)`, d.dial.columnType(kInt)),
 		`CREATE TABLE IF NOT EXISTS ormpp_geo_regions (
@@ -565,29 +1015,43 @@ func (d *DB) bootstrapSystemTables(ctx context.Context) error {
 			topology_version INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL
 		)`,
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS ormpp_lookup_key (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			wrapped %s NOT NULL,
+			created_at TEXT NOT NULL
+		)`, d.dial.columnType(kBlob)),
 	}
 	for _, s := range stmts {
-		if err := d.execDDL(ctx, s); err != nil {
+		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: Systemtabellen anlegen: %w", err)
 		}
 	}
-	// Bestands-DBs aus Phase 1/2: neue Zustandsspalten additiv ergänzen.
-	cols, err := d.dial.tableColumns(d.q(), "ormpp_schema_state")
-	if err != nil {
-		return err
-	}
-	have := map[string]bool{}
-	for _, c := range cols {
-		have[c] = true
-	}
-	for col, ddl := range map[string]string{
-		"target_version": `ALTER TABLE ormpp_schema_state ADD COLUMN target_version INTEGER NOT NULL DEFAULT 0`,
-		"phase":          `ALTER TABLE ormpp_schema_state ADD COLUMN phase TEXT NOT NULL DEFAULT 'idle'`,
+	// Bestands-DBs: später dazugekommene Spalten additiv ergänzen.
+	for _, c := range []struct{ table, column, ddl string }{
+		{"ormpp_schema_state", "target_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_schema_state", "phase", "TEXT NOT NULL DEFAULT 'idle'"},
+		{"ormpp_schema_state", "unique_rules", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_instances", "format", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_instances", "origins", "INTEGER NOT NULL DEFAULT 0"},
+		{"ormpp_dualwrite_ids", "old_state", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_ids", "mac", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_checkpoints", "epoch", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
+		{"ormpp_checkpoints", "model", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "tenant_id", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "geo", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "attempts", d.dial.columnType(kInt) + " NOT NULL DEFAULT 0"},
+		{"ormpp_dualwrite_queue", "last_error", "TEXT NOT NULL DEFAULT ''"},
+		{"ormpp_dualwrite_queue", "retry_at", "TEXT NOT NULL DEFAULT ''"},
 	} {
-		if !have[col] {
-			if err := d.execDDL(ctx, ddl); err != nil {
-				return fmt.Errorf("orm: ormpp_schema_state erweitern: %w", err)
-			}
+		cols, err := d.dial.tableColumns(d.q(), c.table)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(cols, c.column) {
+			continue
+		}
+		if err := d.execDDL(ctx, d.q(), fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", c.table, c.column, c.ddl)); err != nil {
+			return fmt.Errorf("orm: %s erweitern: %w", c.table, err)
 		}
 	}
 	return nil

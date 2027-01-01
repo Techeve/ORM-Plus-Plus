@@ -1,12 +1,14 @@
 package orm
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
 	"reflect"
 	"strings"
 	"time"
@@ -19,8 +21,10 @@ import (
 // orm.New oder orm.Load — nie über ein nacktes Struct-Literal.
 type Aggregate struct {
 	id        ID
-	version   int64 // Aggregat-Sequenz des zuletzt angewandten Events
+	version   int64  // Aggregat-Sequenz des zuletzt angewandten Events
+	lastEvent string // ID dieses Events, "" wenn der Stand sie nicht kennt
 	updatedAt time.Time
+	stale     bool // Zustand trägt Events, die nie committet wurden
 	rt        *esRuntime
 	self      any // *T des umgebenden Structs
 }
@@ -78,7 +82,10 @@ func WaitFor(pos Position, timeout time.Duration) LoadOption {
 	return func(o *loadOpts) { o.wait, o.pos, o.timeout = true, pos, timeout }
 }
 
-func esTenant(ctx context.Context, m *model) (ID, error) {
+func (d *DB) esTenant(ctx context.Context, m *model) (ID, error) {
+	if err := d.checkHome(ctx); err != nil {
+		return ID{}, err
+	}
 	if !m.tenanted() {
 		return ID{}, nil
 	}
@@ -101,7 +108,7 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +119,7 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 	}
 	e := new(T)
 	agg := wireAggregate(m, e, h, id)
-	if err := d.foldInto(ctx, readQ(h), m, agg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, readQ(h), m, agg, tenant, d.homeGeoOr(ctx, m), 0, nil); err != nil {
 		return nil, err
 	}
 	if agg.version == 0 {
@@ -123,46 +130,91 @@ func Load[T any](ctx context.Context, h Handle, id ID, opts ...LoadOption) (*T, 
 
 // foldInto lädt Snapshot + Restevents und faltet sie durch Apply in agg.self.
 // upToSeq > 0 begrenzt auf eine Aggregat-Sequenz, upToTime auf einen Zeitpunkt.
-func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, upToSeq int64, upToTime *time.Time) error {
-	if d.esTypes == nil {
-		return fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
+//
+// geo beschneidet die Zugriffe auf eine Region ("" = alle): die Anwendung
+// übergibt d.homeGeo, Worker und Import die Region, die sie bearbeiten. Fehlt dort
+// der Anfang des Aggregats (Umzug läuft noch), wird über alle Regionen gefaltet.
+func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	if len(d.regions) == 0 {
+		geo = "" // eine Region: nichts zu beschneiden
 	}
-
 	// Zeitgrenzen brauchen die Events selbst — dann ohne Snapshot falten.
-	if upToTime == nil && !m.opts.snapshotDisabled {
-		query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?`, esSnapsTable(m))
-		args := []any{agg.id.String()}
-		if m.tenanted() {
-			query += ` AND tenant_id = ?`
-			args = append(args, tenant.String())
-		}
-		if upToSeq > 0 {
-			query += ` AND aggregate_seq <= ?`
-			args = append(args, upToSeq)
-		}
-		query += ` ORDER BY aggregate_seq DESC LIMIT 1`
-		var seq int64
-		var state []byte
-		switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); err {
-		case nil:
-			if err := restoreSnapshot(agg.self, state); err != nil {
-				return fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err)
-			}
-			agg.version = seq
-		case sql.ErrNoRows:
-		default:
+	if upToTime == nil && m.snapshots() {
+		switch err := d.loadSnapshot(ctx, q, m, agg, tenant, geo, upToSeq); {
+		case errors.Is(err, errSnapshotIncomplete):
+			upToSeq = cmp.Or(upToSeq, math.MaxInt64) // ohne Stand auch aus dem Archiv falten
+		case err != nil:
 			return err
 		}
 	}
+	err := d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
+	if errors.Is(err, errGeoGap) {
+		agg.reset()
+		return d.foldInto(ctx, q, m, agg, tenant, "", upToSeq, upToTime)
+	}
+	return err
+}
 
+// loadSnapshot stellt den jüngsten Stand bis upToSeq her, falls es einen gibt.
+func (d *DB) loadSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64) error {
+	owned, args := ownedBy(m, tenant, []any{agg.id.String()})
+	query := fmt.Sprintf(`SELECT aggregate_seq, state FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned)
+	if geo != "" {
+		var cond string
+		cond, args = d.geoIs(geo, args)
+		query += ` AND ` + cond
+	}
+	if upToSeq > 0 {
+		query += ` AND aggregate_seq <= ?`
+		args = append(args, upToSeq)
+	}
+	query += ` ORDER BY aggregate_seq DESC LIMIT 1`
+	var seq int64
+	var state []byte
+	switch err := q.QueryRowContext(ctx, query, args...).Scan(&seq, &state); {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	if err := restoreSnapshot(m, agg.self, state); err != nil {
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s laden: %w", m.name, err))
+	}
+	agg.version = seq
+	return nil
+}
+
+// errGeoGap: In der gelesenen Region fehlt der Anfang des Aggregats.
+var errGeoGap = errors.New("orm: Aggregat liegt nicht vollständig in der Region")
+
+// reset setzt den Zustand auf leer, wie vor dem ersten Event.
+func (a *Aggregate) reset() {
+	self, rt, id := a.self, a.rt, a.id
+	reflect.ValueOf(self).Elem().SetZero()
+	a.self, a.rt, a.id = self, rt, id
+}
+
+// foldEvents faltet die Events ab agg.version in agg.self.
+func (d *DB) foldEvents(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	if d.esTypes == nil {
+		return fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
+	}
 	// Normalfall (Snapshot + Rest) liest nur den Hot-Log; Zeitreisen unter
 	// die Archiv-Grenze lesen transparent Hot + Archiv.
-	query := fmt.Sprintf(`SELECT aggregate_seq, occurred_at, type_id, data FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
+	query := fmt.Sprintf(`SELECT aggregate_seq, occurred_at, type_id, data, event_id FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
 		esEventsFrom(m, upToSeq > 0 || upToTime != nil))
-	args := []any{agg.id.String(), agg.version}
+	// Das Event des Snapshots liest mit: Es nennt seine ID, und in einer Region
+	// zählt der Snapshot nur, wenn es dort noch liegt (Umzug zwischen den Abfragen).
+	anchored := geo == "" || agg.version == 0
+	args := []any{agg.id.String(), max(agg.version-1, 0)}
 	if m.tenanted() {
 		query += ` AND tenant_id = ?`
 		args = append(args, tenant.String())
+	}
+	if geo != "" {
+		var cond string
+		cond, args = d.geoIs(geo, args)
+		query += ` AND ` + cond
 	}
 	if upToSeq > 0 {
 		query += ` AND aggregate_seq <= ?`
@@ -178,56 +230,152 @@ func (d *DB) foldInto(ctx context.Context, q queryer, m *model, agg *Aggregate, 
 	ap := agg.self.(applier)
 	for rows.Next() {
 		var seq, typeID int64
-		var occurred string
+		var occurred, eventID string
 		var data []byte
-		if err := rows.Scan(&seq, &occurred, &typeID, &data); err != nil {
+		if err := rows.Scan(&seq, &occurred, &typeID, &data, &eventID); err != nil {
 			return err
+		}
+		if seq == agg.version {
+			anchored, agg.lastEvent = true, eventID // steckt schon im Snapshot
+			continue
+		}
+		if !anchored || seq != agg.version+1 {
+			rows.Close()
+			return d.foldGap(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		t, err := time.Parse(time.RFC3339Nano, occurred)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if upToTime != nil && t.After(*upToTime) {
 			break
 		}
 		full, ok := d.esTypes.typeOf(typeID)
 		if !ok {
-			return fmt.Errorf("orm: unbekannte type_id %d in %s", typeID, esEventsTable(m))
+			// Erst den Cursor freigeben, dann nachladen und ab hier weiterfalten.
+			rows.Close()
+			if _, err := d.typeName(ctx, q, typeID); errors.Is(err, errUnknownTypeID) {
+				return aggregateFault(fmt.Errorf("%w in %s", err, esEventsTable(m)))
+			} else if err != nil {
+				return err
+			}
+			return d.foldEvents(ctx, q, m, agg, tenant, geo, upToSeq, upToTime)
 		}
 		payload, decl, err := d.decodePayload(m, full, data)
 		if err != nil {
-			return err
+			return aggregateFault(err)
 		}
 		if err := ap.Apply(Event{Type: decl.name, Version: decl.version, Time: t, Seq: seq, Payload: payload}); err != nil {
-			return fmt.Errorf("orm: %s.Apply: %w", m.name, err)
+			return aggregateFault(fmt.Errorf("orm: %s.Apply: %w", m.name, err))
 		}
-		agg.version, agg.updatedAt = seq, t
+		agg.version, agg.updatedAt, agg.lastEvent = seq, t, eventID
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil || anchored {
+		return err
+	}
+	return errGeoGap
+}
+
+// foldGap: Vor dem gelesenen Ereignis fehlt eines. Aus einer Region folgt der
+// Lauf über alle, aus dem Hot-Log der mit Archiv; gekürzt wird nie gefaltet.
+func (d *DB) foldGap(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string, upToSeq int64, upToTime *time.Time) error {
+	switch {
+	case geo != "":
+		return errGeoGap
+	case upToSeq > 0 || upToTime != nil: // das Archiv war schon dabei
+		return aggregateFault(fmt.Errorf("orm: %s %s: Ereignis %d fehlt", m.name, agg.id, agg.version+1))
+	}
+	return d.foldEvents(ctx, q, m, agg, tenant, geo, math.MaxInt64, nil)
+}
+
+// --- Snapshot-Format ---
+
+type snapshotMarshaler interface{ SnapshotMarshal() ([]byte, error) }
+type snapshotUnmarshaler interface{ SnapshotUnmarshal([]byte) error }
+
+// snapshotHidden ist der Zusatz im Standard-Snapshot für Felder mit json:"-";
+// ältere Instanzen übergehen ihn beim Lesen.
+const snapshotHidden = "$ormpp_hidden"
+
+var errSnapshotIncomplete = errors.New(`orm: Snapshot ohne die Felder mit json:"-"`)
+
+// unseenByJSON sind die Felder, die der Standard-Snapshot gesondert trägt.
+func unseenByJSON(m *model, self any) []*field {
+	if _, own := self.(snapshotMarshaler); own {
+		return nil
+	}
+	var out []*field
+	for _, f := range m.fields {
+		if f.jsonSkip {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // restoreSnapshot stellt den Zustand her — SnapshotUnmarshal, wenn das
 // Model es implementiert, sonst JSON.
-func restoreSnapshot(self any, state []byte) error {
-	if su, ok := self.(interface{ SnapshotUnmarshal([]byte) error }); ok {
+func restoreSnapshot(m *model, self any, state []byte) error {
+	if su, ok := self.(snapshotUnmarshaler); ok {
 		return su.SnapshotUnmarshal(state)
 	}
-	return json.Unmarshal(state, self)
+	fields := unseenByJSON(m, self)
+	var extra struct {
+		Hidden map[string]json.RawMessage `json:"$ormpp_hidden"`
+	}
+	if len(fields) > 0 {
+		if err := json.Unmarshal(state, &extra); err != nil {
+			return errSnapshotIncomplete
+		}
+	}
+	for _, f := range fields {
+		if _, ok := extra.Hidden[f.name]; !ok {
+			return errSnapshotIncomplete
+		}
+	}
+	if err := json.Unmarshal(state, self); err != nil {
+		return err
+	}
+	rv := reflect.ValueOf(self).Elem()
+	for _, f := range fields {
+		if err := json.Unmarshal(extra.Hidden[f.name], rv.FieldByIndex(f.index).Addr().Interface()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func marshalSnapshot(self any) ([]byte, error) {
-	if sm, ok := self.(interface{ SnapshotMarshal() ([]byte, error) }); ok {
+func marshalSnapshot(m *model, self any) ([]byte, error) {
+	if sm, ok := self.(snapshotMarshaler); ok {
 		return sm.SnapshotMarshal()
 	}
-	return json.Marshal(self)
+	state, err := json.Marshal(self)
+	fields := unseenByJSON(m, self)
+	if err != nil || len(fields) == 0 {
+		return state, err
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(state, &object) != nil || object == nil {
+		return state, nil // eigenes MarshalJSON ohne Objekt: Laden faltet dann aus den Events
+	}
+	rv, hidden := reflect.ValueOf(self).Elem(), map[string]any{}
+	for _, f := range fields {
+		hidden[f.name] = rv.FieldByIndex(f.index).Addr().Interface()
+	}
+	if object[snapshotHidden], err = json.Marshal(hidden); err != nil {
+		return nil, err
+	}
+	return json.Marshal(object)
 }
 
 // --- Schreiben ---
 
 // Append hängt ein oder mehrere Events atomar an und erwartet implizit die
 // geladene Aggregat-Version — ist inzwischen jemand dazwischengekommen:
-// ErrVersionConflict. Apply-Fehler rollen die Events zurück; der In-Memory-
-// Zustand ist dann stale und muss per Refresh neu geladen werden.
+// ErrVersionConflict. Ein vergebener unique-Wert ist ErrUniqueConflict, ein
+// ungültiger Verweis ErrInvalidReference. Scheitert Append oder die umgebende Transaktion, stellt
+// der nächste Append den Zustand der geladenen Version wieder her; bis dahin
+// tragen die Felder die verworfenen Events.
 func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, error) {
 	if a.rt == nil {
 		return Position{}, fmt.Errorf("orm: Aggregat nicht initialisiert — mit orm.New oder orm.Load erzeugen")
@@ -240,12 +388,12 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 	if d.esTypes == nil {
 		return Position{}, fmt.Errorf("orm: Migrate muss vor Event-Operationen laufen")
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return Position{}, err
 	}
 	if m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return Position{}, err
 		}
 	}
@@ -254,145 +402,53 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 		return Position{}, err
 	}
 
-	type staged struct {
-		decl    *eventDecl
-		payload any
-		data    []byte
-		eventID string
-	}
-	sts := make([]staged, len(payloads))
-	for i, p := range payloads {
-		v := reflect.ValueOf(p)
-		if v.Kind() == reflect.Pointer {
-			v = v.Elem()
-			p = v.Interface()
+	if a.stale {
+		if err := a.restore(ctx, tenant); err != nil {
+			return Position{}, err
 		}
-		decl := m.es.byType[v.Type()]
-		if decl == nil {
-			return Position{}, fmt.Errorf("orm: %s: Event-Typ %T ist nicht deklariert", m.name, p)
-		}
-		data, err := json.Marshal(p)
-		if err != nil {
-			return Position{}, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
-		}
-		sts[i] = staged{decl: decl, payload: p, data: data, eventID: NewID().String()}
 	}
 
-	ev := esEventsTable(m)
-	now := nowUTC()
-	occurred := now.Format(time.RFC3339Nano)
-	var lastSeq int64
-	var applied bool
-
-	write := func(q queryer) error {
-		// Fastpath: Log-Spitze (Version + Heimat-Geo) UND Geo-Sequenz in
-		// EINEM Statement — der Normalfall (bestehendes Aggregat) macht vor
-		// den Inserts nur noch eine Abfrage. Optimistische Prüfung: liegt
-		// die Spitze über der geladenen Version, war jemand schneller
-		// (kleiner darf sie sein — Events vor dem Snapshot archiviert;
-		// Duplikate verhindert der PK). Geo-Pinning: das Daten-Geo klebt ab
-		// dem ersten Event am Aggregat, unabhängig vom Context-Geo.
-		var cur, geoSeq int64
-		var homeGeo string
-		row := q.QueryRowContext(ctx, m.es.sqlTopAndSeq, a.id.String())
-		switch err := row.Scan(&cur, &homeGeo, &geoSeq); err {
-		case nil:
-			geo = homeGeo
-		case sql.ErrNoRows:
-			cur = 0 // neues Aggregat, Geo bleibt das aus dem Context
-		default:
-			return err
-		}
-		if cur > a.version {
-			return ErrVersionConflict
-		}
-		// Vergabe der Geo-Sequenz serialisieren und danach NEU lesen: Der
-		// Wert oben stammt von vor der Sperre, in der Zwischenzeit kann ein
-		// anderer Append committet haben. Erst hier steht das Geo fest —
-		// bei einem bestehenden Aggregat gewinnt sein Heimat-Geo.
-		if err := d.dial.lockGeoSeq(ctx, q, ev, geo); err != nil {
-			return err
-		}
-		if err := q.QueryRowContext(ctx, m.es.sqlGeoSeq, geo).Scan(&geoSeq); err != nil {
-			return err
-		}
-		for i, st := range sts {
-			full := m.es.fullType(st.decl.name, st.decl.version)
-			typeID, ok := d.esTypes.idOf(full)
-			if !ok {
-				return fmt.Errorf("orm: Event-Typ %q fehlt im Wörterbuch", full)
-			}
-			args := []any{a.id.String(), a.version + int64(i) + 1, geo, geoSeq + int64(i) + 1,
-				st.eventID, occurred, typeID, string(st.data)}
-			if m.tenanted() {
-				args = append(args, tenant.String())
-			}
-			if _, err := q.ExecContext(ctx, m.es.sqlInsert, args...); err != nil {
-				return err
-			}
-		}
-		lastSeq = geoSeq + int64(len(sts))
-		// Apply innerhalb der Transaktion: ein Apply-Fehler rollt die Events zurück.
-		applied = true
-		ap := a.self.(applier)
-		for i, st := range sts {
-			e := Event{Type: st.decl.name, Version: st.decl.version, Time: now, Seq: a.version + int64(i) + 1, Payload: st.payload}
-			if err := ap.Apply(e); err != nil {
-				return fmt.Errorf("orm: %s.Apply: %w", m.name, err)
-			}
-		}
-		// Read-Model in DERSELBEN Transaktion: der Zustand liegt nach Apply
-		// im Speicher, die Zeile kostet einen Upsert. Damit ist das
-		// Read-Model ab dem Commit auf jedem Knoten konsistent zum Log —
-		// ohne auf einen Worker zu warten, der die Lease womöglich auf einem
-		// anderen Knoten hält und Sekunden braucht. Der Worker bleibt das
-		// Netz darunter (Reaktoren, Snapshots, Nachprojektion).
-		return d.upsertReadModel(ctx, q, m, a.id.String(), tenant, geo,
-			reflect.ValueOf(a.self).Elem(), a.version+int64(len(sts)))
-	}
-
-	// Unter echter Nebenläufigkeit (PG/YB) kann die MAX-Prüfung zweier
-	// paralleler Appends gleichzeitig bestehen — dann entscheidet der PK
-	// (aggregate_id, aggregate_seq) ⇒ ErrVersionConflict. Kollisionen auf
-	// der Geo-Sequenz (anderes Aggregat, gleiche seq) werden wiederholt —
-	// ebenso ein Serialisierungsabbruch (SQLSTATE 40001), mit dem
-	// YugabyteDB unter Snapshot-Isolation denselben Wettlauf meldet.
-	// Beides passiert vor Apply, der In-Memory-Zustand bleibt unberührt.
-	//
-	// Wiederholt wird nur, solange Apply noch nicht lief: danach traegt der
-	// In-Memory-Zustand die Events bereits, ein zweiter Durchlauf wendete
-	// sie doppelt an. Scheitert es erst dahinter (Read-Model, Commit), ist
-	// der Zustand stale und der Aufrufer laedt per Refresh neu.
-	if a.rt.h.inTx() {
-		err = classifyAppendErr(write(a.rt.h.q()), ev)
-	} else {
-		for attempt := 0; ; attempt++ {
-			applied = false
-			err = d.Tx(ctx, func(tx Tx) error { return write(tx.q()) })
-			if err != nil && !applied && attempt < 8 && (isSeqCollision(err, ev) || isSerializationFailure(err)) {
-				time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-				continue
-			}
-			err = classifyAppendErr(err, ev)
-			break
-		}
-	}
-	if err != nil {
+	p := &pendingAppend{tenant: tenant, geo: geo, now: nowUTC()}
+	if p.events, err = a.stage(payloads); err != nil {
 		return Position{}, err
 	}
+	switch {
+	case a.rt.h.inTx():
+		// Der Aufrufer kann trotz Fehler festschreiben: Der Sicherungspunkt nimmt
+		// genau diese Events zurück, auch wenn ctx schon beendet ist.
+		err = atomically(context.WithoutCancel(ctx), a.rt.h, func() error { return a.writeAppend(ctx, a.rt.h, p) })
+	case d.writesInBulk():
+		err = a.queueAppend(ctx, p)
+	default:
+		err = a.appendInTx(ctx, p)
+	}
+	if err != nil {
+		err = classifyAppendErr(nameTable(ctx, a.rt.h.q(), err), esEventsTable(m))
+		// Nach einem Konflikt trägt das Objekt wieder seinen geladenen Stand; bei
+		// anderen Fehlern lädt es der nächste Append neu.
+		if p.applied && (!errors.Is(err, ErrVersionConflict) || a.restore(ctx, tenant) != nil) {
+			a.stale = true
+		}
+		return Position{}, err
+	}
+	sts, now, lastSeq := p.events, p.now, p.lastSeq
+	geo = p.geo
 
+	before, beforeEvent := a.version, a.lastEvent
+	afterRollback(a.rt.h, func() { a.version, a.lastEvent, a.stale = before, beforeEvent, true })
 	firstAggSeq := a.version + 1
 	a.version += int64(len(sts))
-	a.updatedAt = now
+	a.updatedAt, a.lastEvent = now, sts[len(sts)-1].eventID
 
 	// Trigger-Kette: Watcher benachrichtigen (nur wenn jemand zuhört —
-	// der Envelope-Bau lohnt sonst nicht), Worker wecken.
+	// der Envelope-Bau lohnt sonst nicht), Worker wecken. In einer Tx erst
+	// nach dem Commit, sonst meldete Watch auch zurückgerollte Events.
 	base := lastSeq - int64(len(sts))
 	for i, st := range sts {
 		if !d.hasWatchers(m) {
 			break
 		}
-		d.publish(m, CloudEvent{
+		ce := CloudEvent{
 			SpecVersion:     "1.0",
 			ID:              st.eventID,
 			Source:          "/orm/" + m.table,
@@ -405,10 +461,499 @@ func (a *Aggregate) Append(ctx context.Context, payloads ...any) (Position, erro
 			Geo:             geo,
 			Sequence:        base + int64(i) + 1,
 			AggregateSeq:    firstAggSeq + int64(i),
-		})
+		}
+		afterCommit(a.rt.h, func() { d.publish(m, ce) })
 	}
-	d.wakeWorker()
+	afterCommit(a.rt.h, d.wakeWorker)
 	return Position{seqs: map[string]int64{geo: lastSeq}, projected: true}, nil
+}
+
+// restore setzt den Zustand auf die zuletzt committete Version zurück.
+func (a *Aggregate) restore(ctx context.Context, tenant ID) error {
+	d, m := a.rt.h.db(), a.rt.m
+	fresh := reflect.New(m.goType)
+	agg := wireAggregate(m, fresh.Interface(), a.rt.h, a.id)
+	if a.version > 0 {
+		// Ohne Geo: das Aggregat kann in einer anderen Region liegen als der Context.
+		if err := d.foldInto(ctx, readQ(a.rt.h), m, agg, tenant, "", a.version, nil); err != nil {
+			return err
+		}
+		if agg.version != a.version || a.otherEvent(agg.lastEvent) {
+			return a.lostLog(ctx, readQ(a.rt.h))
+		}
+	}
+	a.adopt(fresh)
+	return nil
+}
+
+// adopt übernimmt den Zustand von fresh in das bestehende Objekt.
+func (a *Aggregate) adopt(fresh reflect.Value) {
+	self, rt := a.self, a.rt
+	reflect.ValueOf(self).Elem().Set(fresh.Elem())
+	a.self, a.rt = self, rt
+}
+
+// pendingAppend ist ein Append auf dem Weg in den Log.
+type pendingAppend struct {
+	tenant   ID
+	geo      string // aus dem Context, nach checkTop das Heimat-Geo des Aggregats
+	top      int64  // Log-Spitze nach checkTop, 0 bei einem neuen Aggregat
+	topEvent string // ID des Events an der Spitze
+	now      time.Time
+	events   []stagedEvent
+	applied  bool      // Apply lief: der Zustand im Speicher ist dem Log voraus
+	refs     []refLock // neue Verweise ohne Fremdschlüssel
+	lastSeq  int64     // Geo-Sequenz des letzten Events
+}
+
+type stagedEvent struct {
+	decl    *eventDecl
+	payload any
+	data    []byte
+	eventID string
+}
+
+func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
+	m := a.rt.m
+	sts := make([]stagedEvent, len(payloads))
+	for i, p := range payloads {
+		v := reflect.ValueOf(p)
+		if v.Kind() == reflect.Pointer {
+			v = v.Elem()
+			p = v.Interface()
+		}
+		decl := m.es.byType[v.Type()]
+		if decl == nil {
+			return nil, fmt.Errorf("orm: %s: Event-Typ %T ist nicht deklariert", m.name, p)
+		}
+		data, err := json.Marshal(p)
+		if err != nil {
+			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
+		}
+		if err := checkJSON("Event "+decl.name, data, v.Type()); err != nil {
+			return nil, err
+		}
+		if hasBigNumber(string(data)) {
+			return nil, fmt.Errorf("%w: Event %s: JSON-Zahl mit mehr als %d Stellen", ErrInvalidValue, decl.name, maxJSONDigits)
+		}
+		// Apply bekommt, was auch das Falten später liest.
+		stored, err := decodeCurrent(decl, data)
+		if err != nil {
+			return nil, err
+		}
+		sts[i] = stagedEvent{decl: decl, payload: stored, data: data, eventID: NewID().String()}
+	}
+	return sts, nil
+}
+
+// errHomeMoved: Das Aggregat ist während des Appends umgezogen.
+var errHomeMoved = fmt.Errorf("orm: Aggregat ist umgezogen: %w", ErrVersionConflict)
+
+// checkTop prüft optimistisch gegen die Log-Spitze: Sie muss genau das zuletzt
+// angewandte Event sein, sonst schrieb jemand anderes oder das Log wurde ersetzt.
+// Das Geo klebt ab dem ersten Event am Aggregat, unabhängig vom Context.
+func (a *Aggregate) checkTop(ctx context.Context, q queryer, p *pendingAppend) error {
+	p.top, p.topEvent = 0, ""
+	top, found, err := a.logTop(ctx, q, p.tenant)
+	switch {
+	case err != nil:
+		return err
+	case !found && a.version == 0:
+		return nil
+	case !found:
+		return a.lostLog(ctx, q)
+	case top.version != a.version || a.otherEvent(top.eventID):
+		return ErrVersionConflict
+	}
+	p.geo, p.top, p.topEvent = top.geo, top.version, top.eventID
+	return nil
+}
+
+func (a *Aggregate) otherEvent(id string) bool { return a.lastEvent != "" && id != a.lastEvent }
+
+// lostLog ist der Fehler zu einem geladenen Stand, den das Log nicht mehr trägt.
+func (a *Aggregate) lostLog(ctx context.Context, q queryer) error {
+	if err := a.checkOwner(ctx, q); err != nil {
+		return err
+	}
+	return ErrVersionConflict
+}
+
+// checkOwner: Hat ein geladenes Aggregat kein eigenes Event im Log, darf unter
+// seiner ID auch keines eines anderen Mandanten liegen. Sonst gehört der
+// Context inzwischen einem anderen Mandanten.
+func (a *Aggregate) checkOwner(ctx context.Context, q queryer) error {
+	if !a.rt.m.tenanted() {
+		return nil
+	}
+	var one int
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? LIMIT 1`,
+		esEventsTable(a.rt.m)), a.id.String()).Scan(&one)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+	case err != nil:
+		return err
+	}
+	return ErrNotFound
+}
+
+// logRow ist die Log-Zeile des i-ten Events in der Reihenfolge von logColumns.
+func (a *Aggregate) logRow(p *pendingAppend, i int) ([]any, error) {
+	st := p.events[i]
+	full := a.rt.m.es.fullType(st.decl.name, st.decl.version)
+	typeID, ok := a.rt.h.db().esTypes.idOf(full)
+	if !ok {
+		return nil, fmt.Errorf("orm: Event-Typ %q fehlt im Wörterbuch", full)
+	}
+	row := []any{a.id.String(), a.version + int64(i) + 1, p.geo, st.eventID, p.now.Format(timeFormat), typeID, string(st.data)}
+	if a.rt.m.tenanted() {
+		row = append(row, p.tenant.String())
+	}
+	return row, nil
+}
+
+func (a *Aggregate) applyStaged(p *pendingAppend) error {
+	p.applied = true
+	for i, st := range p.events {
+		e := Event{Type: st.decl.name, Version: st.decl.version, Time: p.now, Seq: a.version + int64(i) + 1, Payload: st.payload}
+		if err := a.self.(applier).Apply(e); err != nil {
+			return fmt.Errorf("orm: %s.Apply: %w", a.rt.m.name, err)
+		}
+	}
+	return nil
+}
+
+// applyChecked wendet die Events an und prüft enum, required und die Verweise,
+// die sie gesetzt oder geändert haben, bevor etwas festgeschrieben ist.
+func (a *Aggregate) applyChecked(ctx context.Context, h Handle, p *pendingAppend) error {
+	d, m := h.db(), a.rt.m
+	before, values, rv := a.refTargets(), a.ruledValues(), reflect.ValueOf(a.self).Elem()
+	long := m.longTexts(rv)
+	if err := a.applyStaged(p); err != nil {
+		return err
+	}
+	if err := a.checkRules(values); err != nil {
+		return err
+	}
+	for f, text := range m.longTexts(rv) {
+		if long[f] != text {
+			return limitError(m, f)
+		}
+	}
+	check := &repo[Aggregate]{h: h, m: m}
+	for f, target := range a.refTargets() {
+		if target == before[f] || target.IsZero() {
+			continue
+		}
+		if err := check.checkRef(ctx, f, reflect.ValueOf(target), p.tenant); err != nil {
+			return err
+		}
+		if d.locksRef(f) {
+			p.refs = append(p.refs, d.refLockOf(ctx, f, target, p.tenant))
+		}
+	}
+	return nil
+}
+
+// ruledValue ist, was enum und required an einem Feld sehen.
+type ruledValue struct {
+	empty bool
+	text  string // Wert eines enum-Felds
+}
+
+func (a *Aggregate) ruledValueOf(f *field) (reflect.Value, ruledValue) {
+	v := reflect.ValueOf(a.self).Elem().FieldByIndex(f.index)
+	out := ruledValue{empty: v.IsZero()}
+	if len(f.enum) > 0 && (v.Kind() != reflect.Pointer || !v.IsNil()) {
+		out.text = reflect.Indirect(v).String()
+	}
+	return v, out
+}
+
+func (a *Aggregate) ruledValues() map[*field]ruledValue {
+	var out map[*field]ruledValue
+	for _, f := range a.rt.m.fields {
+		if !f.required && len(f.enum) == 0 {
+			continue
+		}
+		if out == nil {
+			out = map[*field]ruledValue{}
+		}
+		_, out[f] = a.ruledValueOf(f)
+	}
+	return out
+}
+
+// checkRules prüft nur, was dieser Append ändert: Werte aus alten Events gelten
+// weiter. required gilt außerdem beim ersten Append.
+func (a *Aggregate) checkRules(before map[*field]ruledValue) error {
+	m := a.rt.m
+	for _, f := range m.fields {
+		old, ruled := before[f]
+		if !ruled {
+			continue
+		}
+		v, now := a.ruledValueOf(f)
+		if f.required && now.empty && (a.version == 0 || !old.empty) {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, m.name, f.name)
+		}
+		if now != old {
+			if err := checkEnum(m, f, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// refTargets sind die Ziele der ref-Felder; der Nullwert heißt "kein Verweis".
+func (a *Aggregate) refTargets() map[*field]ID {
+	var out map[*field]ID
+	for _, f := range a.rt.m.fields {
+		if f.ref == nil {
+			continue
+		}
+		if out == nil {
+			out = map[*field]ID{}
+		}
+		var target ID
+		v := reflect.ValueOf(a.self).Elem().FieldByIndex(f.index)
+		if v.Kind() != reflect.Pointer {
+			target = v.Interface().(ID)
+		} else if !v.IsNil() {
+			target = v.Elem().Interface().(ID)
+		}
+		out[f] = target
+	}
+	return out
+}
+
+// stateRow ist die Read-Model-Zeile nach Apply. Sie geht in derselben
+// Transaktion wie die Events hinaus: Damit stimmt das Read-Model ab dem Commit
+// auf jedem Knoten, ohne auf einen Worker zu warten. Der bleibt das Netz
+// darunter (Reaktoren, Snapshots, Nachprojektion).
+func (a *Aggregate) stateRow(p *pendingAppend) ([]any, error) {
+	return a.rt.h.db().readModelRow(a.rt.m, a.id.String(), p.tenant, p.geo,
+		reflect.ValueOf(a.self).Elem(), a.version+int64(len(p.events)))
+}
+
+// queueAppend überlässt das Schreiben der Warteschlange der Region.
+func (a *Aggregate) queueAppend(ctx context.Context, p *pendingAppend) error {
+	d := a.rt.h.db()
+	if err := a.checkTop(ctx, d.qr(), p); err != nil {
+		return err
+	}
+	if err := a.applyChecked(ctx, a.rt.h, p); err != nil {
+		return err
+	}
+	for attempt := 1; ; attempt++ {
+		err := a.enqueue(ctx, p)
+		if attempt > appendRetries || !errors.Is(err, errHomeMoved) {
+			return err
+		}
+		if err := a.checkTop(ctx, d.qr(), p); err != nil { // die neue Region
+			return err
+		}
+	}
+}
+
+// enqueue reiht den angewandten Append in seiner Region ein und wartet.
+func (a *Aggregate) enqueue(ctx context.Context, p *pendingAppend) error {
+	job := &appendJob{aggregate: a.id.String(), tenant: p.tenant, top: p.top, topEvent: p.topEvent, refs: p.refs,
+		done: make(chan struct{})}
+	for i := range p.events {
+		row, err := a.logRow(p, i)
+		if err != nil {
+			return err
+		}
+		job.events = append(job.events, row)
+	}
+	var err error
+	if job.state, err = a.stateRow(p); err != nil {
+		return err
+	}
+	job.size = jobSize(job.events, job.state)
+	d := a.rt.h.db()
+	err = d.appendQueue(a.rt.m, p.geo).submit(ctx, job)
+	if errors.Is(err, errRunAlone) { // außerhalb des gemeinsamen Schreibers, mit der Frist des Aufrufers
+		job.err = nil
+		err = cmp.Or(d.appendTogether(ctx, a.rt.m, p.geo, []*appendJob{job}, 0), job.err)
+	}
+	if err != nil {
+		return err
+	}
+	p.lastSeq = job.lastSeq
+	return nil
+}
+
+func jobSize(events [][]any, state []any) (size int) {
+	for _, row := range append(events, state) {
+		for _, value := range row {
+			switch v := value.(type) {
+			case string:
+				size += len(v)
+			case []byte:
+				size += len(v)
+			}
+		}
+	}
+	return size
+}
+
+// appendRetries: Unter echter Nebenläufigkeit können zwei Appends dieselbe
+// Geo-Sequenz ziehen, wo das Backend keine Advisory-Sperren kennt.
+const appendRetries = 8
+
+// appendInTx schreibt in einer eigenen Transaktion. Wiederholt wird nur, solange
+// Apply noch nicht lief: Danach trägt der Zustand im Speicher die Events schon,
+// ein zweiter Durchlauf wendete sie doppelt an.
+func (a *Aggregate) appendInTx(ctx context.Context, p *pendingAppend) error {
+	d, log := a.rt.h.db(), esEventsTable(a.rt.m)
+	for attempt := 1; ; attempt++ {
+		err := d.txOnce(ctx, func(tx Tx) error { return a.writeAppend(ctx, tx, p) })
+		if err == nil || p.applied || attempt > appendRetries || !isSeqCollision(err, log) && !isRetryable(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+}
+
+// writeAppend schreibt in der laufenden Transaktion von h. Erst die
+// Verweisziele und die eigene Zeile, dann die Region: Wer auf eine Zeile wartet,
+// sperrt so keinen Schreiber aus.
+func (a *Aggregate) writeAppend(ctx context.Context, h Handle, p *pendingAppend) error {
+	d, m, q := a.rt.h.db(), a.rt.m, h.q()
+	if err := a.checkTop(ctx, q, p); err != nil {
+		return err
+	}
+	if err := a.applyChecked(ctx, h, p); err != nil {
+		return err
+	}
+	if err := a.lockHome(ctx, q, p); err != nil {
+		return err
+	}
+	last, err := a.lastSeqOnTop(ctx, q, p)
+	if err != nil {
+		return err
+	}
+	p.lastSeq = last
+	for i := range p.events {
+		row, err := a.logRow(p, i)
+		if err != nil {
+			return err
+		}
+		p.lastSeq++
+		if _, err := q.ExecContext(ctx, m.es.sqlInsert, append(row, p.lastSeq)...); err != nil {
+			return err
+		}
+	}
+	state, err := a.stateRow(p)
+	if err != nil {
+		return err
+	}
+	return d.upsertReadModelRow(ctx, q, m, state)
+}
+
+// lockHome sperrt die Region des Aggregats. Erst sperren, dann lesen: In der
+// Zwischenzeit kann ein anderer Append committet oder ein Umzug das Aggregat
+// verlegt haben.
+func (a *Aggregate) lockHome(ctx context.Context, q queryer, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	for attempt := range appendRetries {
+		if attempt > 0 { // die neue Region
+			if err := a.checkTop(ctx, q, p); err != nil {
+				return err
+			}
+		}
+		if err := a.lockRegion(ctx, q, p); err != nil {
+			return err
+		}
+		held, err := d.holdHome(ctx, q, m, a.id.String(), p.tenant, p.top, p.geo)
+		if err != nil || held {
+			return err
+		}
+	}
+	return errHomeMoved
+}
+
+// lockRegion sperrt erst die eigene Read-Model-Zeile und dann die Region, wo
+// möglich in einer Anweisung.
+func (a *Aggregate) lockRegion(ctx context.Context, q queryer, p *pendingAppend) error {
+	d, m := a.rt.h.db(), a.rt.m
+	if p.top == 0 || d.dial.forUpdate() == "" || !d.dial.serializesAppends() {
+		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
+	}
+	row, args := d.stateRowLock(m, p.geo, p.tenant, a.id.String())
+	if d.dial.yugabyte() { // in einer Anweisung käme die Region zuerst
+		if _, err := q.ExecContext(ctx, row, args...); err != nil {
+			return err
+		}
+		return d.dial.lockGeoSeq(ctx, q, esEventsTable(m), p.geo)
+	}
+	_, err := q.ExecContext(ctx, `SELECT (`+row+`), pg_catalog.pg_advisory_xact_lock(?)`,
+		append(args, advisoryKey(esEventsTable(m), p.geo))...)
+	return err
+}
+
+// lastGeoSeq liest die letzte Geo-Sequenz einer Region.
+func (d *DB) lastGeoSeq(ctx context.Context, q queryer, m *model, geo string) (last int64, err error) {
+	cond, args := d.geoIs(geo, nil)
+	err = q.QueryRowContext(ctx, m.es.sqlLastSeq+cond, args...).Scan(&last)
+	return last, err
+}
+
+// lastSeqOnTop liest unter der Sperre die letzte Geo-Sequenz und prüft in
+// derselben Anweisung, ob die gelesene Log-Spitze noch dieselbe ist.
+func (a *Aggregate) lastSeqOnTop(ctx context.Context, q queryer, p *pendingAppend) (int64, error) {
+	d, m := a.rt.h.db(), a.rt.m
+	if p.top == 0 || d.dial.forUpdate() == "" { // SQLite: die Tx schreibt allein
+		return d.lastGeoSeq(ctx, q, m, p.geo)
+	}
+	inTop, args := d.geoIs(p.geo, []any{a.id.String(), p.top, p.topEvent})
+	inLog, args := d.geoIs(p.geo, args)
+	var held int
+	var last int64
+	err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT (SELECT COUNT(*) FROM %[1]q
+		WHERE aggregate_id = ? AND aggregate_seq = ? AND event_id = ? AND %[2]s), COALESCE(MAX(seq), 0)
+		FROM %[1]q WHERE %[3]s`, esEventsTable(m), inTop, inLog), args...).Scan(&held, &last)
+	if err == nil && held == 0 {
+		err = ErrVersionConflict
+	}
+	return last, err
+}
+
+type logPos struct {
+	version int64
+	geo     string
+	eventID string
+}
+
+// logTop liest Log-Spitze und Heimat-Geo des Aggregats. Im
+// Heimat-Geo des Tenants zuerst — nur dort, damit eine fehlende Region
+// den Append nicht aufhält. Fehlt ein bereits geladenes Aggregat dort, wird
+// es in allen Regionen gesucht: sonst legte der Append es in der falschen
+// Region neu an und das Geo-Pinning risse.
+func (a *Aggregate) logTop(ctx context.Context, q queryer, tenant ID) (top logPos, found bool, err error) {
+	d, m := a.rt.h.db(), a.rt.m
+	owned, args := ownedBy(m, tenant, []any{a.id.String()})
+	read := func(scope string) error {
+		var owner string // sqlTop liest die Spalte mit
+		return q.QueryRowContext(ctx, m.es.sqlTop+owned+scope+` ORDER BY aggregate_seq DESC LIMIT 1`, args...).
+			Scan(&top.version, &top.geo, &owner, &top.eventID)
+	}
+	scope := ""
+	if home, ok := d.homeGeo(ctx, m); ok {
+		scope = ` AND "geo" = ` + sqlLit(home)
+	}
+	err = read(scope)
+	if err == sql.ErrNoRows && a.version > 0 && scope != "" {
+		err = read("")
+	}
+	if err == sql.ErrNoRows {
+		return top, false, nil // neues Aggregat, Geo bleibt das aus dem Context
+	}
+	return top, err == nil, err
 }
 
 // --- Nachladen & Zeitreisen ---
@@ -424,7 +969,7 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	for _, o := range opts {
 		o(&lo)
 	}
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return err
 	}
@@ -435,19 +980,13 @@ func (a *Aggregate) Refresh(ctx context.Context, opts ...LoadOption) error {
 	}
 	fresh := reflect.New(m.goType)
 	freshAgg := wireAggregate(m, fresh.Interface(), a.rt.h, a.id)
-	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), 0, nil); err != nil {
 		return err
 	}
 	if freshAgg.version == 0 {
 		return ErrNotFound
 	}
-	// Zustand in das bestehende Objekt kopieren, Verdrahtung erhalten.
-	self := a.self
-	rt := a.rt
-	reflect.ValueOf(self).Elem().Set(fresh.Elem())
-	na := aggOf(m, self)
-	na.self = self
-	na.rt = rt
+	a.adopt(fresh)
 	return nil
 }
 
@@ -467,13 +1006,16 @@ func (a *Aggregate) rebuild(ctx context.Context, upToSeq int64, upToTime *time.T
 	}
 	d := a.rt.h.db()
 	m := a.rt.m
-	tenant, err := esTenant(ctx, m)
+	tenant, err := d.esTenant(ctx, m)
 	if err != nil {
 		return nil, err
 	}
+	if upToTime == nil && upToSeq < 1 {
+		return nil, ErrNotFound // unterhalb der ersten Version gibt es keinen Stand
+	}
 	fresh := reflect.New(m.goType).Interface()
 	freshAgg := wireAggregate(m, fresh, a.rt.h, a.id)
-	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, upToSeq, upToTime); err != nil {
+	if err := d.foldInto(ctx, readQ(a.rt.h), m, freshAgg, tenant, d.homeGeoOr(ctx, m), upToSeq, upToTime); err != nil {
 		return nil, err
 	}
 	if freshAgg.version == 0 {
@@ -492,7 +1034,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 		}
 		d := a.rt.h.db()
 		m := a.rt.m
-		tenant, err := esTenant(ctx, m)
+		tenant, err := d.esTenant(ctx, m)
 		if err != nil {
 			yield(CloudEvent{}, err)
 			return
@@ -501,7 +1043,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 		// Konsument arbeitet (SQLite hat eine Verbindung). Historie liest
 		// transparent Hot + Archiv.
 		var after int64
-		for {
+		for limit := eventPage; ; {
 			query := fmt.Sprintf(`SELECT %s FROM %s WHERE aggregate_id = ? AND aggregate_seq > ?`,
 				esEventSelect(m), esEventsFrom(m, true))
 			args := []any{a.id.String(), after}
@@ -509,7 +1051,8 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 				query += ` AND tenant_id = ?`
 				args = append(args, tenant.String())
 			}
-			query += ` ORDER BY aggregate_seq LIMIT 500`
+			query, args = d.scopeToHome(ctx, m, query, args)
+			query += fmt.Sprintf(` ORDER BY aggregate_seq LIMIT %d`, limit)
 			batch, err := fetchEventRows(ctx, readQ(a.rt.h), m, query, args)
 			if err != nil {
 				yield(CloudEvent{}, err)
@@ -518,8 +1061,14 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 			if len(batch) == 0 {
 				return
 			}
+			limit = nextPage(limit, batch)
 			for _, r := range batch {
-				if !yield(d.cloudEvent(m, r), nil) {
+				ce, err := d.readEvent(ctx, readQ(a.rt.h), m, r)
+				if err != nil {
+					yield(CloudEvent{}, err)
+					return
+				}
+				if !yield(ce, nil) {
 					return
 				}
 				after = r.aggSeq
@@ -538,7 +1087,8 @@ func violatesIndex(msg, eventsTable, marker string) bool {
 }
 
 // classifyAppendErr mappt eine PK-Verletzung des Event-Logs (paralleler
-// Append auf dasselbe Aggregat) auf ErrVersionConflict.
+// Append auf dasselbe Aggregat) auf ErrVersionConflict und übersetzt sonstige
+// Verletzungen wie bei CRUD.
 func classifyAppendErr(err error, eventsTable string) error {
 	if err == nil {
 		return nil
@@ -547,26 +1097,55 @@ func classifyAppendErr(err error, eventsTable string) error {
 	if violatesIndex(msg, eventsTable, "_pkey") || strings.Contains(msg, eventsTable+".aggregate_id") {
 		return ErrVersionConflict
 	}
-	return err
+	if onTable, primary := violatesTable(err, eventsTable); onTable && primary {
+		return ErrVersionConflict
+	}
+	// Die Sequenzkollision ist kein vergebener Wert, sondern ein Fall zum Wiederholen.
+	if onEventLog(err, eventsTable) {
+		return err
+	}
+	return constraintErr(err, ErrInvalidReference)
+}
+
+// onEventLog: Der Fehler stammt aus dem Event-Log selbst. Lange Indexnamen
+// nennen die Tabelle nicht vollständig, PostgreSQL meldet sie deshalb gesondert.
+func onEventLog(err error, eventsTable string) bool {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.TableName != "" {
+		return strings.HasPrefix(pg.TableName, clipName(eventsTable, pgMaxName))
+	}
+	return strings.Contains(err.Error(), eventsTable)
 }
 
 // isSeqCollision erkennt eine Kollision auf dem Unique-Index (geo, seq) —
 // zwei parallele Appends verschiedener Aggregate; wiederholbar.
 func isSeqCollision(err error, eventsTable string) bool {
 	msg := err.Error()
-	return violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo")
+	if violatesIndex(msg, eventsTable, "geo_seq") || strings.Contains(msg, eventsTable+".geo") {
+		return true
+	}
+	onTable, primary := violatesTable(err, eventsTable)
+	return onTable && !primary // neben dem Primärschlüssel ist im Event-Log nur (geo, seq) eindeutig
 }
 
-// isSerializationFailure erkennt den Abbruch einer Transaktion durch einen
-// Wettlauf (SQLSTATE 40001). YugabyteDB meldet so unter Snapshot-Isolation,
-// was PostgreSQL als Unique-Verletzung meldet — dieselbe Ursache, anderer
-// Text. Wiederholbar, solange ORM++ die Transaktion selbst führt.
-func isSerializationFailure(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "40001"
+// eventPage ist die Zeilenzahl einer Seite, solange batchBytes reicht.
+const eventPage = 500
+
+// nextPage verlangt nach einer an batchBytes abgeschnittenen Seite nur noch so
+// viele Zeilen, wie passten: Der Rest käme sonst jedes Mal über die Leitung.
+func nextPage(limit int, batch []eventRow) int {
+	size := 0
+	for _, r := range batch {
+		size += len(r.data)
+	}
+	if size >= batchBytes {
+		return len(batch)
+	}
+	return min(eventPage, limit*2)
 }
 
-// fetchEventRows liest eine Ergebnismenge vollständig ein und schließt den Cursor.
+// fetchEventRows liest eine Ergebnismenge ein, höchstens bis batchBytes an
+// Daten, und schließt den Cursor.
 func fetchEventRows(ctx context.Context, q queryer, m *model, query string, args []any) ([]eventRow, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -574,12 +1153,12 @@ func fetchEventRows(ctx context.Context, q queryer, m *model, query string, args
 	}
 	defer rows.Close()
 	var out []eventRow
-	for rows.Next() {
+	for size := 0; size < batchBytes && rows.Next(); {
 		r, err := scanEventRow(m, rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out, size = append(out, r), size+len(r.data)
 	}
 	return out, rows.Err()
 }

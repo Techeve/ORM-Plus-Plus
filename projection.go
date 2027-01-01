@@ -3,35 +3,174 @@ package orm
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
 
 // --- Checkpoints (ormpp_checkpoints) ---
 
-func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64, error) {
-	var seq int64
+// checkpoint ist der Stand eines Konsumenten in einer Region. epoch zählt
+// hoch, wenn Events aus dem Log verschwinden: dann gelten Sequenzen neu, und
+// ein davor gelesener Stand darf nicht mehr fortgeschrieben werden.
+type checkpoint struct{ seq, epoch int64 }
+
+func readCheckpoint(ctx context.Context, q queryer, consumer, geo string) (checkpoint, error) {
+	var cp checkpoint
 	err := q.QueryRowContext(ctx,
-		`SELECT seq FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&seq)
+		`SELECT seq, epoch FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&cp.seq, &cp.epoch)
 	if err == sql.ErrNoRows {
-		return 0, nil
+		return cp, nil
 	}
-	return seq, err
+	return cp, err
 }
 
-func setCheckpoint(ctx context.Context, q queryer, consumer, geo string, seq int64) error {
-	_, err := q.ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq) VALUES (?, ?, ?)
-		ON CONFLICT (consumer, geo) DO UPDATE SET seq = excluded.seq`, consumer, geo, seq)
+func getCheckpoint(ctx context.Context, q queryer, consumer, geo string) (int64, error) {
+	cp, err := readCheckpoint(ctx, q, consumer, geo)
+	return cp.seq, err
+}
+
+// claimCheckpoint liest den Stand eines Konsumenten und legt seine Zeile vor
+// dem ersten Stapel an: Ein Umzug findet sie, auch wenn er ihn nicht kennt.
+func (d *DB) claimCheckpoint(ctx context.Context, m *model, consumer, geo string) (checkpoint, error) {
+	held, err := hasCheckpoint(ctx, d.qr(), consumer, geo)
+	if err != nil {
+		return checkpoint{}, err
+	}
+	if !held {
+		err = d.Tx(ctx, func(tx Tx) error {
+			// Die Sperre der Region ordnet die Zeile vor oder hinter einen Umzug.
+			if err := d.dial.lockGeoSeq(ctx, tx.q(), esEventsTable(m), geo); err != nil {
+				return err
+			}
+			_, err := tx.q().ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model)
+				VALUES (?, ?, 0, ?) ON CONFLICT (consumer, geo) DO NOTHING`, consumer, geo, m.table)
+			return err
+		})
+		if err != nil {
+			return checkpoint{}, err
+		}
+	}
+	return readCheckpoint(ctx, d.qr(), consumer, geo)
+}
+
+func hasCheckpoint(ctx context.Context, q queryer, consumer, geo string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM ormpp_checkpoints WHERE consumer = ? AND geo = ?`, consumer, geo).Scan(&n)
+	return n > 0, err
+}
+
+// errCheckpointMoved: ein anderer Worker war schneller; die Tx mit den
+// Wirkungen des Stapels rollt zurück, der Lauf liest den Stand neu.
+var errCheckpointMoved = errors.New("orm: Checkpoint wurde inzwischen fortgeschrieben")
+
+// advanceCheckpoint setzt den Checkpoint eines Konsumenten von from auf to,
+// aber nur, wenn er noch auf from steht. Eine Lease kann mitten in der Arbeit
+// ablaufen; erst diese Bedingung verhindert, dass zwei Worker dieselben
+// Events verarbeiten. Die Zeile legt claimCheckpoint an.
+func advanceCheckpoint(ctx context.Context, q queryer, m *model, consumer, geo string, from checkpoint, to int64) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE ormpp_checkpoints SET seq = ?, model = ? WHERE consumer = ? AND geo = ? AND seq = ? AND epoch = ?`,
+		to, m.table, consumer, geo, from.seq, from.epoch)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	return errCheckpointMoved
+}
+
+// capCheckpoints senkt die Checkpoints eines Models auf die Spitze des Logs,
+// in den genannten Regionen oder, ohne, in allen. Nach dem Löschen oder
+// Umziehen von Events vergibt die Region deren Sequenzen neu; ein höherer
+// Checkpoint übersprünge die neuen Events. Die Konsumenten stehen in der
+// Tabelle, denn diese Instanz muss sie nicht kennen.
+func (d *DB) capCheckpoints(ctx context.Context, q queryer, m *model, geos ...string) error {
+	consumers := d.consumersOf(m)
+	// Ein Konsument, der in einer Region seinen ersten Stapel liest, hat dort
+	// noch keine Zeile, an deren epoch er scheitern könnte.
+	for _, geo := range geos {
+		for _, c := range consumers {
+			if _, err := q.ExecContext(ctx, `INSERT INTO ormpp_checkpoints (consumer, geo, seq, model)
+				VALUES (?, ?, 0, ?) ON CONFLICT (consumer, geo) DO NOTHING`, c, geo, m.table); err != nil {
+				return err
+			}
+		}
+	}
+	top := fmt.Sprintf(`(SELECT COALESCE(MAX(e.seq), 0) FROM %q e WHERE e.geo = ormpp_checkpoints.geo)`, esEventsTable(m))
+	args := []any{m.table}
+	for _, c := range consumers { // Zeilen aus älteren Ständen tragen noch kein Model
+		args = append(args, c)
+	}
+	where := fmt.Sprintf(`(model = ? OR consumer IN (?%s))`, strings.Repeat(", ?", len(consumers)-1))
+	if len(geos) > 0 {
+		where += ` AND geo IN (` + sqlLits(geos) + `)`
+	}
+	_, err := q.ExecContext(ctx, fmt.Sprintf(`UPDATE ormpp_checkpoints
+		SET epoch = epoch + 1, seq = CASE WHEN seq > %[1]s THEN %[1]s ELSE seq END
+		WHERE %[2]s`, top, where), args...)
 	return err
 }
 
-// eventGeos liefert alle Geos, die im Event-Log eines Models vorkommen
-// (inkl. Archiv — für Rebuilds vollständig archivierter Geos).
-func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
-	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT DISTINCT geo FROM %s`, esEventsFrom(m, true)))
+// consumersOf nennt die Konsumenten eines Models, die diese Instanz kennt.
+func (d *DB) consumersOf(m *model) []string {
+	out := []string{"projection:" + m.table}
+	d.reactorMu.Lock()
+	defer d.reactorMu.Unlock()
+	for _, r := range d.reactors {
+		if r.typ == m.goType {
+			out = append(out, "view:"+r.name)
+		}
+	}
+	return out
+}
+
+// andRegion beschneidet die Abfrage eines Workers auf seine Region ("" = alle). Der
+// Wert steht fest im Text, siehe geoIs.
+func andRegion(col, region string) string {
+	if region == "" {
+		return ""
+	}
+	return ` AND ` + col + ` = ` + sqlLit(region)
+}
+
+// workGeos liefert die Regionen eines Workers: seine eigene oder, ohne, alle.
+func (d *DB) workGeos(ctx context.Context, m *model, region string) ([]string, error) {
+	if region != "" {
+		return []string{region}, nil
+	}
+	return d.eventGeos(ctx, d.qr(), m)
+}
+
+// eventGeos liefert die Regionen, in denen ein Model Events führen kann.
+// Auf partitionierten Backends sind das die deklarierten Regionen: die Frage
+// an den Log selbst ginge über ALLE Partitionen und hinge an der
+// schwächsten Region. Sonst (eine Region, SQLite) die im Log vorkommenden
+// Geos; das Archiv braucht es nicht, das Ende jedes Aggregats bleibt im Log.
+// Die Rekursion springt im Index (geo, seq) von Geo zu Geo, statt ihn ganz
+// zu lesen: die Frage stellt der Worker bei jedem Durchlauf.
+func (d *DB) eventGeos(ctx context.Context, q queryer, m *model) ([]string, error) {
+	if d.geoPartitioned() {
+		regs := d.regionPlacements()
+		out := make([]string, len(regs))
+		for i, r := range regs {
+			out[i] = r.name
+		}
+		return out, nil
+	}
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`
+		WITH RECURSIVE g(geo) AS (
+			SELECT MIN(geo) FROM %[1]q
+			UNION ALL
+			SELECT (SELECT MIN(e.geo) FROM %[1]q e WHERE e.geo > g.geo) FROM g WHERE g.geo IS NOT NULL
+		) SELECT geo FROM g WHERE geo IS NOT NULL`, esEventsTable(m)))
 	if err != nil {
 		return nil, err
 	}
@@ -47,221 +186,267 @@ func (d *DB) eventGeos(ctx context.Context, m *model) ([]string, error) {
 	return out, rows.Err()
 }
 
-// --- Worker ---
+// --- Mandantengrenze ---
 
-func (d *DB) wakeWorker() {
-	select {
-	case d.wake <- struct{}{}:
-	default:
-	}
+// Aggregat-IDs stammen auch aus Importen: Gleiche IDs verschiedener Mandanten
+// sind verschiedene Aggregate. Was nach aggregate_id greift, nennt den Mandanten.
+
+// aggRef benennt ein Aggregat.
+type aggRef struct {
+	id     string
+	tenant ID // TenantFree: leer
 }
 
-func (d *DB) workerLoop(ctx context.Context) {
-	defer d.workerWG.Done()
-	tick := time.NewTicker(200 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		d.processOnce(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-d.wake:
-			// Burst-Koaleszierung: kurz sammeln, damit EINE Projektions-
-			// Transaktion viele Events abdeckt — sonst schiebt sich auf
-			// SQLite zwischen jedes Append ein Worker-Commit (fsync).
-			// Kostet Read-your-writes höchstens diese Spanne.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(15 * time.Millisecond):
-			}
-		case <-tick.C:
-		}
+// aggColumns sind die Spalten, die ein Aggregat benennen.
+func aggColumns(m *model, prefix string) string {
+	if !m.tenanted() {
+		return prefix + "aggregate_id"
 	}
+	return prefix + "aggregate_id, " + prefix + "tenant_id"
 }
 
-// workerLeaseTTL: Aufgaben-Leases der Worker; Failover nach Ablauf.
-const workerLeaseTTL = 15 * time.Second
-
-// tryLease nimmt/erneuert eine Worker-Lease. Der Halter merkt sich die
-// Gültigkeit im Speicher und erneuert erst nach TTL/2 — eine Lease-
-// Erneuerung ist eine SCHREIB-Transaktion und darf nicht bei jedem
-// Worker-Durchlauf mit den Appends um den Schreiber konkurrieren.
-// Failover unverändert: stirbt der Halter, übernimmt eine andere Instanz
-// nach TTL-Ablauf; Close gibt Leases sofort frei. (leaseUntil wird nur
-// vom Worker-Goroutine berührt.)
-func (d *DB) tryLease(ctx context.Context, name string) bool {
-	if until, ok := d.leaseUntil[name]; ok && time.Now().Before(until) {
-		return true
+// scanAggRef liest die Spalten von aggColumns, gefolgt von rest.
+func scanAggRef(m *model, sc rowScanner, rest ...any) (aggRef, error) {
+	var r aggRef
+	dest := []any{&r.id}
+	if m.tenanted() {
+		dest = append(dest, &r.tenant)
 	}
-	ok, err := d.acquireLease(ctx, name, workerLeaseTTL)
-	if err != nil || !ok {
-		delete(d.leaseUntil, name)
-		return false
-	}
-	d.leaseUntil[name] = time.Now().Add(workerLeaseTTL / 2)
-	return true
+	return r, sc.Scan(append(dest, rest...)...)
 }
 
-// processOnce fährt einen Verarbeitungsdurchlauf: Heartbeat, Projektionen,
-// Snapshots, Archivierung, Reaktoren, Dual-Write-Nachlauf. Jede Aufgabe ist
-// lease-koordiniert — clusterweit arbeitet genau eine Instanz daran. Fehler
-// werden geschluckt und im nächsten Durchlauf erneut versucht (Checkpoints
-// bleiben stehen — at-least-once).
-func (d *DB) processOnce(ctx context.Context) {
-	if !d.migrated {
-		return
+// ownedBy hängt die Mandantenbedingung an (TenantFree: keine).
+func ownedBy(m *model, tenant ID, args []any) (string, []any) {
+	if !m.tenanted() {
+		return "", args
 	}
-	if time.Since(d.lastBeat) >= heartbeatEvery {
-		if d.heartbeat(ctx) == nil {
-			d.lastBeat = time.Now()
-		}
+	return ` AND tenant_id = ?`, append(args, tenant.String())
+}
+
+// sameOwner verknüpft zwei Tabellen auch über den Mandanten.
+func sameOwner(m *model, left, right string) string {
+	if !m.tenanted() {
+		return ""
 	}
-	for _, m := range d.reg.ordered {
-		if m.kind != kindEventSourced {
-			continue
-		}
-		if !d.tryLease(ctx, "worker:es:"+m.table) {
-			continue
-		}
-		if !d.reconciled[m] {
-			// Erst wenn die Nachprojektion durch ist, gilt sie als erledigt —
-			// ein Fehler (Netz, Sperre) wird im nächsten Durchlauf erneut versucht.
-			if d.reconcileProjection(ctx, m) == nil {
-				d.reconciled[m] = true
-			}
-		}
-		_ = d.processProjection(ctx, m)
-		_ = d.maybeSnapshot(ctx, m)
-		_ = d.maybeArchive(ctx, m)
+	return ` AND ` + left + `.tenant_id = ` + right + `.tenant_id`
+}
+
+// ownerKey ergänzt den Schlüssel einer Zeile um den Mandanten.
+func ownerKey(m *model, key []string) []string {
+	if !m.tenanted() {
+		return key
 	}
-	d.reactorMu.Lock()
-	reactors := append([]*reactor(nil), d.reactors...)
-	d.reactorMu.Unlock()
-	for _, r := range reactors {
-		if !d.tryLease(ctx, "worker:view:"+r.name) {
-			continue
-		}
-		_ = d.processReactor(ctx, r)
-	}
-	if d.tryLease(ctx, "worker:dualwrite") {
-		_ = d.drainDualWrite(ctx)
-	}
+	return append(slices.Clip(key), "tenant_id")
 }
 
 // --- Eingebaute Projektion (Read-Model) ---
 
-func (d *DB) processProjection(ctx context.Context, m *model) error {
+func (w *regionWorker) processProjection(ctx context.Context, m *model) error {
 	consumer := "projection:" + m.table
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
-	}
-	for _, geo := range geos {
-		cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
-		if err != nil {
-			return err
-		}
-		type touched struct {
-			id     string
-			tenant ID
-		}
-		var order []touched
-		seen := map[string]bool{}
-		var last int64
-		{
-			sel := `"aggregate_id", "seq"`
-			if m.tenanted() {
-				sel = `"aggregate_id", "tenant_id", "seq"`
-			}
-			query := fmt.Sprintf(`SELECT %s FROM %q WHERE geo = ? AND seq > ? ORDER BY seq`, sel, esEventsTable(m))
-			rows, err := d.qr().QueryContext(ctx, query, geo, cp)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var t touched
-				var seq int64
-				var err error
-				if m.tenanted() {
-					err = rows.Scan(&t.id, &t.tenant, &seq)
-				} else {
-					err = rows.Scan(&t.id, &seq)
-				}
-				if err != nil {
-					rows.Close()
-					return err
-				}
-				if !seen[t.id] {
-					seen[t.id] = true
-					order = append(order, t)
-				}
-				last = seq
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				return err
-			}
-		}
-		if len(order) == 0 {
-			continue
-		}
-		err = d.Tx(ctx, func(tx Tx) error {
-			for _, t := range order {
-				if err := d.projectAggregate(ctx, tx.q(), m, t.id, t.tenant, geo); err != nil {
-					return err
-				}
-			}
-			return setCheckpoint(ctx, tx.q(), consumer, geo, last)
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return w.eachRegion(ctx, m, "worker:es:"+m.table, consumer, func(ctx context.Context, geo string) error {
+		return w.projectRegion(ctx, m, consumer, geo)
+	})
 }
 
-// projectAggregate faltet ein Aggregat und schreibt es ins Read-Model.
+// projectBatch begrenzt, wie viele Events ein Projektionsschritt einliest:
+// ein Rückstand (neue Instanz, lange Pause) landet nicht auf einmal im
+// Speicher und in einer einzigen Transaktion.
+const projectBatch = 1000
+
+// projectAggregate faltet ein Aggregat der Region geo und schreibt es ins Read-Model.
 func (d *DB) projectAggregate(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
-		return err
+		return aggregateFault(err)
 	}
 	inst := reflect.New(m.goType)
 	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, q, m, agg, tenant, 0, nil); err != nil {
+	if err := d.foldInto(ctx, q, m, agg, tenant, geo, 0, nil); err != nil {
 		return err
 	}
 	if agg.version == 0 {
 		return nil
 	}
+	// Seit dem Falten kann ein Umzug das Aggregat verlegt haben; die Zeile
+	// entstünde sonst in der alten Region ein zweites Mal.
+	if held, err := d.holdHome(ctx, q, m, aggID, tenant, agg.version, geo); err != nil || !held {
+		return err
+	}
 	return d.upsertReadModel(ctx, q, m, aggID, tenant, geo, inst.Elem(), agg.version)
 }
 
-// upsertReadModel schreibt den Zustand eines Aggregats als Read-Model-Zeile.
-//
-// Nur VORWÄRTS: eine Zeile mit höherer aggregate_seq bleibt stehen. Der
-// Schreibpfad (Append) und der Worker schreiben dieselbe Zeile; der Worker
-// faltet zu SEINER Lesezeit und darf einen inzwischen neueren Stand nicht
-// mit einem älteren überschreiben.
-func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) error {
-	cols := []string{"id"}
-	vals := []any{aggID}
-	for _, f := range m.fields {
-		v, err := encodeField(d, f, rv.FieldByIndex(f.index))
-		if err != nil {
+// rebuilt ist ein vom ersten Event an gefaltetes Aggregat.
+type rebuilt struct {
+	aggKey
+	agg *Aggregate
+}
+
+// foldAll faltet ein Aggregat ab dem ersten Event, ohne Snapshot.
+func (d *DB) foldAll(ctx context.Context, q queryer, m *model, key aggKey) (rebuilt, error) {
+	id, err := ParseID(key.id)
+	if err != nil {
+		return rebuilt{}, aggregateFault(err)
+	}
+	agg := wireAggregate(m, reflect.New(m.goType).Interface(), d, id)
+	err = d.foldEvents(ctx, q, m, agg, key.tenant, "", math.MaxInt64, nil)
+	return rebuilt{key, agg}, err
+}
+
+// replaceState ersetzt Read-Model-Zeile und Snapshots: Beide können noch den
+// Zustand einer früheren Fassung von Apply tragen.
+func (d *DB) replaceState(ctx context.Context, q queryer, m *model, r rebuilt) (err error) {
+	key, version := r.aggKey, r.agg.version
+	key.geo, err = d.holdRegion(ctx, q, m, key, version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // inzwischen gelöscht
+	}
+	if err != nil {
+		return err
+	}
+	owned, args := ownedBy(m, key.tenant, []any{key.id})
+	res, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ?%s`, esSnapsTable(m), owned), args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 && m.snapshots() {
+		if err := d.saveSnapshot(ctx, q, m, r.agg, key.tenant, key.geo); err != nil {
 			return err
 		}
-		cols = append(cols, f.column)
-		vals = append(vals, v)
+	}
+	// Die Zeile hat meist schon diese Version; ohne das Zurücksetzen bliebe
+	// sie stehen. Ein gleichzeitiger Append gewinnt über seine höhere Version.
+	owned, args = ownedBy(m, key.tenant, []any{key.id, version})
+	if _, err := q.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE %q SET "aggregate_seq" = 0 WHERE "id" = ? AND "aggregate_seq" <= ?%s`, m.table, owned), args...); err != nil {
+		return err
+	}
+	return d.upsertReadModel(ctx, q, m, key.id, key.tenant, key.geo, reflect.ValueOf(r.agg.self).Elem(), version)
+}
+
+// rebuildChunk faltet außerhalb der Schreibtransaktion und ersetzt dann.
+func (d *DB) rebuildChunk(ctx context.Context, h Handle, m *model, keys []aggKey) (broken []error, err error) {
+	var ready []rebuilt
+	for _, k := range keys {
+		err := guarded(k, func(k aggKey) error {
+			r, err := d.foldAll(ctx, readQ(h), m, k)
+			if err == nil {
+				ready = append(ready, r)
+			}
+			return err
+		})
+		switch {
+		case isAggregateError(err):
+			broken = append(broken, err)
+		case err != nil:
+			return nil, err
+		}
+	}
+	var failed []error
+	err = inTransaction(ctx, h, func(h Handle) (err error) {
+		failed, err = eachAggregate(ctx, h, ready, func(r rebuilt) error { return d.replaceState(ctx, h.q(), m, r) })
+		return err
+	})
+	return append(broken, failed...), err
+}
+
+// holdRegion hält die Region fest, in der das Aggregat jetzt liegt: Seit dem
+// Lesen der Schlüssel kann ein Umzug es verlegt haben.
+func (d *DB) holdRegion(ctx context.Context, q queryer, m *model, key aggKey, version int64) (string, error) {
+	owned, args := ownedBy(m, key.tenant, []any{key.id})
+	now := fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ?%s ORDER BY aggregate_seq DESC LIMIT 1`,
+		esEventsTable(m), owned)
+	for range appendRetries {
+		held, err := d.holdEvent(ctx, q, m, key.id, key.tenant, version, key.geo)
+		if err != nil || held {
+			return key.geo, err
+		}
+		if err := q.QueryRowContext(ctx, now, args...).Scan(&key.geo); err != nil {
+			return "", err
+		}
+	}
+	return "", errHomeMoved
+}
+
+type aggKey struct {
+	aggRef
+	geo     string
+	version int64  // höchste Aggregat-Sequenz im Hot-Log
+	oldest  string // Zeit des ältesten Events dort
+}
+
+// aggregateKeys liest die Aggregate der nächsten rebuildBatch IDs nach after,
+// bei gleicher ID eines je Mandant, auf Wunsch nur aus einer Region. Die Grenze kommt aus dem Primärschlüssel,
+// sonst sortierte jeder Stapel den ganzen Rest.
+func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after, region string) ([]aggKey, error) {
+	ev := esEventsTable(m)
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo), MAX(aggregate_seq), MIN(occurred_at) FROM %[2]q
+		WHERE aggregate_id > ? AND aggregate_id <= (SELECT MAX(n.aggregate_id) FROM
+			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ?%[4]s ORDER BY aggregate_id LIMIT %[3]d) n)%[4]s
+		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch, andRegion("geo", region)), after, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []aggKey
+	for rows.Next() {
+		var k aggKey
+		if k.aggRef, err = scanAggRef(m, rows, &k.geo, &k.version, &k.oldest); err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+const rebuildBatch = 200
+
+// upsertReadModel schreibt den Zustand eines Aggregats als Read-Model-Zeile.
+func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) error {
+	row, err := d.readModelRow(m, aggID, tenant, geo, rv, version)
+	if err != nil {
+		return err
+	}
+	return d.upsertReadModelRow(ctx, q, m, row)
+}
+
+func (d *DB) upsertReadModelRow(ctx context.Context, q queryer, m *model, row []any) error {
+	cols, _ := readModelColumns(m)
+	_, err := q.ExecContext(ctx, insertSQL(m.table, cols)+d.readModelConflict(m, cols), row...)
+	return err
+}
+
+func readModelColumns(m *model) ([]string, []colKind) {
+	cols, kinds := []string{"id"}, []colKind{kText}
+	for _, f := range m.fields {
+		cols, kinds = append(cols, f.column), append(kinds, colKindOf(f))
 	}
 	if m.tenanted() {
-		cols = append(cols, "tenant_id")
-		vals = append(vals, tenant.String())
+		cols, kinds = append(cols, "tenant_id"), append(kinds, kText)
 	}
-	cols = append(cols, "geo", "aggregate_seq")
-	vals = append(vals, geo, version)
+	return append(cols, "geo", "aggregate_seq"), append(kinds, kText, kInt)
+}
 
+// readModelRow liefert die Werte in der Reihenfolge von readModelColumns.
+func (d *DB) readModelRow(m *model, aggID string, tenant ID, geo string, rv reflect.Value, version int64) ([]any, error) {
+	row := []any{aggID}
+	for _, f := range m.fields {
+		v, err := encodeKept(d, f, cellRef{}, rv.FieldByIndex(f.index))
+		if err != nil {
+			return nil, aggregateFault(err)
+		}
+		row = append(row, v)
+	}
+	if m.tenanted() {
+		row = append(row, tenant.String())
+	}
+	return append(row, geo, version), nil
+}
+
+// readModelConflict: nur VORWÄRTS, eine Zeile mit höherer aggregate_seq bleibt
+// stehen. Der Schreibpfad (Append) und der Worker schreiben dieselbe Zeile; der
+// Worker faltet zu SEINER Lesezeit und darf einen inzwischen neueren Stand nicht
+// mit einem älteren überschreiben.
+func (d *DB) readModelConflict(m *model, cols []string) string {
 	var updates []string
 	for _, c := range cols[1:] {
 		updates = append(updates, fmt.Sprintf("%q = excluded.%q", c, c))
@@ -272,11 +457,9 @@ func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID str
 	if d.partModel(m) {
 		target = `"id", "geo"`
 	}
-	query := insertSQL(m.table, cols) + fmt.Sprintf(
-		` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
+	query := fmt.Sprintf(` ON CONFLICT (%s) DO UPDATE SET %s WHERE %q."aggregate_seq" < excluded."aggregate_seq"`,
 		target, strings.Join(updates, ", "), m.table)
-	_, err := q.ExecContext(ctx, query, vals...)
-	return err
+	return query + sameOwner(m, fmt.Sprintf("%q", m.table), "excluded")
 }
 
 // reconcileProjection projiziert Aggregate nach, deren Read-Model-Zeile
@@ -286,60 +469,41 @@ func (d *DB) upsertReadModel(ctx context.Context, q queryer, m *model, aggID str
 // (inline), der Worker zieht nach. Bleibt trotzdem etwas liegen — ein
 // übersprungener Checkpoint, ein Rebuild, das abbrach —, holt dieser
 // Durchlauf es nach, statt es dauerhaft zu verlieren. Er läuft einmal je
-// Instanz und Model, sobald sie die Projektions-Lease hält.
-func (d *DB) reconcileProjection(ctx context.Context, m *model) error {
-	ev := esEventsTable(m)
-	sel := `e."aggregate_id", '' AS tenant_id, MAX(e."aggregate_seq")`
-	group := `e."aggregate_id", r."aggregate_seq"`
-	if m.tenanted() {
-		sel = `e."aggregate_id", e."tenant_id", MAX(e."aggregate_seq")`
-		group = `e."aggregate_id", e."tenant_id", r."aggregate_seq"`
-	}
-	query := fmt.Sprintf(`SELECT %s FROM %q e LEFT JOIN %q r ON r."id" = e."aggregate_id"
-		GROUP BY %s HAVING r."aggregate_seq" IS NULL OR r."aggregate_seq" < MAX(e."aggregate_seq")`,
-		sel, ev, m.table, group)
-	type behind struct {
-		id     string
-		tenant ID
-	}
-	var todo []behind
-	rows, err := d.qr().QueryContext(ctx, query)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var b behind
-		var tenant string
-		var top int64
-		if err := rows.Scan(&b.id, &tenant, &top); err != nil {
-			rows.Close()
-			return err
-		}
-		if m.tenanted() {
-			if b.tenant, err = ParseID(tenant); err != nil {
-				rows.Close()
-				return err
-			}
-		}
-		todo = append(todo, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, b := range todo {
-		geo, err := d.aggregateGeo(ctx, m, b.id)
+// Instanz, Model und Region, sobald sie die Projektions-Lease hält.
+func (d *DB) reconcileProjection(ctx context.Context, m *model, region string) error {
+	key := workKey{"reconcile", m.table, region}
+	var broken []error
+	for after := d.work.cursor(key); ; {
+		keys, err := d.aggregateKeys(ctx, d.qr(), m, after, region)
 		if err != nil {
 			return err
 		}
-		err = d.Tx(ctx, func(tx Tx) error {
-			return d.projectAggregate(ctx, tx.q(), m, b.id, b.tenant, geo)
+		if len(keys) == 0 {
+			break
+		}
+		refs, top := make([]aggRef, len(keys)), map[aggRef]int64{}
+		for i, k := range keys {
+			refs[i], top[k.aggRef] = k.aggRef, k.version
+		}
+		behind, err := d.behind(ctx, m, region, refs, top)
+		if err != nil {
+			return err
+		}
+		failed, err := d.projectRefs(ctx, m, region, behind, func(done int) {
+			// Die Merkposition ist eine ID: erst hinter dem letzten Mandanten darin.
+			if last := behind[done-1].id; done == len(behind) || behind[done].id != last {
+				d.work.setCursor(key, last)
+			}
 		})
 		if err != nil {
 			return err
 		}
+		broken = append(broken, failed...)
+		after = keys[len(keys)-1].id
+		d.work.setCursor(key, after)
 	}
-	return nil
+	d.work.setCursor(key, "")
+	return errors.Join(broken...)
 }
 
 // --- Reaktoren (OnEvent) ---
@@ -360,6 +524,33 @@ func Named(name string) ConsumerOption {
 	return func(r *reactor) { r.name = name }
 }
 
+// checkReactors lehnt doppelte Konsumentennamen ab: beide teilten sich einen
+// Checkpoint, und der zweite bekäme nie ein Event. Ein ungültiges Muster passte
+// auf keines, der Checkpoint liefe trotzdem weiter.
+func (d *DB) checkReactors() error {
+	d.reactorMu.Lock()
+	defer d.reactorMu.Unlock()
+	seen := map[string]bool{}
+	for _, r := range d.reactors {
+		if seen[r.name] {
+			return fmt.Errorf("orm: OnEvent-Konsument %q ist doppelt — mit orm.Named unterscheiden", r.name)
+		}
+		seen[r.name] = true
+		if _, err := r.matches(""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *reactor) matches(name string) (bool, error) {
+	ok, err := path.Match(r.pattern, name)
+	if err != nil {
+		return false, fmt.Errorf("orm: OnEvent-Konsument %q: ungültiges Muster %q: %w", r.name, r.pattern, err)
+	}
+	return ok, nil
+}
+
 // OnEvent registriert einen persistenten, checkpointed Reaktor: at-least-once,
 // Handler müssen idempotent sein. pattern matcht den Event-Kurznamen
 // (Glob, z. B. "zone.*"). Registrierung vor StartWorkers.
@@ -376,55 +567,15 @@ func OnEvent[T any](d *DB, pattern string, fn func(ctx context.Context, ce Cloud
 	d.reactorMu.Unlock()
 }
 
-func (d *DB) processReactor(ctx context.Context, r *reactor) error {
-	m := d.reg.models[r.typ]
+func (w *regionWorker) processReactor(ctx context.Context, r *reactor) error {
+	m := w.reg.models[r.typ]
 	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
 		return nil
 	}
 	consumer := "view:" + r.name
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
-	}
-	for _, geo := range geos {
-		for {
-			cp, err := getCheckpoint(ctx, d.qr(), consumer, geo)
-			if err != nil {
-				return err
-			}
-			// Reaktoren lesen Hot + Archiv: RebuildView spielt auch bereits
-			// archivierte Events erneut ein.
-			query := fmt.Sprintf(`SELECT %s FROM %s WHERE geo = ? AND seq > ? ORDER BY seq LIMIT 500`,
-				esEventSelect(m), esEventsFrom(m, true))
-			batch, err := fetchEventRows(ctx, d.qr(), m, query, []any{geo, cp})
-			if err != nil {
-				return err
-			}
-			if len(batch) == 0 {
-				break
-			}
-			for _, row := range batch {
-				ce := d.cloudEvent(m, row)
-				name, _, ok := m.es.parseType(ce.Type)
-				matched := false
-				if ok {
-					matched, _ = path.Match(r.pattern, name)
-				}
-				err := d.Tx(ctx, func(tx Tx) error {
-					if matched {
-						if err := r.fn(ctx, ce, tx); err != nil {
-							return err
-						}
-					}
-					return setCheckpoint(ctx, tx.q(), consumer, geo, row.seq)
-				})
-				if err != nil {
-					return err // Checkpoint bleibt stehen — Retry im nächsten Durchlauf
-				}
-			}
-		}
-	}
-	return nil
+	return w.eachRegion(ctx, m, "worker:view:"+r.name, consumer, func(ctx context.Context, geo string) error {
+		return w.reactRegion(ctx, m, r, consumer, geo)
+	})
 }
 
 // --- Snapshots ---
@@ -432,8 +583,8 @@ func (d *DB) processReactor(ctx context.Context, r *reactor) error {
 // maybeSnapshot erzeugt Snapshots nach der Model-Politik: alle n Events pro
 // Aggregat oder spätestens nach SnapshotMaxAge; Aufbewahrung KeepLast.
 // Läuft asynchron im Worker — nie im Schreibpfad.
-func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
-	if m.opts.snapshotDisabled {
+func (d *DB) maybeSnapshot(ctx context.Context, m *model, region string) error {
+	if !m.snapshots() {
 		return nil
 	}
 	every := m.opts.snapshotEvery
@@ -444,130 +595,123 @@ func (d *DB) maybeSnapshot(ctx context.Context, m *model) error {
 	if every <= 0 && maxAge <= 0 {
 		return nil
 	}
-	ev, sn := esEventsTable(m), esSnapsTable(m)
+	key := workKey{"snapshot", m.table, region}
+	return maintain(ctx, d, key, func(after string) ([]aggRef, string, error) {
+		return d.dueSnapshots(ctx, m, region, after, every, maxAge)
+	}, func(ctx context.Context, ref aggRef) error {
+		return d.snapshotAggregate(ctx, m, ref.id, ref.tenant, region)
+	})
+}
 
-	type candidate struct {
-		id     string
-		tenant ID
-		cur    int64
-		oldest time.Time // ältestes Event (Basis für MaxAge ohne Snapshot)
+// dueSnapshots liefert aus der nächsten Seite die Aggregate, die einen Snapshot
+// brauchen, und die letzte gelesene ID.
+func (d *DB) dueSnapshots(ctx context.Context, m *model, region, after string,
+	every int, maxAge time.Duration) ([]aggRef, string, error) {
+	keys, err := d.aggregateKeys(ctx, d.qr(), m, after, region)
+	if err != nil || len(keys) == 0 {
+		return nil, "", err
 	}
-	var cands []candidate
-	{
-		sel := `"aggregate_id", MAX("aggregate_seq"), MIN("occurred_at")`
-		group := `"aggregate_id"`
-		if m.tenanted() {
-			sel = `"aggregate_id", "tenant_id", MAX("aggregate_seq"), MIN("occurred_at")`
-			group = `"aggregate_id", "tenant_id"`
-		}
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`SELECT %s FROM %q GROUP BY %s`, sel, ev, group))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var c candidate
-			var oldest string
-			var err error
-			if m.tenanted() {
-				err = rows.Scan(&c.id, &c.tenant, &c.cur, &oldest)
-			} else {
-				err = rows.Scan(&c.id, &c.cur, &oldest)
-			}
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			if t, err := time.Parse(time.RFC3339Nano, oldest); err == nil {
-				c.oldest = t
-			}
-			cands = append(cands, c)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	last := keys[len(keys)-1].id
+	snaps, err := d.latestSnapshots(ctx, m, region, after, last)
+	if err != nil {
+		return nil, "", err
 	}
-
-	type snapState struct {
-		seq   int64
-		taken time.Time
-	}
-	snaps := map[string]snapState{}
-	{
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
-			`SELECT "aggregate_id", MAX("aggregate_seq"), MAX("taken_at") FROM %q GROUP BY "aggregate_id"`, sn))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var id, taken string
-			var seq int64
-			if err := rows.Scan(&id, &seq, &taken); err != nil {
-				rows.Close()
-				return err
-			}
-			st := snapState{seq: seq}
-			if t, err := time.Parse(time.RFC3339Nano, taken); err == nil {
-				st.taken = t
-			}
-			snaps[id] = st
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-	}
-
 	now := nowUTC()
-	for _, c := range cands {
-		st := snaps[c.id]
-		if c.cur <= st.seq {
+	var due []aggRef
+	for _, k := range keys {
+		st := snaps[k.aggRef]
+		if k.version <= st.seq {
 			continue
 		}
-		need := every > 0 && c.cur-st.seq >= int64(every)
+		need := every > 0 && k.version-st.seq >= int64(every)
 		if !need && maxAge > 0 {
 			ref := st.taken
-			if ref.IsZero() {
-				ref = c.oldest
+			if ref.IsZero() { // ohne Snapshot zählt das älteste Event
+				ref, _ = time.Parse(time.RFC3339Nano, k.oldest)
 			}
 			need = !ref.IsZero() && now.Sub(ref) >= maxAge
 		}
-		if !need {
-			continue
-		}
-		if err := d.snapshotAggregate(ctx, m, c.id, c.tenant); err != nil {
-			return err
+		if need {
+			due = append(due, k.aggRef)
 		}
 	}
-	return nil
+	return due, last, nil
 }
 
-func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID) error {
+type snapStand struct {
+	seq   int64
+	taken time.Time
+}
+
+// latestSnapshots sind die jüngsten Stände der Aggregate mit after < ID <= upTo.
+func (d *DB) latestSnapshots(ctx context.Context, m *model, region, after, upTo string) (map[aggRef]snapStand, error) {
+	rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(
+		`SELECT %[1]s, MAX("aggregate_seq"), MAX("taken_at") FROM %[2]q
+		WHERE aggregate_id > ? AND aggregate_id <= ?%[3]s GROUP BY %[1]s`,
+		aggColumns(m, ""), esSnapsTable(m), andRegion("geo", region)), after, upTo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	snaps := map[aggRef]snapStand{}
+	for rows.Next() {
+		var taken string
+		var st snapStand
+		ref, err := scanAggRef(m, rows, &st.seq, &taken)
+		if err != nil {
+			return nil, err
+		}
+		st.taken, _ = time.Parse(time.RFC3339Nano, taken)
+		snaps[ref] = st
+	}
+	return snaps, rows.Err()
+}
+
+func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tenant ID, region string) error {
 	id, err := ParseID(aggID)
 	if err != nil {
+		return aggregateFault(err)
+	}
+	agg := wireAggregate(m, reflect.New(m.goType).Interface(), d, id)
+	if err := d.foldStepwise(ctx, m, agg, tenant, region); err != nil || agg.version == 0 {
 		return err
 	}
-	inst := reflect.New(m.goType)
-	agg := wireAggregate(m, inst.Interface(), d, id)
-	if err := d.foldInto(ctx, d.qr(), m, agg, tenant, 0, nil); err != nil {
+	return d.keepSnapshot(ctx, m, agg, tenant, region)
+}
+
+// holdEvent sperrt das Event (aggID, seq) bis zum Ende der Tx: Weder ein Umzug
+// noch ein Purge entfernt es dann unter dem Schreiber. false heißt, es ist weg.
+// holdHome genügt dafür nicht, es prüft nur partitionierte Tabellen.
+func (d *DB) holdEvent(ctx context.Context, q queryer, m *model, aggID string, tenant ID, seq int64, geo string) (bool, error) {
+	owned, args := ownedBy(m, tenant, []any{aggID, seq})
+	query := fmt.Sprintf(`SELECT 1 FROM %q WHERE aggregate_id = ? AND aggregate_seq = ?%s`, esEventsTable(m), owned)
+	inGeo, args := d.geoIs(geo, args)
+	query += ` AND ` + inGeo
+	if d.dial.forUpdate() != "" { // SQLite hat ohnehin nur einen Schreiber
+		query += ` FOR SHARE`
+	}
+	var held int
+	err := q.QueryRowContext(ctx, query, args...).Scan(&held)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// saveSnapshot schreibt den Zustand als Snapshot und räumt ältere ab, aber nur,
+// solange es das Event dazu noch gibt.
+func (d *DB) saveSnapshot(ctx context.Context, q queryer, m *model, agg *Aggregate, tenant ID, geo string) error {
+	held, err := d.holdEvent(ctx, q, m, agg.id.String(), tenant, agg.version, geo)
+	if err != nil || !held {
 		return err
 	}
-	if agg.version == 0 {
-		return nil
-	}
-	state, err := marshalSnapshot(agg.self)
+	state, err := marshalSnapshot(m, agg.self)
 	if err != nil {
-		return fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err)
+		return aggregateFault(fmt.Errorf("orm: Snapshot von %s serialisieren: %w", m.name, err))
 	}
-	// Der Snapshot residiert wie sein Aggregat: das Geo kommt aus dem
-	// Event-Log (Hot, sonst Archiv) — gepinnt seit dem ersten Event.
-	geo, err := d.aggregateGeo(ctx, m, aggID)
-	if err != nil {
-		return err
-	}
-	sn := esSnapsTable(m)
+	sn, aggID := esSnapsTable(m), agg.id.String()
 	cols := []string{"aggregate_id", "aggregate_seq", "geo", "taken_at", "state"}
-	vals := []any{aggID, agg.version, geo, nowUTC().Format(time.RFC3339Nano), state}
+	vals := []any{aggID, agg.version, geo, nowUTC().Format(timeFormat), state}
 	if m.tenanted() {
 		cols = append(cols, "tenant_id")
 		vals = append(vals, tenant.String())
@@ -576,22 +720,26 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 	if d.partModel(m) {
 		target = `"aggregate_id", "aggregate_seq", "geo"`
 	}
-	return d.Tx(ctx, func(tx Tx) error {
-		query := insertSQL(sn, cols) + fmt.Sprintf(` ON CONFLICT (%s)
-			DO UPDATE SET taken_at = excluded.taken_at, state = excluded.state`, target)
-		if _, err := tx.q().ExecContext(ctx, query, vals...); err != nil {
-			return err
-		}
-		keep := m.opts.snapshotKeepLast
-		if keep < 1 {
-			keep = 1
-		}
-		prune := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq NOT IN
-			(SELECT aggregate_seq FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT %d)`,
-			sn, sn, keep)
-		_, err := tx.q().ExecContext(ctx, prune, aggID, aggID)
+	query := insertSQL(sn, cols) + fmt.Sprintf(` ON CONFLICT (%s)
+		DO UPDATE SET taken_at = excluded.taken_at, state = excluded.state`, target)
+	if m.tenanted() {
+		query += fmt.Sprintf(` WHERE %q.tenant_id = excluded.tenant_id`, sn)
+	}
+	if _, err := q.ExecContext(ctx, query, vals...); err != nil {
 		return err
-	})
+	}
+	return d.pruneSnapshots(ctx, q, m, aggID, tenant, geo)
+}
+
+// pruneSnapshots räumt die Stände eines Aggregats bis auf die jüngsten ab.
+func (d *DB) pruneSnapshots(ctx context.Context, q queryer, m *model, aggID string, tenant ID, geo string) error {
+	inGeo, args := d.geoIs(geo, []any{aggID})
+	owned, args := ownedBy(m, tenant, args)
+	prune := fmt.Sprintf(`DELETE FROM %[1]q WHERE aggregate_id = ? AND %[2]s AND aggregate_seq NOT IN
+		(SELECT aggregate_seq FROM %[1]q WHERE aggregate_id = ? AND %[2]s ORDER BY aggregate_seq DESC LIMIT %[3]d)`,
+		esSnapsTable(m), inGeo+owned, max(m.opts.snapshotKeepLast, 1))
+	_, err := q.ExecContext(ctx, prune, append(args, args...)...)
+	return err
 }
 
 // --- Archivierung ---
@@ -601,93 +749,113 @@ func (d *DB) snapshotAggregate(ctx context.Context, m *model, aggID string, tena
 // Projektions-Checkpoint hinaus (das Read-Model liest nur den Hot-Log).
 // Laden bleibt korrekt: Der Normalpfad faltet Snapshot + Hot-Events;
 // Historie/Zeitreisen/Rebuilds lesen transparent Hot + Archiv.
-func (d *DB) maybeArchive(ctx context.Context, m *model) error {
-	if m.opts.snapshotDisabled {
+func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
+	if !m.snapshots() {
 		return nil // ohne Snapshots keine sichere Archiv-Grenze
 	}
-	ev, arch, sn := esEventsTable(m), esArchiveTable(m), esSnapsTable(m)
+	key := workKey{"archive", m.table, region}
+	return maintain(ctx, d, key, func(after string) ([]archiveJob, string, error) {
+		last, err := d.nextSnapshotID(ctx, m, region, after)
+		if err != nil || last == "" {
+			return nil, "", err
+		}
+		jobs, err := d.archiveCandidates(ctx, m, region, after, last)
+		return jobs, last, err
+	}, func(ctx context.Context, j archiveJob) error {
+		return d.archiveSlices(ctx, m, j)
+	})
+}
 
-	// Archiv-Grenze je Aggregat: der zweitjüngste Snapshot.
-	type bound struct {
-		id  string
-		seq int64
-	}
-	var bounds []bound
-	{
-		rows, err := d.qr().QueryContext(ctx, fmt.Sprintf(`
-			SELECT s.aggregate_id, MAX(s.aggregate_seq) FROM %q s
-			WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %q s2 WHERE s2.aggregate_id = s.aggregate_id)
-			GROUP BY s.aggregate_id`, sn, sn))
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var b bound
-			if err := rows.Scan(&b.id, &b.seq); err != nil {
-				rows.Close()
-				return err
-			}
-			bounds = append(bounds, b)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-	}
-	if len(bounds) == 0 {
-		return nil
-	}
+// nextSnapshotID ist die letzte ID der nächsten Seite von Snapshots, "" am Ende.
+func (d *DB) nextSnapshotID(ctx context.Context, m *model, region, after string) (last string, err error) {
+	err = d.qr().QueryRowContext(ctx, fmt.Sprintf(`SELECT COALESCE(MAX(n.aggregate_id), '') FROM
+		(SELECT DISTINCT aggregate_id FROM %q WHERE aggregate_id > ?%s ORDER BY aggregate_id LIMIT %d) n`,
+		esSnapsTable(m), andRegion("geo", region), rebuildBatch), after).Scan(&last)
+	return last, err
+}
 
-	// Projektions-Checkpoints je Geo (Obergrenze der Log-Sequenz).
-	cps := map[string]int64{}
-	geos, err := d.eventGeos(ctx, m)
-	if err != nil {
-		return err
-	}
-	for _, geo := range geos {
-		cp, err := getCheckpoint(ctx, d.qr(), "projection:"+m.table, geo)
+// archiveSlices verschiebt die Events eines Aggregats in Scheiben, die ältesten
+// zuerst: Jede bleibt, auch wenn die Frist vor der letzten abläuft.
+func (d *DB) archiveSlices(ctx context.Context, m *model, j archiveJob) error {
+	bound := j.bound
+	for from := j.first; from <= bound; from += d.archiveSlice {
+		j.bound = min(bound, from+d.archiveSlice-1)
+		err := d.Tx(ctx, func(tx Tx) error { return d.archiveAggregate(ctx, tx.q(), m, j) })
 		if err != nil {
-			return err
-		}
-		cps[geo] = cp
-	}
-
-	cols := `"aggregate_id", "aggregate_seq", "geo", "seq", "event_id", "occurred_at", "type_id", "data"`
-	if m.tenanted() {
-		cols += `, "tenant_id"`
-	}
-	for _, b := range bounds {
-		// Heimat-Geo des Aggregats (Geo-Pinning) für die Checkpoint-Grenze.
-		var geo string
-		switch err := d.qr().QueryRowContext(ctx,
-			fmt.Sprintf(`SELECT geo FROM %q WHERE aggregate_id = ? ORDER BY aggregate_seq DESC LIMIT 1`, ev),
-			b.id).Scan(&geo); err {
-		case nil:
-		case sql.ErrNoRows:
-			continue // bereits vollständig archiviert
-		default:
-			return err
-		}
-		cp := cps[geo]
-		if cp == 0 {
-			continue
-		}
-		err := d.Tx(ctx, func(tx Tx) error {
-			move := fmt.Sprintf(`INSERT INTO %q (%s) SELECT %s FROM %q
-				WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ? ON CONFLICT DO NOTHING`,
-				arch, cols, cols, ev)
-			if _, err := tx.q().ExecContext(ctx, move, b.id, b.seq, cp); err != nil {
-				return err
-			}
-			del := fmt.Sprintf(`DELETE FROM %q WHERE aggregate_id = ? AND aggregate_seq <= ? AND seq <= ?`, ev)
-			_, err := tx.q().ExecContext(ctx, del, b.id, b.seq, cp)
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("orm: Archivierung %s (%s): %w", m.name, b.id, err)
+			return fmt.Errorf("orm: Archivierung %s: %w", m.name, err)
 		}
 	}
 	return nil
+}
+
+// archiveJob: die Events eines Aggregats von first bis bound, soweit die
+// Projektion der Region geo sie gelesen hat.
+type archiveJob struct {
+	aggRef
+	geo                      string
+	first, bound, checkpoint int64
+}
+
+// archiveCandidates liefert die Aggregate mit after < ID <= upTo ("" = ohne
+// Ende), deren ältestes Event im Hot-Log unter der Archiv-Grenze liegt: der
+// zweitjüngste Snapshot.
+func (d *DB) archiveCandidates(ctx context.Context, m *model, region, after, upTo string) ([]archiveJob, error) {
+	ev, sn := esEventsTable(m), esSnapsTable(m)
+	page, args := ` AND s.aggregate_id > ?`, []any{after}
+	if upTo != "" {
+		page, args = page+` AND s.aggregate_id <= ?`, append(args, upTo)
+	}
+	bounds := fmt.Sprintf(`SELECT %[1]s, MAX(s.aggregate_seq) AS bound FROM %[2]q s
+		WHERE s.aggregate_seq < (SELECT MAX(s2.aggregate_seq) FROM %[2]q s2
+			WHERE s2.aggregate_id = s.aggregate_id%[3]s%[4]s)%[5]s%[6]s
+		GROUP BY %[1]s`,
+		aggColumns(m, "s."), sn, sameOwner(m, "s2", "s"), andRegion("s2.geo", region), andRegion("s.geo", region), page)
+	query := fmt.Sprintf(`SELECT %[1]s, b.bound, e.geo, c.seq, e.aggregate_seq FROM (%[2]s) b
+		JOIN %[3]q e ON e.aggregate_id = b.aggregate_id%[4]s AND e.aggregate_seq =
+			(SELECT MIN(f.aggregate_seq) FROM %[3]q f WHERE f.aggregate_id = b.aggregate_id%[5]s%[6]s)
+		JOIN ormpp_checkpoints c ON c.consumer = ? AND c.geo = e.geo
+		WHERE e.aggregate_seq <= b.bound AND e.seq <= c.seq%[7]s ORDER BY b.aggregate_id`,
+		aggColumns(m, "b."), bounds, ev, sameOwner(m, "e", "b"), sameOwner(m, "f", "b"),
+		andRegion("f.geo", region), andRegion("e.geo", region))
+	rows, err := d.qr().QueryContext(ctx, query, append(args, "projection:"+m.table)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []archiveJob
+	for rows.Next() {
+		var j archiveJob
+		if j.aggRef, err = scanAggRef(m, rows, &j.bound, &j.geo, &j.checkpoint, &j.first); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
+}
+
+// archiveAggregate kopiert die Events ins Archiv und löscht sie im Hot-Log.
+func (d *DB) archiveAggregate(ctx context.Context, q queryer, m *model, j archiveJob) error {
+	ev, arch := esEventsTable(m), esArchiveTable(m)
+	inGeo, args := d.geoIs(j.geo, []any{j.id, j.bound, j.checkpoint})
+	owned, args := ownedBy(m, j.tenant, args)
+	which := `aggregate_id = ? AND aggregate_seq <= ? AND seq <= ? AND ` + inGeo + owned
+	// Ein Umzug zwischen Kopieren und Löschen ließe die Events doppelt zurück, ein
+	// Purge die Kopie: Beide warten auf die gesperrten Zeilen.
+	lock := fmt.Sprintf(`SELECT seq FROM %q WHERE %s%s`, ev, which, d.dial.forUpdate())
+	if _, err := q.ExecContext(ctx, lock, args...); err != nil {
+		return err
+	}
+	move := fmt.Sprintf(`INSERT INTO %[1]q (%[2]s) SELECT %[2]s FROM %[3]q WHERE %[4]s ON CONFLICT DO NOTHING`,
+		arch, esEventSelect(m), ev, which)
+	if _, err := q.ExecContext(ctx, move, args...); err != nil {
+		return err
+	}
+	// Gelöscht wird nur, was im Archiv der Region steht.
+	del := fmt.Sprintf(`DELETE FROM %[1]q WHERE %[2]s AND EXISTS (SELECT 1 FROM %[3]q a
+		WHERE a.aggregate_id = %[1]q.aggregate_id AND a.aggregate_seq = %[1]q.aggregate_seq%[4]s%[5]s)`,
+		ev, which, arch, sameOwner(m, "a", fmt.Sprintf("%q", ev)), andRegion("a.geo", j.geo))
+	_, err := q.ExecContext(ctx, del, args...)
+	return err
 }
 
 // --- Read-your-writes & Rebuild ---
@@ -730,25 +898,41 @@ func (d *DB) waitForProjection(ctx context.Context, m *model, pos Position, time
 }
 
 // RebuildProjection baut das Read-Model eines ES-Models komplett neu aus
-// dem Event-Strom auf (synchron).
+// dem Event-Strom auf (synchron). Läuft neben Workern und Appends; die Zeilen
+// bleiben währenddessen lesbar.
 func RebuildProjection[T any](ctx context.Context, h Handle) error {
 	d := h.db()
 	m := d.reg.models[reflect.TypeFor[T]()]
 	if m == nil || m.kind != kindEventSourced {
 		return fmt.Errorf("orm: RebuildProjection[%T]: kein registriertes EventSourced-Model", *new(T))
 	}
-	consumer := "projection:" + m.table
-	err := d.Tx(ctx, func(tx Tx) error {
-		if _, err := tx.q().ExecContext(ctx, fmt.Sprintf(`DELETE FROM %q`, m.table)); err != nil {
+	var broken []error
+	for after := ""; ; {
+		keys, err := d.aggregateKeys(ctx, readQ(h), m, after, "")
+		if err != nil {
 			return err
 		}
-		_, err := tx.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, consumer)
-		return err
-	})
-	if err != nil {
-		return err
+		if len(keys) == 0 {
+			break
+		}
+		for chunk := range slices.Chunk(keys, d.foldChunk) {
+			failed, err := d.rebuildChunk(ctx, h, m, chunk)
+			if err != nil {
+				return err
+			}
+			broken = append(broken, failed...)
+		}
+		after = keys[len(keys)-1].id
 	}
-	return d.processProjection(ctx, m)
+	return errors.Join(append(broken, d.deleteOrphanedRows(ctx, h.q(), m))...)
+}
+
+// deleteOrphanedRows entfernt Read-Model-Zeilen ohne Ereignisse ihres Mandanten.
+func (d *DB) deleteOrphanedRows(ctx context.Context, q queryer, m *model) error {
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`DELETE FROM %[1]q WHERE NOT EXISTS (SELECT 1 FROM %[2]q e WHERE e.aggregate_id = %[1]q."id"%[3]s)`,
+		m.table, esEventsTable(m), sameOwner(m, "e", fmt.Sprintf("%q", m.table))))
+	return err
 }
 
 // RebuildView spielt den Event-Strom erneut durch einen benannten
@@ -769,5 +953,20 @@ func RebuildView(ctx context.Context, d *DB, name string) error {
 	if _, err := d.q().ExecContext(ctx, `DELETE FROM ormpp_checkpoints WHERE consumer = ?`, "view:"+name); err != nil {
 		return err
 	}
-	return d.processReactor(ctx, target)
+	m := d.reg.models[target.typ]
+	if m == nil || m.kind != kindEventSourced || m.es.prefix == "" {
+		return nil
+	}
+	geos, err := d.eventGeos(ctx, d.qr(), m)
+	if err != nil {
+		return err
+	}
+	// Ohne Lease: arbeitet ein Worker gleichzeitig, teilt der Checkpoint die
+	// Events zwischen beiden auf.
+	for _, geo := range geos {
+		if err := d.reactRegion(ctx, m, target, "view:"+name, geo); err != nil {
+			return err
+		}
+	}
+	return nil
 }

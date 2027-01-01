@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Testmodell: ein event-sourced Ticket.
@@ -191,20 +193,23 @@ func TestProjectionTenantIsolation(t *testing.T) {
 	t.Parallel()
 	db, ctx := esTestDB(t)
 
-	other, _ := db.Tenants().Create(ctx, TenantInfo{Name: "B"})
+	other, err := db.Tenants().Create(ctx, TenantInfo{Name: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctxB := WithTenant(context.Background(), other.ID)
 
-	ta := New[Ticket](db)
-	pa, _ := ta.Append(ctx, TicketOpened{Title: "von A"})
-	tb := New[Ticket](db)
-	pb, _ := tb.Append(ctxB, TicketOpened{Title: "von B"})
+	if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "von A"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New[Ticket](db).Append(ctxB, TicketOpened{Title: "von B"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Synchron projizieren (ohne Worker).
-	if err := db.processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
-	_ = pa
-	_ = pb
 
 	seen, err := Query[Ticket](db, ctx).All()
 	if err != nil {
@@ -229,7 +234,7 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 		}
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.maybeSnapshot(context.Background(), m); err != nil {
+	if err := db.maybeSnapshot(context.Background(), m, ""); err != nil {
 		t.Fatalf("maybeSnapshot: %v", err)
 	}
 
@@ -243,8 +248,8 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 	}
 
 	// Beweis, dass Load den Snapshot nutzt: alte Events entfernen (simuliert
-	// Archivierung) — der Zustand muss trotzdem vollständig sein.
-	if _, err := db.q().ExecContext(context.Background(), `DELETE FROM ticket_events WHERE aggregate_seq <= ?`, maxSeq); err != nil {
+	// Archivierung, die das jüngste Event stehen lässt) — der Zustand muss vollständig sein.
+	if _, err := db.q().ExecContext(context.Background(), `DELETE FROM ticket_events WHERE aggregate_seq < ?`, maxSeq); err != nil {
 		t.Fatalf("Events löschen: %v", err)
 	}
 	loaded, err := Load[Ticket](ctx, db, tk.ID())
@@ -260,7 +265,7 @@ func TestSnapshotsCreatedUsedAndPruned(t *testing.T) {
 		if _, err := loaded.Append(ctx, NoteAdded{Note: fmt.Sprintf("m%d", i)}); err != nil {
 			t.Fatalf("Append: %v", err)
 		}
-		if err := db.maybeSnapshot(context.Background(), m); err != nil {
+		if err := db.maybeSnapshot(context.Background(), m, ""); err != nil {
 			t.Fatalf("maybeSnapshot: %v", err)
 		}
 	}
@@ -341,7 +346,7 @@ func TestOnEventReactorAndRebuildView(t *testing.T) {
 		t.Fatalf("Append: %v", err)
 	}
 	// Synchron verarbeiten (ohne Worker-Timing).
-	db.processOnce(context.Background())
+	db.newRegionWorker("").processOnce(context.Background())
 
 	mu.Lock()
 	if deliveries != 2 || len(seen) != 2 {
@@ -370,7 +375,7 @@ func TestRebuildProjection(t *testing.T) {
 	if _, err := tk.Append(ctx, TicketOpened{Title: "Rebuild"}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if err := db.processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(context.Background(), db.reg.byName["Ticket"]); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
 	// Read-Model absichtlich zerstören.
@@ -598,16 +603,16 @@ func TestArchiverMovesOldEventsTransparently(t *testing.T) {
 			t.Fatalf("Append %d: %v", i, err)
 		}
 		// Snapshots entstehen bei 6 und 12 (SnapshotEvery(6)).
-		if err := db.maybeSnapshot(bg, db.reg.byName["Ticket"]); err != nil {
+		if err := db.maybeSnapshot(bg, db.reg.byName["Ticket"], ""); err != nil {
 			t.Fatalf("maybeSnapshot: %v", err)
 		}
 	}
 	m := db.reg.byName["Ticket"]
 	// Projektion vorziehen (Archiv-Grenze ist auch der Projektions-Checkpoint).
-	if err := db.processProjection(bg, m); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, m); err != nil {
 		t.Fatalf("processProjection: %v", err)
 	}
-	if err := db.maybeArchive(bg, m); err != nil {
+	if err := db.maybeArchive(bg, m, ""); err != nil {
 		t.Fatalf("maybeArchive: %v", err)
 	}
 
@@ -727,14 +732,15 @@ func TestWorkerLeaseCoordination(t *testing.T) {
 	if ok, err := db1.acquireLease(bg, "worker:es:ticket", time.Hour); err != nil || !ok {
 		t.Fatalf("acquireLease: %v/%v", ok, err)
 	}
-	db2.processOnce(bg)
+	db2.newRegionWorker("").processOnce(bg)
 	cp, err := getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 0 {
 		t.Fatalf("Instanz 2 hat trotz fremder Lease projiziert: cp=%d (%v)", cp, err)
 	}
 	// Lease frei ⇒ Instanz 2 übernimmt.
 	db1.releaseLease(bg, "worker:es:ticket")
-	db2.processOnce(bg)
+	clear(db2.leaseRetry) // die Wartezeit nach dem Fehlversuch überspringen
+	db2.newRegionWorker("").processOnce(bg)
 	cp, err = getCheckpoint(bg, db2.q(), "projection:ticket", "local")
 	if err != nil || cp != 1 {
 		t.Fatalf("Übernahme nach Freigabe fehlgeschlagen: cp=%d (%v)", cp, err)
@@ -936,7 +942,7 @@ func TestReconcileProjection(t *testing.T) {
 	}
 
 	m := db.reg.models[reflect.TypeFor[Ticket]()]
-	if err := db.reconcileProjection(ctx, m); err != nil {
+	if err := db.reconcileProjection(ctx, m, ""); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	if _, err := Query[Ticket](db, ctx).Where(Eq("Title", "verloren")).First(); err != nil {
@@ -945,5 +951,20 @@ func TestReconcileProjection(t *testing.T) {
 	got, err := Query[Ticket](db, ctx).Where(Eq("Title", "zurueck")).First()
 	if err != nil || got.Status != "closed" || got.Version() != 2 {
 		t.Fatalf("zurueckliegende Zeile nicht nachgezogen: %+v (%v)", got, err)
+	}
+}
+
+// Nach einem Index-Tausch ist der Tabellenname im Namen des Partitions-Index
+// bei langen Namen gekürzt; die Partition nennt der Fehler trotzdem.
+func TestSeqKollisionBeiLangemTabellennamen(t *testing.T) {
+	t.Parallel()
+	const table = "provider_conversation_message_audit_events"
+	err := &pgconn.PgError{
+		Code: "23505", TableName: table + "_geo_eu-central",
+		ConstraintName: "provider_conversatio_0a1b2c3d_geo_seq_0123456789abcdef",
+		Message:        "duplicate key value violates unique constraint",
+	}
+	if !isSeqCollision(fmt.Errorf("orm: Append: %w", err), table) {
+		t.Fatal("Sequenzkollision nicht erkannt")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func TestImportRoundTrip(t *testing.T) {
 	if _, err := tk.Append(ctx, TicketOpened{Title: "Vorfall"}, NoteAdded{Note: "erste Notiz"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -189,7 +190,7 @@ func TestImportWeiterschreiben(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Append nach Import: %v", err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 	frisch, err := Load[Ticket](ctx, db, tk.ID(), WaitFor(pos, 5*time.Second))
@@ -236,13 +237,25 @@ func TestImportAbbruch(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := WithTenant(bg, mandant.ID)
-	for _, name := range []string{"a", "b", "c"} {
-		if err := Repo[Vault](db).Insert(ctx, &Vault{Name: name, APIKey: "k-" + name}); err != nil {
-			t.Fatal(err)
-		}
+	// Mehr als zwei Stapel: der halbe Strom hat dann schon Zeilen festgeschrieben.
+	const zeilenzahl = 2*importBatch + 100
+	var vaults []*Vault
+	for i := range zeilenzahl {
+		vaults = append(vaults, &Vault{Name: fmt.Sprint(i), APIKey: "k"})
+	}
+	if err := Repo[Vault](db).InsertMany(ctx, vaults); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "Vorfall"}); err != nil {
 		t.Fatal(err)
+	}
+	countVaults := func() (n int) {
+		t.Helper()
+		if err := db.q().QueryRowContext(bg,
+			`SELECT COUNT(*) FROM vault WHERE tenant_id = ?`, mandant.ID.String()).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
 	var strom bytes.Buffer
 	if err := db.Tenants().Export(bg, mandant.ID, &strom); err != nil {
@@ -255,12 +268,29 @@ func TestImportAbbruch(t *testing.T) {
 	}
 	halb := strings.Join(zeilen[:len(zeilen)/2], "")
 
+	// Hielte der Tenant noch Daten, bliebe er bei diesem Strom unangetastet.
+	// Leer wird sofort geschrieben, der Abbruch trifft den halben Import.
+	if err := db.Tx(bg, func(tx Tx) error { return db.deleteTenantData(bg, tx, mandant.ID) }); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Tenants().Archive(bg, mandant.ID); err != nil {
 		t.Fatal(err)
 	}
 	err = db.Tenants().Import(bg, mandant.ID, strings.NewReader(halb))
 	if !errors.Is(err, ErrImportIncomplete) {
 		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
+	}
+	if info, getErr := db.Tenants().Get(bg, mandant.ID); getErr != nil || info.Status != "archived" {
+		t.Fatalf("abgeschnittener Strom: Status %q, %v", info.Status, getErr)
+	}
+	// Erst ein Abbruch beim Schreiben hinterlässt einen Teilstand.
+	err = db.Tenants().Import(bg, mandant.ID, &wechselnderStrom{Reader: bytes.NewReader(strom.Bytes()), danach: []byte(halb)})
+	if !errors.Is(err, ErrImportIncomplete) {
+		t.Fatalf("abgeschnittener Strom: %v, erwartet ErrImportIncomplete", err)
+	}
+
+	if n := countVaults(); n == 0 || n == zeilenzahl {
+		t.Fatalf("%d Zeilen nach dem Abbruch, erwartet einen Teilstand", n)
 	}
 
 	// Erkennbar unvollständig — und kein Schreibzugriff kommt durch.
@@ -279,13 +309,8 @@ func TestImportAbbruch(t *testing.T) {
 	if err := db.Tenants().Import(bg, mandant.ID, bytes.NewReader(strom.Bytes())); err != nil {
 		t.Fatalf("Wiederholung: %v", err)
 	}
-	var n int
-	if err := db.q().QueryRowContext(bg,
-		`SELECT COUNT(*) FROM vault WHERE tenant_id = ?`, mandant.ID.String()).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n != 3 {
-		t.Fatalf("%d Vault-Zeilen nach der Wiederholung, erwartet 3", n)
+	if n := countVaults(); n != zeilenzahl {
+		t.Fatalf("%d Vault-Zeilen nach der Wiederholung, erwartet %d", n, zeilenzahl)
 	}
 	if err := Repo[Vault](db).Insert(ctx, &Vault{Name: "d", APIKey: "k-d"}); err != nil {
 		t.Fatalf("Schreibzugriff nach erfolgreichem Import: %v", err)
@@ -361,7 +386,7 @@ func TestImportFremderSchemastand(t *testing.T) {
 		t.Fatalf("Export ohne Schemaangabe: %v, erwartet ErrExportSchemaMismatch", err)
 	}
 	// Bewusst zugelassen: geht durch.
-	if err := db.Tenants().Import(bg, mandant.ID, strings.NewReader(fremd), AllowSchemaDrift()); err != nil {
+	if err := db.Tenants().Import(bg, mandant.ID, bytes.NewReader(unterschreiben(t, db, []byte(fremd))), AllowSchemaDrift()); err != nil {
 		t.Fatalf("Import mit AllowSchemaDrift: %v", err)
 	}
 }

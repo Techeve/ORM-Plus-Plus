@@ -97,8 +97,8 @@ type AppConfig struct {
 	Wert string
 }
 
-// SyncProfile ist GeoFlexible: Heimatregion + lesende Replikate sind PRO
-// DATENSATZ wählbar (orm.WithGeo + ReplicateTo beim Insert, später SetGeo).
+// SyncProfile ist GeoFlexible: Die Heimatregion ist PRO DATENSATZ wählbar
+// (orm.WithGeo beim Insert, später SetGeo), weitere Regionen lassen sich vermerken.
 type SyncProfile struct {
 	ID   orm.ID `orm:"pk"`
 	Name string `orm:"required"`
@@ -210,7 +210,7 @@ func registriereBasis(db *orm.DB) {
 		orm.Index("Status", "Angelegt"),
 	)
 	orm.Register[AppConfig](db, orm.CRUD(), orm.TenantFree())
-	orm.Register[SyncProfile](db, orm.CRUD(), orm.GeoFlexible(orm.WriteForwarding()))
+	orm.Register[SyncProfile](db, orm.CRUD(), orm.GeoFlexible())
 	orm.Register[ZoneStats](db, orm.CRUD())
 	orm.Register[SeenEvent](db, orm.CRUD())
 }
@@ -472,7 +472,7 @@ func generation1(pfad string, schluessel []byte) {
 	}
 
 	// --- Geo: GeoFlexible pro Datensatz ------------------------------------
-	// Heimat + lesende Replikate beim Insert; Umzug engine-geführt per
+	// Heimat + vermerkte Regionen beim Insert; Umzug engine-geführt per
 	// SetGeo. Auf SQLite sind das Platzierungs-Metadaten (alles kollabiert);
 	// auf YugabyteDB wird daraus echtes Placement.
 	sp := &SyncProfile{Name: "Weltweit"}

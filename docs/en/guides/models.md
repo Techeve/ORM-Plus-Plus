@@ -34,16 +34,18 @@ type ProviderAccount struct {
 | Tag | Meaning |
 |---|---|
 | `pk` | Primary key (exactly one; `orm.ID` is UUIDv7) |
-| `index`, `unique` | Secondary / unique index |
+| `index` | Secondary index; in tenant-bound models `tenant_id` comes first |
+| `prefix` | Index for searching by the start of a value (`orm.Prefix`); `string` fields only |
+| `unique` | Unique per tenant: index with `tenant_id` first; with a topology [per region](/en/guides/geo/) |
 | `json` | Nested values as a JSON(B) column |
 | `version` | Column for optimistic locking on `Update` |
 | `autocreate`, `autoupdate` | Timestamp maintenance by the engine |
 | `ref=Model[,ondelete=…]` | Reference to another model |
-| `enum=a\|b\|c` | Value set for string fields (native CHECK, engine-checked everywhere) |
-| `default=…` | Default when the field holds the zero value at insert |
+| `enum=a\|b\|c` | Value set for string fields (native CHECK, engine-checked everywhere); empty only with `""` in the set or with `default` |
+| `default=…` | Default when the field holds the zero value on creation |
 | `encrypted` | Field is stored encrypted |
 | `immutable` | Write-once: unchangeable after insert |
-| `required` | Must be set at insert (zero value ⇒ `ErrRequiredField`) |
+| `required` | Must be set at insert (zero value ⇒ `ErrRequiredField`) and must not become empty later either |
 | `deprecated` | Field is marked for removal (expand/contract) |
 | `-` | Field is not persisted |
 
@@ -52,6 +54,26 @@ pointer fields (`*string`, `*time.Time`) allow `NULL`. You do **not** declare
 `tenant_id` or the geo columns — they are implicitly present in every table
 and controlled via the context.
 
+Times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above
+`math.MaxInt64` cannot be stored (`ErrInvalidValue`). The same applies to
+text with a NUL byte or invalid UTF-8, to JSON with `\u0000` or nested deeper
+than 1000 levels, and to duplicate keys in newly written JSON.
+
+**Limits:** indexed text holds at most 1500 bytes per index (fields in `index`,
+`unique`, `prefix` and composite indexes, `encrypted` does not count). JSON
+numbers must fit into `float64` and have at most 400 digits when written out. An
+existing value above that may stay as long as it does not change.
+
+## What Migrate rejects
+
+- an embedded struct with exported fields (other than `orm.Aggregate`): write the
+  fields into the model, keep it as a named field with `orm:"json"`, or exclude
+  it with `orm:"-"`
+- a field on an engine column (`geo`, `tenant_id`, with `GeoFlexible`
+  `geo_replicas`) or on the search column `<column>_lookup` of a `lookup` field
+- `orm.Unique`/`orm.Index` without fields, with an unknown field, or over an
+  `encrypted` field without `lookup`
+
 ## Scope and geo options
 
 ```go
@@ -59,7 +81,7 @@ orm.TenantFree()   // model without tenant column/filter (technical tables)
 
 orm.GeoScoped()    // each record in exactly one region (default)
 orm.GeoGlobal()    // model present in all regions (master data: tenants, users, plans)
-orm.GeoFlexible()  // per record: home region + read replicas
+orm.GeoFlexible()  // home region per record
 ```
 
 ## Composite constraints
@@ -72,7 +94,7 @@ orm.Register[Record](db, orm.CRUD(),
 ```
 
 Tenant and geo columns are automatically included in unique constraints —
-uniqueness applies per tenant.
+uniqueness applies per tenant, with a topology [per region](/en/guides/geo/).
 
 ## References
 
@@ -90,6 +112,20 @@ References may only point to records of the **same tenant** (exception: the
 target is `TenantFree` or `GeoGlobal` master data). `ondelete`:
 `restrict` (default) · `cascade` · `setnull` (pointer fields only).
 
+When a reference field is added to an existing table later, or its delete rule
+changes, ORM++ does not retrofit a foreign key but enforces the target check and
+the rule itself. Two limits: if the database still has the stricter `RESTRICT`,
+the result stays `ErrReferenceInUse`, and existing orphaned references are left
+as they are.
+
+For ES models a delete event triggers no `ondelete` rule. If the reference field
+itself sits in an ES model, `ondelete` changes its read model only, not the
+event log: a later event or a rebuild writes what the log says again.
+
 ## Field encryption
 
 See [Encryption](/en/guides/encryption/).
+
+## Protection against tampering
+
+See [Protect rows against tampering](/en/guides/integrity/).

@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -29,8 +31,10 @@ func Repo[T any](h Handle) Repository[T] {
 }
 
 type repo[T any] struct {
-	h Handle
-	m *model
+	h     Handle
+	m     *model
+	refs  *refBatch   // gesetzt: Verweise sammeln statt einzeln prüfen (InsertMany)
+	batch batchValues // gesetzt: eindeutige Werte des Stapels (InsertMany)
 }
 
 // scope löst Tenant und Geo aus dem Context auf (fail-closed).
@@ -48,12 +52,25 @@ func (r *repo[T]) scope(ctx context.Context) (tenant ID, geo string, err error) 
 
 // tenantScope ist der schlanke Scope für Pfade ohne Geo-Bedarf
 // (Get/Update/Delete/Queries — Reads filtern nie auf Geo).
+// writeScope ist tenantScope für Änderungen: ein archivierter oder halb
+// importierter Tenant nimmt keine an.
+func (r *repo[T]) writeScope(ctx context.Context) (ID, error) {
+	tenant, err := r.tenantScope(ctx)
+	if err != nil || !r.m.tenanted() {
+		return tenant, err
+	}
+	return tenant, r.h.db().tenants.verify(ctx, tenant)
+}
+
 func (r *repo[T]) tenantScope(ctx context.Context) (ID, error) {
 	if r.m == nil {
 		return ID{}, fmt.Errorf("orm: Model %T ist nicht registriert", *new(T))
 	}
 	if r.m.kind == kindEventSourced {
 		return ID{}, fmt.Errorf("orm: %s ist event-sourced — orm.New/orm.Load/Append statt CRUD-Repository verwenden", r.m.name)
+	}
+	if err := r.h.db().checkHome(ctx); err != nil {
+		return ID{}, err
 	}
 	if !r.m.tenanted() {
 		return ID{}, nil
@@ -72,13 +89,16 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 	rv := reflect.ValueOf(e).Elem()
 	now := nowValue()
 
-	vals := make([]any, 0, len(r.m.fields)+3)
+	pk := rv.FieldByIndex(r.m.pk.index)
+	if pk.Interface().(ID).IsZero() {
+		pk.Set(reflect.ValueOf(NewID()))
+	}
+	cell := r.m.cell(tenant, pk.Interface().(ID).String())
+
+	vals := make([]any, 0, len(r.m.fields)+len(r.m.lookups)+4)
 	for _, f := range r.m.fields {
 		fv := rv.FieldByIndex(f.index)
 
-		if f.pk && fv.Interface().(ID).IsZero() {
-			fv.Set(reflect.ValueOf(NewID()))
-		}
 		if f.autoCreate && fv.Interface().(timeValue).IsZero() {
 			fv.Set(now)
 		}
@@ -86,7 +106,7 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			fv.Set(now)
 		}
 		if f.hasDefault && fv.IsZero() && !f.nullable {
-			fv.SetString(f.defaultVal)
+			fv.Set(f.defaultGo)
 		}
 		if f.required && fv.IsZero() {
 			return nil, fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
@@ -98,21 +118,26 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			return nil, err
 		}
 
-		v, err := encodeField(d, f, fv)
+		v, err := encodeField(d, f, cell, fv)
 		if err != nil {
-			return nil, err
+			if v, err = r.keptValue(ctx, tenant, cell, f, fv, err); err != nil {
+				return nil, err
+			}
+		}
+		if f.version {
+			v = int64(0) // die Engine zählt, eine neue Zeile beginnt bei 0
 		}
 		vals = append(vals, v)
 	}
 	for _, f := range r.m.lookups {
-		v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
+		v, err := encodeLookup(d, cell, f, rv.FieldByIndex(f.index))
 		if err != nil {
 			return nil, err
 		}
 		vals = append(vals, v)
 	}
 	if r.m.tenanted() {
-		if err := d.tenants.verify(tenant); err != nil {
+		if err := d.tenants.verify(ctx, tenant); err != nil {
 			return nil, err
 		}
 		vals = append(vals, tenant.String())
@@ -125,6 +150,13 @@ func (r *repo[T]) prepareWrite(ctx context.Context, e *T, tenant ID, geo string)
 			return nil, err
 		}
 		vals = append(vals, reps)
+	}
+	if r.m.opts.verified {
+		mac, err := d.sealValues(r.m, cell, vals)
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, mac)
 	}
 	return vals, nil
 }
@@ -144,23 +176,47 @@ func (r *repo[T]) checkRef(ctx context.Context, f *field, fv reflect.Value, tena
 	}
 	target := v.Interface().(ID)
 	if target.IsZero() {
-		if f.required {
+		if f.required || f.notNull {
 			return fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
 		}
+		return nil
+	}
+	if r.refs != nil {
+		r.refs.add(r.m, f, target.String())
 		return nil
 	}
 	args := []any{target.String()}
 	if f.ref.tenanted() {
 		args = append(args, tenant.String())
 	}
+	refSQL, args := r.h.db().scopeToHome(ctx, f.ref, f.refSQL, args)
+	if d := r.h.db(); d.locksRef(f) {
+		refSQL += d.dial.forKeyShare()
+	}
 	var one int
-	if err := r.h.q().QueryRowContext(ctx, f.refSQL, args...).Scan(&one); err != nil {
+	if err := readQ(r.h).QueryRowContext(ctx, refSQL, args...).Scan(&one); err != nil {
 		if err == sql.ErrNoRows {
-			return fmt.Errorf("%w: %s.%s → %s(%s)", ErrInvalidReference, r.m.name, f.name, f.refModel, target)
+			return refError(r.m, f, target.String())
 		}
 		return err
 	}
 	return nil
+}
+
+// locksRef: Ohne nativen Fremdschlüssel hält nur eine Sperre das Ziel bis zum
+// Schreiben fest.
+func (d *DB) locksRef(f *field) bool {
+	return f.ref != nil && f.ref.kind == kindCRUD && !f.hasFK
+}
+
+// holdingLocks führt write in einer Transaktion aus, wenn dabei Ziele oder eindeutige Werte zu sperren sind.
+func (r *repo[T]) holdingLocks(ctx context.Context, rv reflect.Value, fields []*field, write func(*repo[T]) error) error {
+	d := r.h.db()
+	locks := slices.ContainsFunc(fields, func(f *field) bool { return d.locksRef(f) && !rv.FieldByIndex(f.index).IsZero() })
+	if r.h.inTx() || !locks && !d.locksUniques(ctx, r.m) {
+		return write(r)
+	}
+	return d.Tx(ctx, func(tx Tx) error { return write(&repo[T]{h: tx, m: r.m}) })
 }
 
 func (r *repo[T]) Insert(ctx context.Context, e *T) error {
@@ -168,140 +224,41 @@ func (r *repo[T]) Insert(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.insert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) insert(ctx context.Context, e *T, tenant ID, geo string) error {
+	rv := reflect.ValueOf(e).Elem()
+	check := r.checksKey(ctx, rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
 	if err != nil {
 		return err
 	}
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
-		return err
-	}
-	_, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
-	return err
-}
-
-// checkUniques prüft Unique-Constraints engine-seitig über ALLE Regionen.
-// Nötig auf Geo-Modellen: der physische Unique-Index partitionierter
-// Tabellen enthält den Partitionsschlüssel und gilt damit nur pro Geo.
-// Läuft topologie-, nicht backend-abhängig — SQLite verhält sich identisch
-// (dort fängt zusätzlich der globale Index das Wettlauf-Restrisiko).
-func (r *repo[T]) checkUniques(ctx context.Context, e *T, tenant ID) error {
-	d := r.h.db()
-	if !d.geoEngine(r.m) {
-		return nil
-	}
-	rv := reflect.ValueOf(e).Elem()
-	self := rv.FieldByIndex(r.m.pk.index).Interface().(ID)
-
-	var sets [][]*field
-	for _, f := range r.m.fields {
-		if f.unique {
-			sets = append(sets, []*field{f})
-		}
-	}
-	for _, names := range r.m.opts.uniques {
-		set := make([]*field, len(names))
-		for i, n := range names {
-			set[i] = r.m.fieldByName(n)
-		}
-		sets = append(sets, set)
-	}
-
-check:
-	for _, set := range sets {
-		conds := make([]string, 0, len(set)+2)
-		args := make([]any, 0, len(set)+2)
-		for _, f := range set {
-			// Lookup-Felder vergleichen über die deterministische
-			// Index-Spalte — der Ciphertext selbst ist nie gleich.
-			col, v := f.column, any(nil)
-			var err error
-			if f.lookup {
-				col = f.lookupColumn()
-				v, err = encodeLookup(d, f, rv.FieldByIndex(f.index))
-			} else {
-				v, err = encodeField(d, f, rv.FieldByIndex(f.index))
-			}
-			if err != nil {
-				return err
-			}
-			if v == nil {
-				continue check // NULL kollidiert per SQL-Semantik nie
-			}
-			conds = append(conds, fmt.Sprintf("%q = ?", col))
-			args = append(args, v)
-		}
-		if r.m.tenanted() {
-			conds = append(conds, `"tenant_id" = ?`)
-			args = append(args, tenant.String())
-		}
-		conds = append(conds, fmt.Sprintf("%q <> ?", r.m.pk.column))
-		args = append(args, self.String())
-
-		var one int
-		err := r.h.q().QueryRowContext(ctx, fmt.Sprintf(
-			"SELECT 1 FROM %q WHERE %s", r.m.table, strings.Join(conds, " AND ")), args...).Scan(&one)
-		switch err {
-		case sql.ErrNoRows:
-		case nil:
-			names := make([]string, len(set))
-			for i, f := range set {
-				names[i] = f.name
-			}
-			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, strings.Join(names, ", "))
-		default:
+	if check {
+		if err := r.keysFree(ctx, r.keyOf(rv)); err != nil {
 			return err
 		}
 	}
+	if err := r.checkLimits(ctx, rv, tenant, r.m.fields, vals, false); err != nil {
+		return err
+	}
+	if err := r.checkUniques(ctx, e, tenant, nil); err != nil {
+		return err
+	}
+	if _, err = r.h.q().ExecContext(ctx, r.m.sqlc.insert, vals...); err != nil {
+		return constraintErr(err, ErrInvalidReference)
+	}
+	r.startVersion(rv)
 	return nil
 }
 
-func (r *repo[T]) InsertMany(ctx context.Context, entities []*T, opts ...BatchOption) error {
-	bo := batchOptions{}
-	for _, o := range opts {
-		o(&bo)
+// startVersion gibt dem Objekt einer angelegten Zeile deren Version.
+func (r *repo[T]) startVersion(rv reflect.Value) {
+	if r.m.version != nil {
+		setVersion(r.h, rv.FieldByIndex(r.m.version.index), 0)
 	}
-	if bo.chunk <= 0 {
-		bo.chunk = len(entities)
-	}
-	tenant, geo, err := r.scope(ctx)
-	if err != nil {
-		return err
-	}
-	d := r.h.db()
-	for start := 0; start < len(entities); start += bo.chunk {
-		end := min(start+bo.chunk, len(entities))
-		chunk := entities[start:end]
-		err := d.Tx(ctx, func(tx Tx) error {
-			// Das Insert-Statement EINMAL pro Chunk-Transaktion präparieren
-			// und wiederverwenden — pgx cached ohnehin, SQLite spart das
-			// Parse/Prepare pro Zeile. Alle Integritätsprüfungen (required,
-			// enum, ref, Tenant) laufen unverändert pro Entität.
-			th := tx.(*txHandle)
-			stmt, err := th.tx.PrepareContext(ctx, d.dial.rebind(r.m.sqlc.insert))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = stmt.Close() }()
-			cr := &repo[T]{h: tx, m: r.m}
-			for _, e := range chunk {
-				vals, err := cr.prepareWrite(ctx, e, tenant, geo)
-				if err != nil {
-					return err
-				}
-				if err := cr.checkUniques(ctx, e, tenant); err != nil {
-					return err
-				}
-				if _, err := stmt.ExecContext(ctx, vals...); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("orm: InsertMany nach %d Zeilen: %w", start, err)
-		}
-	}
-	return nil
 }
 
 func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
@@ -314,19 +271,24 @@ func (r *repo[T]) get(ctx context.Context, id ID, lock bool) (*T, error) {
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
+	query, args = r.h.db().scopeToHome(ctx, r.m, query, args)
 	if lock {
 		query += r.h.db().dial.forUpdate()
 	}
-	rows, err := r.h.q().QueryContext(ctx, query, args...)
+	rows, err := readQ(r.h).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	list, err := scanModelRows[T](r.h, r.m, rows)
+	list, err := scanModelRows[T](r.h, r.m, tenant, rows)
 	if err != nil {
 		return nil, err
 	}
 	if len(list) == 0 {
 		return nil, ErrNotFound
+	}
+	// Mehrere Geo-Partitionen: welche Zeile gälte, wäre Zufall.
+	if len(list) > 1 {
+		return nil, integrityError(r.m, id.String(), "Primärschlüssel kommt mehrfach vor")
 	}
 	return list[0], nil
 }
@@ -343,16 +305,23 @@ func (r *repo[T]) GetForUpdate(ctx context.Context, id ID) (*T, error) {
 }
 
 func (r *repo[T]) Update(ctx context.Context, e *T) error {
-	tenant, err := r.tenantScope(ctx)
+	tenant, err := r.writeScope(ctx)
 	if err != nil {
 		return err
 	}
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.updateFields, func(r *repo[T]) error {
+		return r.update(ctx, e, tenant)
+	})
+}
+
+func (r *repo[T]) update(ctx context.Context, e *T, tenant ID) error {
 	rv := reflect.ValueOf(e).Elem()
 	pk := rv.FieldByIndex(r.m.pk.index).Interface().(ID)
 	if pk.IsZero() {
 		return ErrNotFound
 	}
 
+	cell := r.m.cell(tenant, pk.String())
 	vals := make([]any, 0, len(r.m.updateFields)+3)
 	var oldVersion int64
 	for _, f := range r.m.updateFields {
@@ -361,8 +330,13 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 			fv.Set(nowValue())
 		}
 		if f.version {
+			// Das Objekt bekommt die neue Version erst nach Erfolg.
 			oldVersion = fv.Int()
-			fv.SetInt(oldVersion + 1)
+			vals = append(vals, oldVersion+1)
+			continue
+		}
+		if f.required && fv.IsZero() {
+			return fmt.Errorf("%w: %s.%s", ErrRequiredField, r.m.name, f.name)
 		}
 		if err := checkEnum(r.m, f, fv); err != nil {
 			return err
@@ -370,20 +344,31 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 		if err := r.checkRef(ctx, f, fv, tenant); err != nil {
 			return err
 		}
-		v, err := encodeField(r.h.db(), f, fv)
+		v, err := encodeField(r.h.db(), f, cell, fv)
 		if err != nil {
-			return err
+			if v, err = r.keptValue(ctx, tenant, cell, f, fv, err); err != nil {
+				return err
+			}
 		}
 		vals = append(vals, v)
 	}
 	for _, f := range r.m.updateLookups {
-		v, err := encodeLookup(r.h.db(), f, rv.FieldByIndex(f.index))
+		v, err := encodeLookup(r.h.db(), cell, f, rv.FieldByIndex(f.index))
 		if err != nil {
 			return err
 		}
 		vals = append(vals, v)
 	}
 
+	if err := r.checkLimits(ctx, rv, tenant, r.m.updateFields, vals, true); err != nil {
+		return err
+	}
+	if err := r.checkUniques(ctx, e, tenant, &rewrite{}); err != nil {
+		return err
+	}
+	if r.m.opts.verified {
+		return r.updateSealed(ctx, rv, tenant, vals, oldVersion)
+	}
 	vals = append(vals, pk.String())
 	if r.m.tenanted() {
 		vals = append(vals, tenant.String())
@@ -391,13 +376,10 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if r.m.version != nil {
 		vals = append(vals, oldVersion)
 	}
-
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
-		return err
-	}
-	res, err := r.h.q().ExecContext(ctx, r.m.sqlc.update, vals...)
+	update, vals := r.h.db().scopeToHome(ctx, r.m, r.m.sqlc.update, vals)
+	res, err := r.h.q().ExecContext(ctx, update, vals...)
 	if err != nil {
-		return err
+		return constraintErr(err, ErrInvalidReference)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -406,14 +388,99 @@ func (r *repo[T]) Update(ctx context.Context, e *T) error {
 	if n == 0 {
 		// Existenz entscheidet: Versionskonflikt oder nicht gefunden.
 		if r.m.version != nil {
-			if _, gerr := r.get(ctx, pk, false); gerr == nil {
-				rv.FieldByIndex(r.m.version.index).SetInt(oldVersion) // zurückrollen
-				return ErrVersionConflict
+			if _, err := r.get(ctx, pk, false); err != nil {
+				return err
 			}
+			return ErrVersionConflict
 		}
 		return ErrNotFound
 	}
+	if r.m.version != nil {
+		setVersion(r.h, rv.FieldByIndex(r.m.version.index), oldVersion+1)
+	}
 	return nil
+}
+
+// setVersion trägt die neue Version ins Objekt ein; scheitert die Tx noch,
+// gilt wieder die alte — sonst meldete jeder weitere Versuch einen Konflikt.
+func setVersion(h Handle, fv reflect.Value, v int64) {
+	old := fv.Int()
+	fv.SetInt(v)
+	afterRollback(h, func() { fv.SetInt(old) })
+}
+
+// upsertRow führt einen Upsert-Schritt aus und meldet, ob er eine Zeile traf.
+// Version und Vorgabefelder übernimmt das Objekt aus der gespeicherten Zeile.
+func (r *repo[T]) upsertRow(ctx context.Context, h Handle, rv reflect.Value, query string, vals []any) (bool, error) {
+	if r.m.sqlc.returning == "" {
+		res, err := h.q().ExecContext(ctx, query, vals...)
+		if err != nil {
+			return false, constraintErr(err, ErrInvalidReference)
+		}
+		n, err := res.RowsAffected()
+		return n > 0, err
+	}
+	raws := make([]any, len(r.m.sqlc.returned))
+	ptrs := make([]any, len(raws))
+	for i := range raws {
+		ptrs[i] = &raws[i]
+	}
+	err := h.q().QueryRowContext(ctx, query+r.m.sqlc.returning, vals...).Scan(ptrs...)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, constraintErr(err, ErrInvalidReference)
+	}
+	return true, r.adopt(h, rv, raws)
+}
+
+// adopt trägt die von upsertRow gelesenen Werte ins Objekt ein.
+func (r *repo[T]) adopt(h Handle, rv reflect.Value, raws []any) error {
+	for i, f := range r.m.sqlc.returned {
+		target := rv.FieldByIndex(f.index)
+		if f.version {
+			v, _ := rawInt(raws[i])
+			setVersion(h, target, v)
+			continue
+		}
+		if err := decodeField(h.db(), f, cellRef{}, target, raws[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// blankOnInsert liefert die leeren Felder, die erst prepareWrite füllt.
+func (r *repo[T]) blankOnInsert(rv reflect.Value) []*field {
+	var blank []*field
+	for _, f := range r.m.sqlc.onInsert {
+		fv := rv.FieldByIndex(f.index)
+		if f.autoCreate && fv.Interface().(timeValue).IsZero() || !f.autoCreate && fv.IsZero() {
+			blank = append(blank, f)
+		}
+	}
+	return blank
+}
+
+// existingValues sind die Werte für eine schon vorhandene Zeile: ohne Vorgaben.
+func (r *repo[T]) existingValues(vals []any, blank []*field) ([]any, error) {
+	if len(blank) == 0 {
+		return vals, nil
+	}
+	out := slices.Clone(vals)
+	for _, f := range blank {
+		if f.autoCreate {
+			out[slices.Index(r.m.fields, f)] = "" // siehe emptyIsUnset
+			continue
+		}
+		v, err := encodeField(r.h.db(), f, cellRef{}, reflect.Zero(f.goType))
+		if err != nil {
+			return nil, err
+		}
+		out[slices.Index(r.m.fields, f)] = v
+	}
+	return out, nil
 }
 
 func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
@@ -421,190 +488,188 @@ func (r *repo[T]) Upsert(ctx context.Context, e *T) error {
 	if err != nil {
 		return err
 	}
+	return r.holdingLocks(ctx, reflect.ValueOf(e).Elem(), r.m.fields, func(r *repo[T]) error {
+		return r.upsert(ctx, e, tenant, geo)
+	})
+}
+
+func (r *repo[T]) upsert(ctx context.Context, e *T, tenant ID, geo string) (err error) {
+	rv := reflect.ValueOf(e).Elem()
+	blank, check := r.blankOnInsert(rv), r.checksKey(ctx, rv)
 	vals, err := r.prepareWrite(ctx, e, tenant, geo)
+	// Vorgaben behält nur eine angelegte Zeile: ein neuer Versuch muss die Felder wieder leer sehen.
+	undo := func() {
+		for _, f := range blank {
+			rv.FieldByIndex(f.index).SetZero()
+		}
+	}
+	afterRollback(r.h, undo)
+	defer func() {
+		if err != nil {
+			undo()
+		}
+	}()
 	if err != nil {
 		return err
 	}
-	if err := r.checkUniques(ctx, e, tenant); err != nil {
+	if err := r.checkLimits(ctx, rv, tenant, r.m.fields, vals, true); err != nil {
+		return err
+	}
+	if err := r.checkUniques(ctx, e, tenant, &rewrite{blank: blank}); err != nil {
+		return err
+	}
+	current, err := r.existingValues(vals, blank)
+	if err != nil {
 		return err
 	}
 	d := r.h.db()
-	if !d.geoEngine(r.m) || r.m.sqlc.upsertUpdate == "" {
-		_, err = r.h.q().ExecContext(ctx, r.m.sqlc.upsert, vals...)
-		return err
+	switch {
+	case r.m.opts.verified:
+		return r.upsertSealed(ctx, rv, tenant, vals, current, check)
+	case d.geoEngine(r.m) && r.m.sqlc.upsertUpdate != "":
+		return r.upsertMoved(ctx, rv, tenant, vals, current, check)
+	case d.geoEngine(r.m):
+		return r.upsertFixed(ctx, rv, tenant, vals, check)
 	}
-	// Geo-Modelle: erst UPDATE nach pk (findet den Datensatz in JEDER
-	// Region — ein ON CONFLICT träfe nur das Context-Geo und legte einen
-	// umgezogenen Datensatz doppelt an), bei 0 Zeilen INSERT.
-	upsert := func(h Handle) error {
-		rv := reflect.ValueOf(e).Elem()
-		uvals := make([]any, 0, len(r.m.updateFields)+2)
-		for _, f := range r.m.updateFields {
-			v, err := encodeField(d, f, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
+	return r.upsertNative(ctx, rv, vals, current)
+}
+
+func (r *repo[T]) upsertNative(ctx context.Context, rv reflect.Value, vals, current []any) error {
+	args := slices.Clip(vals)
+	for _, i := range r.m.sqlc.upsertArgs {
+		args = append(args, current[i])
+	}
+	upsert := func() error {
+		hit, err := r.upsertRow(ctx, r.h, rv, r.m.sqlc.upsert, args)
+		if err == nil && !hit {
+			return fmt.Errorf("%w: %s(%s)", ErrUniqueConflict, r.m.name, r.m.pk.name)
 		}
-		for _, f := range r.m.updateLookups {
-			v, err := encodeLookup(d, f, rv.FieldByIndex(f.index))
-			if err != nil {
-				return err
-			}
-			uvals = append(uvals, v)
-		}
-		uvals = append(uvals, rv.FieldByIndex(r.m.pk.index).Interface().(ID).String())
-		if r.m.tenanted() {
-			uvals = append(uvals, tenant.String())
-		}
-		res, err := h.q().ExecContext(ctx, r.m.sqlc.upsertUpdate, uvals...)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			return nil
-		}
-		_, err = h.q().ExecContext(ctx, r.m.sqlc.insert, vals...)
 		return err
 	}
 	if r.h.inTx() {
-		return upsert(r.h)
+		return upsert() // eine abgebrochene Tx wiederholt nur d.Tx als Ganzes
 	}
-	return d.Tx(ctx, func(tx Tx) error { return upsert(tx) })
+	return retryConflicts(ctx, upsert)
+}
+
+// upsertMoved: erst UPDATE nach pk, bei 0 Zeilen INSERT. Außerhalb des
+// Heimat-Kontexts findet das UPDATE den Datensatz in jeder Region, ein
+// ON CONFLICT träfe nur das Context-Geo.
+func (r *repo[T]) upsertMoved(ctx context.Context, rv reflect.Value, tenant ID, vals, current []any, check bool) error {
+	m := r.m
+	uvals := make([]any, 0, len(m.updateFields)+2)
+	for _, f := range m.updateFields {
+		if !f.version { // zählt die Datenbank
+			uvals = append(uvals, current[slices.Index(m.fields, f)])
+		}
+	}
+	for _, f := range m.updateLookups {
+		uvals = append(uvals, current[len(m.fields)+slices.Index(m.lookups, f)])
+	}
+	uvals = append(uvals, rv.FieldByIndex(m.pk.index).Interface().(ID).String())
+	if m.tenanted() {
+		uvals = append(uvals, tenant.String())
+	}
+	upd, uvals := r.h.db().scopeToHome(ctx, m, m.sqlc.upsertUpdate, uvals)
+	return inTransaction(ctx, r.h, func(h Handle) error {
+		if hit, err := r.upsertRow(ctx, h, rv, upd, uvals); err != nil || hit {
+			return err
+		}
+		bound := repo[T]{h: h, m: m}
+		if check {
+			if err := bound.keysFree(ctx, bound.keyOf(rv)); err != nil {
+				return err
+			}
+		}
+		if _, err := h.q().ExecContext(ctx, m.sqlc.insert, vals...); err != nil {
+			return constraintErr(err, ErrInvalidReference)
+		}
+		bound.startVersion(rv)
+		return nil
+	})
 }
 
 func (r *repo[T]) Delete(ctx context.Context, id ID) error {
-	tenant, err := r.tenantScope(ctx)
+	tenant, err := r.writeScope(ctx)
 	if err != nil {
 		return err
 	}
-	// restrict-Vorprüfung für sprechende Fehler (der FK würde es auch verhindern).
-	for _, by := range r.m.referencedBy {
-		for _, f := range by.fields {
-			if f.ref == r.m && f.refOn == odRestrict {
-				var one int
-				err := r.h.q().QueryRowContext(ctx, f.restrictSQL, id.String()).Scan(&one)
-				if err == nil {
-					return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, by.name, f.name)
-				}
-				if err != sql.ErrNoRows {
-					return err
-				}
-			}
-		}
+	d := r.h.db()
+	if !r.m.sealedRefs && !d.enforcesRefs(r.m) {
+		return r.deleteOne(ctx, r.h, id, tenant)
 	}
+	return allOrNothing(ctx, r.h, func(h Handle) error {
+		// Nur was der Aufruf wirklich löscht, darf Verweise verlieren. Die Sperre
+		// hält bis zum Ende neue Verweise fern.
+		where, args := d.pkScope(ctx, r.m, id.String(), tenant)
+		locked, err := d.lockRows(ctx, h, r.m, where, args)
+		if err != nil {
+			return err
+		}
+		if len(locked) == 0 {
+			return ErrNotFound
+		}
+		return r.deleteOne(ctx, h, id, tenant)
+	})
+}
+
+// deleteOne löscht eine Zeile samt den ondelete-Regeln, die ORM++ selbst durchsetzt.
+func (r *repo[T]) deleteOne(ctx context.Context, h Handle, id ID, tenant ID) error {
+	d := r.h.db()
 	args := []any{id.String()}
 	if r.m.tenanted() {
 		args = append(args, tenant.String())
 	}
-	d := r.h.db()
-	// Auf Geo-Modellen ist kein FK auf diese Tabelle darstellbar
-	// (partitioniertes Ziel) — setnull/cascade übernimmt die Engine.
-	// Wo ein nativer FK existiert (SQLite, kollabierte Backends), hat er
-	// die Kinder schon behandelt und die Emulation findet nichts mehr vor.
-	emulate := false
-	if d.geoEngine(r.m) {
-		for _, by := range r.m.referencedBy {
-			for _, f := range by.fields {
-				if f.ref == r.m && f.refOn != odRestrict {
-					emulate = true
-				}
-			}
-		}
+	deleteSQL, args := d.scopeToHome(ctx, r.m, r.m.sqlc.deleteByPK, args)
+	ids := []string{id.String()}
+	levels, err := d.beforeDelete(ctx, h, r.m, ids, tenant)
+	if err != nil {
+		return err
 	}
-	del := func(h Handle) error {
-		res, err := h.q().ExecContext(ctx, r.m.sqlc.deleteByPK, args...)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrNotFound
-		}
-		if emulate {
-			return d.emulateOnDelete(ctx, h, r.m, []string{id.String()})
-		}
-		return nil
+	res, err := h.q().ExecContext(ctx, deleteSQL, args...)
+	if err != nil {
+		return constraintErr(err, ErrReferenceInUse)
 	}
-	if emulate && !r.h.inTx() {
-		return d.Tx(ctx, func(tx Tx) error { return del(tx) })
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
 	}
-	return del(r.h)
+	return d.afterDelete(ctx, h, levels)
 }
 
-// emulateOnDelete zieht die ondelete-Semantik der Referenzen nach, die auf
-// partitionierten Zieltabellen kein natives Pendant haben: setnull leert
-// die Referenzspalte, cascade löscht rekursiv — mit restrict-Schutz auf
-// jeder Ebene, wie es der native FK täte.
-func (d *DB) emulateOnDelete(ctx context.Context, h Handle, m *model, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	ph := strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")
-	idArgs := make([]any, len(ids))
-	for i, id := range ids {
-		idArgs[i] = id
-	}
-	for _, by := range m.referencedBy {
-		for _, f := range by.fields {
-			if f.ref != m {
-				continue
+// idChunk begrenzt die Platzhalter je Anweisung (SQLite 32766, PG 65535).
+const idChunk = 500
+
+// inIDs liefert "IN (?, …)" samt Argumenten, in Stapeln von idChunk IDs.
+func inIDs(ids []string) iter.Seq2[string, []any] {
+	return func(yield func(string, []any) bool) {
+		for part := range slices.Chunk(ids, idChunk) {
+			args := make([]any, len(part))
+			for i, id := range part {
+				args[i] = id
 			}
-			switch f.refOn {
-			case odSetNull:
-				if _, err := h.q().ExecContext(ctx, fmt.Sprintf(
-					"UPDATE %q SET %q = NULL WHERE %q IN (%s)", by.table, f.column, f.column, ph), idArgs...); err != nil {
-					return err
-				}
-			case odCascade:
-				rows, err := h.q().QueryContext(ctx, fmt.Sprintf(
-					"SELECT %q FROM %q WHERE %q IN (%s)", by.pkColumn(), by.table, f.column, ph), idArgs...)
-				if err != nil {
-					return err
-				}
-				var children []string
-				for rows.Next() {
-					var c string
-					if err := rows.Scan(&c); err != nil {
-						rows.Close()
-						return err
-					}
-					children = append(children, c)
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return err
-				}
-				if len(children) == 0 {
-					continue
-				}
-				// restrict eine Ebene tiefer blockiert die Kaskade — wie nativ.
-				for _, gby := range by.referencedBy {
-					for _, gf := range gby.fields {
-						if gf.ref == by && gf.refOn == odRestrict {
-							for _, c := range children {
-								var one int
-								err := h.q().QueryRowContext(ctx, gf.restrictSQL, c).Scan(&one)
-								if err == nil {
-									return fmt.Errorf("%w: %s.%s", ErrReferenceInUse, gby.name, gf.name)
-								}
-								if err != sql.ErrNoRows {
-									return err
-								}
-							}
-						}
-					}
-				}
-				if err := d.emulateOnDelete(ctx, h, by, children); err != nil {
-					return err
-				}
-				if _, err := h.q().ExecContext(ctx, fmt.Sprintf(
-					"DELETE FROM %q WHERE %q IN (%s)", by.table, f.column, ph), idArgs...); err != nil {
-					return err
-				}
+			ph := strings.TrimSuffix(strings.Repeat("?, ", len(part)), ", ")
+			if !yield(" IN ("+ph+")", args) {
+				return
 			}
 		}
 	}
-	return nil
+}
+
+func queryStrings(ctx context.Context, q queryer, query string, args []any) ([]string, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 // SetGeo verlegt einen einzelnen Datensatz in eine andere Region
@@ -638,6 +703,9 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		if !ok {
 			return ErrNoTenant
 		}
+		if err := d.tenants.verify(ctx, t); err != nil {
+			return err
+		}
 		tenant = t
 	}
 	if !d.validGeo(home) {
@@ -664,16 +732,19 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		f.cond += ` AND "tenant_id" = ?`
 		f.args = append(f.args, tenant.String())
 	}
+	ef := geoFilter{cond: `"aggregate_id" = ?`, args: []any{id.String()}}
+	if r.m.tenanted() {
+		ef.cond += ` AND "tenant_id" = ?`
+		ef.args = append(ef.args, tenant.String())
+	}
+	if err := d.checkSetGeo(ctx, r.h.q(), r.m, f, ef, home); err != nil {
+		return err
+	}
 	// Beim Aggregat zuerst der Event-Log: er trägt die Heimatregion, an der
 	// das Geo-Pinning hängt. Der Filter greift dort auf aggregate_id.
 	// Ob das Aggregat existiert, entscheidet der Log — nicht das
 	// Read-Model, das der Projektion hinterherhinken darf.
 	if r.m.kind == kindEventSourced {
-		ef := geoFilter{cond: `"aggregate_id" = ?`, args: []any{id.String()}}
-		if r.m.tenanted() {
-			ef.cond += ` AND "tenant_id" = ?`
-			ef.args = append(ef.args, tenant.String())
-		}
 		var events int64
 		if err := r.h.q().QueryRowContext(ctx, fmt.Sprintf(
 			`SELECT (SELECT COUNT(*) FROM %q WHERE %s) + (SELECT COUNT(*) FROM %q WHERE %s)`,
@@ -684,22 +755,27 @@ func (r *repo[T]) SetGeo(ctx context.Context, id ID, home string, opts ...GeoOpt
 		if events == 0 {
 			return ErrNotFound
 		}
-		if err := d.moveEvents(ctx, r.h, esEventsTable(r.m), ef, home); err != nil {
+		if err := d.moveHistory(ctx, r.h, r.m, ef, home); err != nil {
 			return err
-		}
-		for _, t := range []string{esArchiveTable(r.m), esSnapsTable(r.m)} {
-			if err := moveGeoColumn(ctx, r.h, t, ef, home); err != nil {
-				return err
-			}
 		}
 	}
 
-	res, err := r.h.q().ExecContext(ctx, fmt.Sprintf("UPDATE %q SET %s WHERE %s",
-		r.m.table, strings.Join(sets, ", "), f.cond), append(args, f.args...)...)
-	if err != nil {
+	var updated int64
+	update := func(q queryer) error {
+		res, err := q.ExecContext(ctx, fmt.Sprintf("UPDATE %q SET %s WHERE %s",
+			r.m.table, strings.Join(sets, ", "), f.cond), append(args, f.args...)...)
+		if err == nil {
+			updated, err = res.RowsAffected()
+		}
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 && r.m.kind != kindEventSourced {
+	if r.m.kind == kindEventSourced {
+		return d.replaceAtTarget(ctx, r.h, r.m, r.m.table, []string{"id"}, f, home, update)
+	}
+	if err := update(r.h.q()); err != nil {
+		return err
+	}
+	if updated == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -747,15 +823,16 @@ func checkEnum(m *model, f *field, fv reflect.Value) error {
 		v = v.Elem()
 	}
 	s := v.String()
-	if s == "" && !f.required {
-		return nil
-	}
 	for _, allowed := range f.enum {
 		if s == allowed {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: %s.%s = %q (erlaubt: %s)", ErrInvalidValue, m.name, f.name, s, strings.Join(f.enum, "|"))
+	hint := ""
+	if s == "" {
+		hint = " — ohne Wert braucht es ein Zeiger-Feld mit nil oder default=…"
+	}
+	return fmt.Errorf("%w: %s.%s = %q (erlaubt: %s)%s", ErrInvalidValue, m.name, f.name, s, strings.Join(f.enum, "|"), hint)
 }
 
 func insertSQL(table string, cols []string) string {

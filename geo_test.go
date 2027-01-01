@@ -5,9 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Die Tests laufen unverändert auf allen drei Backends: SQLite kollabiert
@@ -67,7 +73,7 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		if _, ok := parts[geoDefaultRegion]; !ok || len(parts) != 1 {
 			t.Fatalf("vor der Topologie erwartet: nur die DEFAULT-Partition, ist: %v", parts)
 		}
-		if n, err := db.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 2 {
+		if n, err := db.countGeoRows(bg, db.q(), "ticket_events_geo_default", "local"); err != nil || n != 2 {
 			t.Fatalf("Zeilen in der DEFAULT-Partition = %d (%v)", n, err)
 		}
 	}
@@ -90,10 +96,10 @@ func TestGeoPartitionenWerdenNachgezogen(t *testing.T) {
 		}
 		// Die zwei Altzeilen tragen geo='local' und müssen aus der
 		// DEFAULT-Partition in die local-Partition umgezogen sein.
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_default", "local"); err != nil || n != 0 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_default", "local"); err != nil || n != 0 {
 			t.Fatalf("DEFAULT-Partition hält noch %d local-Zeilen (%v)", n, err)
 		}
-		if n, err := db2.countGeoRows(bg, "ticket_events_geo_local", "local"); err != nil || n != 2 {
+		if n, err := db2.countGeoRows(bg, db2.q(), "ticket_events_geo_local", "local"); err != nil || n != 2 {
 			t.Fatalf("local-Partition hält %d Zeilen, erwartet 2 (%v)", n, err)
 		}
 	}
@@ -155,7 +161,7 @@ func TestMoveTenant(t *testing.T) {
 	if err := Repo[Note](db).Insert(fremd, nFremd); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -265,7 +271,7 @@ func TestSetGeoAggregat(t *testing.T) {
 	if _, err := bleibt.Append(WithGeo(ctx, "eu-central"), TicketOpened{Title: "bleibt"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.processProjection(bg, db.reg.byName["Ticket"]); err != nil {
+	if err := db.newRegionWorker("").processProjection(bg, db.reg.byName["Ticket"]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,12 +441,41 @@ func TestRemoveRegion(t *testing.T) {
 			t.Fatalf("Partition der Region na besteht weiter: %v", parts)
 		}
 	}
+	db2.Close()
+
+	// Wieder deklariert ist die Region wieder aktiv.
+	db3, _ := geoTestDB(t, store, Region("eu-central"), Region("na"))
+	if err := db3.q().QueryRowContext(bg,
+		`SELECT status FROM ormpp_geo_regions WHERE name = ?`, "na").Scan(&status); err != nil || status != "active" {
+		t.Fatalf("Registerstatus nach erneuter Deklaration: %q, %v", status, err)
+	}
+}
+
+// placementRegions liest die Regionen samt Tablespace aus ORMPP_TEST_PLACEMENTS.
+func placementRegions(t *testing.T) []RegionDecl {
+	t.Helper()
+	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
+	if spec == "" {
+		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
+	}
+	var regionen []RegionDecl
+	for _, teil := range strings.Split(spec, ",") {
+		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
+		if !ok {
+			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
+		}
+		regionen = append(regionen, Region(r, Placement(ts)))
+	}
+	if len(regionen) < 2 {
+		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	}
+	return regionen
 }
 
 // TestGeoResidenzPhysisch ist der eigentliche Nachweis: er misst nicht den
 // Spaltenwert, sondern wo die Tablets liegen. Er braucht einen echten
 // Mehr-Knoten-Cluster mit mindestens zwei Platzierungen und zwei
-// vorbereitete Tablespaces:
+// vorbereitete Tablespaces; die DSN nennt möglichst alle Knoten:
 //
 //	ORMPP_TEST_BACKEND=yugabyte ORMPP_TEST_DSN=… \
 //	ORMPP_TEST_PLACEMENTS="eu-central=ts_eu_central,na=ts_na" go test -run TestGeoResidenzPhysisch
@@ -448,23 +483,10 @@ func TestRemoveRegion(t *testing.T) {
 // Aufbau des Clusters und der Tablespaces: docker-compose.geo.yml.
 func TestGeoResidenzPhysisch(t *testing.T) {
 	t.Parallel()
-	spec := os.Getenv("ORMPP_TEST_PLACEMENTS")
-	if spec == "" {
-		t.Skip("ORMPP_TEST_PLACEMENTS nicht gesetzt — braucht einen Cluster mit mehreren Platzierungen")
-	}
-	bg := context.Background()
-	var regionen []RegionDecl
+	regionen := placementRegions(t)
 	var namen []string
-	for _, teil := range strings.Split(spec, ",") {
-		r, ts, ok := strings.Cut(strings.TrimSpace(teil), "=")
-		if !ok {
-			t.Fatalf("ORMPP_TEST_PLACEMENTS: %q ist kein region=tablespace", teil)
-		}
-		regionen = append(regionen, Region(r, Placement(ts)))
-		namen = append(namen, r)
-	}
-	if len(regionen) < 2 {
-		t.Fatalf("mindestens zwei Platzierungen nötig, bekommen: %d", len(regionen))
+	for _, r := range regionen {
+		namen = append(namen, r.name)
 	}
 	db, ctx := geoTestDB(t, newTestStore(t), regionen...)
 	if !partitioniert(db) {
@@ -497,48 +519,87 @@ func TestGeoResidenzPhysisch(t *testing.T) {
 	}
 
 	// 2. Und der Tablespace hält die Tablets tatsächlich nur in seiner
-	// Platzierung. yb_local_tablets zeigt je Knoten die dort liegenden
-	// Tablets — die Partition einer Region darf nur auf deren Knoten
-	// auftauchen, die ungebundene DEFAULT-Partition dagegen überall.
-	rows, err := db.q().QueryContext(bg, `
-		SELECT t.table_name, count(*)
-		FROM yb_local_tablets t
-		WHERE t.table_name LIKE 'ticket_events_geo%' OR t.table_name LIKE 'note_geo%'
-		GROUP BY t.table_name ORDER BY t.table_name`)
-	if err != nil {
-		t.Skipf("yb_local_tablets nicht verfügbar (kein YugabyteDB?): %v", err)
-	}
-	defer rows.Close()
-	lokal := map[string]int{}
-	for rows.Next() {
-		var name string
-		var n int
-		if err := rows.Scan(&name, &n); err != nil {
-			t.Fatal(err)
-		}
-		lokal[name] = n
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	// Der Test verbindet sich mit EINEM Knoten. Genau eine der
-	// regionsgebundenen Partitionen je Tabelle darf hier liegen — läge
-	// jede hier, wäre das Placement wirkungslos.
+	// Platzierung: Jeder Knoten zeigt in yb_local_tablets nur die Partitionen
+	// der eigenen Region.
+	gefunden, knoten := lokalePartitionen(t, db)
 	for _, tbl := range []string{"ticket_events", "note"} {
-		var hier []string
 		for _, r := range regionen {
-			if lokal[geoPartName(tbl, r.name)] > 0 {
-				hier = append(hier, r.name)
+			part, soll := geoPartName(tbl, r.name), tablespaceRegion(t, db, r.placement)
+			for ist := range gefunden[part] {
+				if ist != soll {
+					t.Errorf("%s liegt auf einem Knoten in %s, erwartet %s", part, ist, soll)
+				}
+			}
+			if knoten[soll] > 0 && !gefunden[part][soll] {
+				t.Errorf("%s liegt auf keinem der %d Knoten in %s — nennt die DSN alle?", part, knoten[soll], soll)
 			}
 		}
-		if len(hier) == 0 {
-			t.Fatalf("%s: keine regionsgebundene Partition auf diesem Knoten: %v", tbl, lokal)
-		}
-		if len(hier) == len(regionen) {
-			t.Fatalf("%s: alle Regionspartitionen liegen auf demselben Knoten (%v) — das Placement wirkt nicht: %v", tbl, hier, lokal)
-		}
-		t.Logf("%s: auf diesem Knoten liegen die Partitionen der Regionen %v (von %v)", tbl, hier, namen)
 	}
+	t.Logf("Knoten je Region: %v, Partitionen: %v", knoten, gefunden)
+}
+
+// lokalePartitionen fragt jeden Knoten der DSN nach den Partitionen, die er im
+// Schema des Tests hält: Partition → Regionen der Knoten, dazu Knoten je Region.
+func lokalePartitionen(t *testing.T, db *DB) (gefunden map[string]map[string]bool, knoten map[string]int) {
+	t.Helper()
+	bg := context.Background()
+	var schema string
+	if err := db.q().QueryRowContext(bg, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgx.ParseConfig(os.Getenv("ORMPP_TEST_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adressen := map[string]uint16{cfg.Host: cfg.Port}
+	for _, f := range cfg.Fallbacks {
+		adressen[f.Host] = f.Port
+	}
+	gefunden, knoten = map[string]map[string]bool{}, map[string]int{}
+	for host, port := range adressen {
+		einer := cfg.Copy()
+		einer.Host, einer.Port = host, port
+		einer.Fallbacks = slices.DeleteFunc(einer.Fallbacks, func(f *pgconn.FallbackConfig) bool { return f.Host != host })
+		conn, err := pgx.ConnectConfig(bg, einer)
+		if err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+		var region string
+		var parts []string
+		// Der Katalog führt auch gelöschte Tablets (TOMBSTONED) und fremde Schemata;
+		// YugabyteDB 2024.2 kennt die Spalte state noch nicht.
+		err = conn.QueryRow(bg, `SELECT yb_server_region(), COALESCE(array_agg(DISTINCT table_name)
+				FILTER (WHERE namespace_name = current_database() AND ysql_schema_name = $1
+					AND COALESCE(to_jsonb(t)->>'state', 'TABLET_DATA_READY') = 'TABLET_DATA_READY'), '{}')
+			FROM yb_local_tablets t`, schema).Scan(&region, &parts)
+		_ = conn.Close(bg)
+		if err != nil {
+			t.Fatalf("yb_local_tablets auf %s: %v", host, err)
+		}
+		knoten[region]++
+		for _, p := range parts {
+			if gefunden[p] == nil {
+				gefunden[p] = map[string]bool{}
+			}
+			gefunden[p][region] = true
+		}
+	}
+	return gefunden, knoten
+}
+
+// tablespaceRegion liest die Region aus der Platzierung eines Tablespace.
+func tablespaceRegion(t *testing.T, db *DB, name string) string {
+	t.Helper()
+	var opt string
+	if err := db.q().QueryRowContext(context.Background(),
+		`SELECT array_to_string(spcoptions, ',') FROM pg_tablespace WHERE spcname = ?`, name).Scan(&opt); err != nil {
+		t.Fatalf("Tablespace %s: %v", name, err)
+	}
+	m := regexp.MustCompile(`"region"\s*:\s*"([^"]+)"`).FindStringSubmatch(opt)
+	if m == nil {
+		t.Fatalf("Tablespace %s nennt keine Region: %s", name, opt)
+	}
+	return m[1]
 }
 
 // --- Geo-Residenz als Kernfähigkeit: CRUD-Tabellen ---
@@ -611,15 +672,15 @@ func TestCRUDGeoPartitioniert(t *testing.T) {
 
 	if partitioniert(db) {
 		// Die Zeilen liegen physisch in den Partitionen ihrer Region.
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_eu-central", "eu-central"); err != nil || n != 1 {
 			t.Fatalf("eu-Partition: %d Zeilen (%v)", n, err)
 		}
-		if n, err := db.countGeoRows(bg, "geo_firma_geo_na", "na"); err != nil || n != 1 {
+		if n, err := db.countGeoRows(bg, db.q(), "geo_firma_geo_na", "na"); err != nil || n != 1 {
 			t.Fatalf("na-Partition: %d Zeilen (%v)", n, err)
 		}
 	}
 
-	// Unique gilt über ALLE Regionen — nicht nur pro Partition.
+	// Ohne Heimatregion (SingleTenant) prüft die Engine über alle Regionen.
 	if err := Repo[GeoFirma](db).Insert(na, &GeoFirma{Name: "ACME"}); !errors.Is(err, ErrUniqueConflict) {
 		t.Fatalf("Cross-Geo-Unique: %v", err)
 	}
@@ -736,7 +797,7 @@ func TestBestandsUmbau(t *testing.T) {
 	if _, err := tk.Append(ctx1, TicketOpened{Title: "Altbestand"}, NoteAdded{Note: "vor dem Umbau"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant); err != nil {
+	if err := db1.snapshotAggregate(bg, db1.reg.byName["Ticket"], tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
 	// Bestands-Form simulieren: Snapshots älterer Versionen hatten keine
@@ -813,7 +874,7 @@ func TestSnapshotResidiertBeimAggregat(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := db.reg.byName["Ticket"]
-	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant); err != nil {
+	if err := db.snapshotAggregate(bg, m, tk.ID().String(), SingleTenant, ""); err != nil {
 		t.Fatal(err)
 	}
 	var geo string
@@ -877,7 +938,7 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		TicketOpened{Title: "schon da"}, NoteAdded{Note: "belegt seq 1+2"}); err != nil {
 		t.Fatal(err)
 	}
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	vorher := len(gesehen)
 	mu.Unlock()
@@ -894,11 +955,668 @@ func TestUmzugVerliertKeineEreignisse(t *testing.T) {
 		t.Fatalf("MoveTenant: %v", err)
 	}
 
-	db.processOnce(bg)
+	db.newRegionWorker("").processOnce(bg)
 	mu.Lock()
 	defer mu.Unlock()
 	if len(gesehen) != 4 {
 		t.Fatalf("nach dem Umzug %d verschiedene Ereignisse zugestellt, erwartet 4 — "+
 			"umgezogene Ereignisse sind aus der Projektion gefallen", len(gesehen))
+	}
+}
+
+// Lieferung ist ein Aggregat, dessen Apply sich anhalten lässt: So kommt ein
+// Umzug genau zwischen Lesen und Schreiben eines Workers oder Appends.
+type Lieferung struct {
+	Aggregate
+
+	Stationen int
+}
+
+type StationErreicht struct{ Ort string }
+
+var lieferungBremse sync.Map // Aggregat-ID → func()
+
+func (l *Lieferung) Apply(Event) error {
+	if bremse, ok := lieferungBremse.LoadAndDelete(l.ID()); ok {
+		bremse.(func())()
+	}
+	l.Stationen++
+	return nil
+}
+
+// bremse hält das nächste Apply des Aggregats an, bis weiter gerufen wird.
+func bremse(id ID) (angehalten <-chan struct{}, weiter func()) {
+	da, los := make(chan struct{}), make(chan struct{})
+	lieferungBremse.Store(id, func() {
+		close(da)
+		<-los
+	})
+	return da, sync.OnceFunc(func() { close(los) })
+}
+
+// umzugsDB führt Ticket (mit Snapshots) und Lieferung in zwei Regionen.
+func umzugsDB(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(newTestStore(t)())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	Register[Ticket](db, EventSourced(), ticketEvents(), SnapshotEvery(2))
+	Register[Lieferung](db, EventSourced(), Events(E[StationErreicht]("lieferung.station")))
+	Topology(db, Region("eu-central"), Region("na"))
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	return db
+}
+
+func neuerTenant(t *testing.T, db *DB, name string) ID {
+	t.Helper()
+	info, err := db.Tenants().Create(context.Background(), TenantInfo{Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.ID
+}
+
+func inRegion(tenant ID, geo string) context.Context {
+	return WithGeo(WithTenant(context.Background(), tenant), geo)
+}
+
+// ticketMitNotiz legt ein Aggregat mit zwei Events an.
+func ticketMitNotiz(t *testing.T, db *DB, ctx context.Context) *Ticket {
+	t.Helper()
+	tk := New[Ticket](db)
+	if _, err := tk.Append(ctx, TicketOpened{Title: "zieht um"}, NoteAdded{Note: "Kiste 1"}); err != nil {
+		t.Fatal(err)
+	}
+	return tk
+}
+
+// verlegeEreignisse führt nur den ersten Schritt eines Umzugs aus: So steht
+// der Bestand da, wenn ein Umzug abbricht oder noch läuft.
+func verlegeEreignisse(t *testing.T, db *DB, tenant ID, to string) {
+	t.Helper()
+	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}
+	if err := db.moveEvents(context.Background(), db, db.reg.byName["Ticket"], f, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func projiziere(t *testing.T, db *DB, model string) {
+	t.Helper()
+	if err := db.newRegionWorker("").processProjection(context.Background(), db.reg.byName[model]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// zeilen liefert geo und aggregate_seq aller Zeilen, die eine Tabelle zu
+// einem Aggregat führt.
+func zeilen(t *testing.T, db *DB, table, column string, id ID) []string {
+	t.Helper()
+	rows, err := db.q().QueryContext(context.Background(), fmt.Sprintf(
+		`SELECT geo, aggregate_seq FROM %q WHERE %q = ? ORDER BY geo, aggregate_seq`, table, column), id.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var geo string
+		var seq int64
+		if err := rows.Scan(&geo, &seq); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%s/%d", geo, seq))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func erwarteZeilen(t *testing.T, db *DB, table, column string, id ID, erwartet ...string) {
+	t.Helper()
+	if ist := zeilen(t, db, table, column, id); !slices.Equal(ist, erwartet) {
+		t.Errorf("%s: %v, erwartet %v", table, ist, erwartet)
+	}
+}
+
+// TestUmzugNebenProjektionImZiel: Sobald Events am Ziel liegen, projiziert
+// der Worker dort, und Append schreibt dort. Der Umzug trifft dann beim
+// Read-Model auf eine vorhandene Zeile; übrig bleibt die neuere.
+func TestUmzugNebenProjektionImZiel(t *testing.T) {
+	t.Parallel()
+	staende := []struct {
+		name    string
+		version int64
+		vorher  func(t *testing.T, db *DB, tenant ID, tk *Ticket)
+	}{
+		{"Ziel gleich alt", 2, func(t *testing.T, db *DB, tenant ID, _ *Ticket) {
+			verlegeEreignisse(t, db, tenant, "na")
+			projiziere(t, db, "Ticket")
+		}},
+		{"Ziel älter", 2, func(t *testing.T, db *DB, _ ID, tk *Ticket) {
+			// Nur das erste Event ist schon drüben.
+			if _, err := db.q().ExecContext(context.Background(),
+				`UPDATE ticket_events SET geo = 'na' WHERE aggregate_id = ? AND aggregate_seq = 1`, tk.ID().String()); err != nil {
+				t.Fatal(err)
+			}
+			projiziere(t, db, "Ticket")
+		}},
+		{"Ziel neuer", 3, func(t *testing.T, db *DB, tenant ID, tk *Ticket) {
+			verlegeEreignisse(t, db, tenant, "na")
+			if _, err := tk.Append(inRegion(tenant, "eu-central"), NoteAdded{Note: "schon drüben"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	wege := []struct {
+		name  string
+		umzug func(db *DB, tenant ID, tk *Ticket) error
+	}{
+		{"MoveTenant", func(db *DB, tenant ID, _ *Ticket) error {
+			return db.MoveTenant(context.Background(), tenant, "na")
+		}},
+		{"SetGeo", func(db *DB, tenant ID, tk *Ticket) error {
+			return Repo[Ticket](db).SetGeo(WithTenant(context.Background(), tenant), tk.ID(), "na")
+		}},
+	}
+	for _, stand := range staende {
+		for _, weg := range wege {
+			t.Run(stand.name+"/"+weg.name, func(t *testing.T) {
+				t.Parallel()
+				db := umzugsDB(t)
+				tenant := neuerTenant(t, db, "Zieht")
+				tk := ticketMitNotiz(t, db, inRegion(tenant, "eu-central"))
+				stand.vorher(t, db, tenant, tk)
+
+				if err := weg.umzug(db, tenant, tk); err != nil {
+					t.Fatalf("Umzug: %v", err)
+				}
+
+				erwarteZeilen(t, db, "ticket", "id", tk.ID(), fmt.Sprintf("na/%d", stand.version))
+				geladen, err := Load[Ticket](inRegion(tenant, "na"), db, tk.ID())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if geladen.Version() != stand.version || len(geladen.Notes) != int(stand.version)-1 {
+					t.Errorf("Aggregat nach Umzug: Version %d, Notizen %v", geladen.Version(), geladen.Notes)
+				}
+			})
+		}
+	}
+}
+
+// TestUmzugNebenSnapshotImZiel: Auch Snapshots entstehen am Ziel, bevor der
+// Umzug die alten verlegt.
+func TestUmzugNebenSnapshotImZiel(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	tenant := neuerTenant(t, db, "Zieht")
+	tk := ticketMitNotiz(t, db, inRegion(tenant, "eu-central"))
+	m := db.reg.byName["Ticket"]
+	if err := db.maybeSnapshot(bg, m, "eu-central"); err != nil {
+		t.Fatal(err)
+	}
+	verlegeEreignisse(t, db, tenant, "na")
+	if err := db.maybeSnapshot(bg, m, "na"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.MoveTenant(bg, tenant, "na"); err != nil {
+		t.Fatalf("MoveTenant: %v", err)
+	}
+	erwarteZeilen(t, db, "ticket_snapshots", "aggregate_id", tk.ID(), "na/2")
+}
+
+// TestUmzugWartetAufZeileAmZiel: Die Zeile am Ziel entsteht in einer noch
+// offenen Transaktion — das Aufräumen sieht sie nicht, das Verlegen trifft sie.
+func TestUmzugWartetAufZeileAmZiel(t *testing.T) {
+	t.Parallel()
+	db := umzugsDB(t)
+	if !partitioniert(db) {
+		t.Skip("braucht Partitionen: nur dort kann es zwei Zeilen je Aggregat geben")
+	}
+	tenant := neuerTenant(t, db, "Zieht")
+	tk := ticketMitNotiz(t, db, inRegion(tenant, "eu-central"))
+	verlegeEreignisse(t, db, tenant, "na")
+
+	worker, err := db.sql.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = worker.Rollback() }()
+	if _, err := worker.Exec(`INSERT INTO ticket (id, title, status, notes, tenant_id, geo, aggregate_seq)
+		SELECT id, title, status, notes, tenant_id, 'na', 1 FROM ticket WHERE id = $1`, tk.ID().String()); err != nil {
+		t.Fatal(err)
+	}
+	fertig := make(chan error, 1)
+	go func() { fertig <- db.MoveTenant(context.Background(), tenant, "na") }()
+	time.Sleep(500 * time.Millisecond)
+	if err := worker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-fertig; err != nil {
+		t.Fatalf("MoveTenant: %v", err)
+	}
+	erwarteZeilen(t, db, "ticket", "id", tk.ID(), "na/2")
+}
+
+// TestUmzugZwischenLesenUndSchreiben: Worker und Append haben ihre Region
+// schon bestimmt, wenn der Umzug durchläuft. Keiner darf danach in die alte
+// Region schreiben.
+func TestUmzugZwischenLesenUndSchreiben(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	schreiber := []struct {
+		name     string
+		version  int
+		schreibe func(db *DB, ctx context.Context, l *Lieferung) error
+	}{
+		{"Worker", 1, func(db *DB, _ context.Context, l *Lieferung) error {
+			// Aktuelle Zeilen faltet der Worker nicht: erst veralten lassen.
+			if _, err := db.q().ExecContext(bg,
+				`UPDATE lieferung SET aggregate_seq = 0 WHERE id = ?`, l.ID().String()); err != nil {
+				return err
+			}
+			return db.newRegionWorker("").processProjection(bg, db.reg.byName["Lieferung"])
+		}},
+		{"Append", 2, func(_ *DB, ctx context.Context, l *Lieferung) error {
+			_, err := l.Append(ctx, StationErreicht{Ort: "Hafen"})
+			return err
+		}},
+	}
+	for _, s := range schreiber {
+		t.Run(s.name, func(t *testing.T) {
+			t.Parallel()
+			db := umzugsDB(t)
+			if !partitioniert(db) {
+				t.Skip("braucht Partitionen: SQLite hat nur einen Schreiber")
+			}
+			tenant := neuerTenant(t, db, "Zieht")
+			eu := inRegion(tenant, "eu-central")
+			l := New[Lieferung](db)
+			if _, err := l.Append(eu, StationErreicht{Ort: "Lager"}); err != nil {
+				t.Fatal(err)
+			}
+
+			angehalten, weiter := bremse(l.ID())
+			defer weiter()
+			fertig := make(chan error, 1)
+			go func() { fertig <- s.schreibe(db, eu, l) }()
+			<-angehalten
+			if err := db.MoveTenant(bg, tenant, "na"); err != nil {
+				t.Fatalf("MoveTenant: %v", err)
+			}
+			weiter()
+			if err := <-fertig; err != nil {
+				t.Fatalf("%s: %v", s.name, err)
+			}
+
+			var alt int
+			if err := db.q().QueryRowContext(bg, `SELECT COUNT(*) FROM lieferung_events WHERE geo = 'eu-central'`).Scan(&alt); err != nil {
+				t.Fatal(err)
+			}
+			if alt != 0 {
+				t.Errorf("%d Events in der alten Region", alt)
+			}
+			erwarteZeilen(t, db, "lieferung", "id", l.ID(), fmt.Sprintf("na/%d", s.version))
+		})
+	}
+}
+
+// TestUmzugSenktLesezeiger: Zieht der Mandant mit den jüngsten Events weg,
+// vergibt die alte Region deren Nummern neu. Ein Lesezeiger darüber
+// übersprünge die nächsten Events der Bleibenden.
+func TestUmzugSenktLesezeiger(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	wege := []struct {
+		name  string
+		umzug func(db *DB, tenant ID, tk *Ticket) error
+	}{
+		{"MoveTenant", func(db *DB, tenant ID, _ *Ticket) error { return db.MoveTenant(bg, tenant, "na") }},
+		{"SetGeo", func(db *DB, tenant ID, tk *Ticket) error {
+			return Repo[Ticket](db).SetGeo(WithTenant(bg, tenant), tk.ID(), "na")
+		}},
+	}
+	for _, weg := range wege {
+		t.Run(weg.name, func(t *testing.T) {
+			t.Parallel()
+			db := umzugsDB(t)
+			var gesehen sync.Map
+			OnEvent[Ticket](db, "ticket.*", func(_ context.Context, ce CloudEvent, _ Tx) error {
+				gesehen.Store(ce.Subject, true)
+				return nil
+			}, Named("zeiger-view"))
+			bleibt := inRegion(neuerTenant(t, db, "Bleibt"), "eu-central")
+			zieht := neuerTenant(t, db, "Zieht")
+			ticketMitNotiz(t, db, bleibt)
+			tk := ticketMitNotiz(t, db, inRegion(zieht, "eu-central"))
+			db.newRegionWorker("").processOnce(bg)
+
+			if err := weg.umzug(db, zieht, tk); err != nil {
+				t.Fatalf("Umzug: %v", err)
+			}
+			neu := ticketMitNotiz(t, db, bleibt)
+			db.newRegionWorker("").processOnce(bg)
+
+			if _, ok := gesehen.Load(neu.ID().String()); !ok {
+				t.Error("der Reaktor hat das neue Aggregat der alten Region übersprungen")
+			}
+		})
+	}
+}
+
+// bestand ist ein Aggregat, das während der Umzüge weiter beschrieben wird.
+type bestand struct {
+	tenant ID
+	id     ID
+	table  string
+	events int64
+}
+
+// anhaengenInTx lädt und schreibt in einer eigenen Transaktion. Die Region
+// des Aggregats kennt der Aufrufer während eines Umzugs nicht.
+func anhaengenInTx(db *DB, tenant, id ID) error {
+	return db.Tx(context.Background(), func(tx Tx) error {
+		for _, geo := range []string{"eu-central", "na"} {
+			ctx := inRegion(tenant, geo)
+			tk, err := Load[Ticket](ctx, tx, id)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			_, err = tk.Append(ctx, NoteAdded{Note: "in Tx"})
+			return err
+		}
+		return ErrNotFound
+	})
+}
+
+// appender liefert für ein neues Aggregat eine Funktion, die je Aufruf ein
+// Event anhängt.
+func appender(t *testing.T, db *DB, tenant ID, nr int) (*bestand, func() error) {
+	t.Helper()
+	ctx := inRegion(tenant, "eu-central")
+	if nr%3 == 0 {
+		l := New[Lieferung](db)
+		if _, err := l.Append(ctx, StationErreicht{Ort: "Lager"}); err != nil {
+			t.Fatal(err)
+		}
+		return &bestand{tenant, l.ID(), "lieferung", 1}, func() error {
+			_, err := l.Append(ctx, StationErreicht{Ort: "Hafen"})
+			return err
+		}
+	}
+	tk := ticketMitNotiz(t, db, ctx)
+	b := &bestand{tenant, tk.ID(), "ticket", 2}
+	if nr%3 == 1 {
+		return b, func() error { return anhaengenInTx(db, tenant, tk.ID()) }
+	}
+	return b, func() error {
+		_, err := tk.Append(ctx, NoteAdded{Note: "direkt"})
+		return err
+	}
+}
+
+// TestUmzugNebenWorkernUndAppends: Mandanten ziehen mehrfach gegenläufig um,
+// während Worker laufen und weiter geschrieben wird.
+func TestUmzugNebenWorkernUndAppends(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	db.aggregateTimeout = time.Minute // hier geht es um Umzüge, nicht um das Tempo des Rechners
+	var gesehen sync.Map
+	merke := func(_ context.Context, ce CloudEvent, _ Tx) error {
+		gesehen.Store(ce.ID, true)
+		return nil
+	}
+	OnEvent[Ticket](db, "ticket.*", merke, Named("ticket-view"))
+	OnEvent[Lieferung](db, "lieferung.*", merke, Named("lieferung-view"))
+	zieht, gegen, bleibt := neuerTenant(t, db, "Zieht"), neuerTenant(t, db, "Gegen"), neuerTenant(t, db, "Bleibt")
+
+	var bestaende []*bestand
+	var schreiber []func() error
+	for _, tenant := range []ID{zieht, gegen, bleibt} {
+		for nr := range 3 {
+			b, schreibe := appender(t, db, tenant, nr)
+			bestaende, schreiber = append(bestaende, b), append(schreiber, schreibe)
+		}
+	}
+	if err := db.StartWorkers(bg); err != nil {
+		t.Fatal(err)
+	}
+
+	stopp := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, schreibe := range schreiber {
+		b := bestaende[i]
+		wg.Go(func() {
+			for {
+				select {
+				case <-stopp:
+					return
+				default:
+				}
+				switch err := schreibe(); {
+				case err == nil:
+					b.events++
+				case errors.Is(err, ErrVersionConflict), errors.Is(err, ErrNotFound):
+					// In der eigenen Tx zwischen Laden und Schreiben umgezogen.
+				default:
+					t.Errorf("Append: %v", err)
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+	// Snapshots und Archiv ohne die Drossel der Worker.
+	wg.Go(func() {
+		for {
+			for _, region := range []string{"eu-central", "na"} {
+				select {
+				case <-stopp:
+					return
+				default:
+				}
+				m := db.reg.byName["Ticket"]
+				if err := errors.Join(db.maybeSnapshot(bg, m, region), db.maybeArchive(bg, m, region)); err != nil && !isRetryable(err) {
+					t.Errorf("Snapshot/Archiv: %v", err)
+					return
+				}
+			}
+		}
+	})
+
+	ziele := []string{"na", "eu-central", "na", "eu-central", "na"}
+	var andersherum string
+	for i, ziel := range ziele {
+		andersherum = []string{"eu-central", "na"}[i%2]
+		time.Sleep(200 * time.Millisecond)
+		var umzuege sync.WaitGroup
+		for tenant, nach := range map[ID]string{zieht: ziel, gegen: andersherum} {
+			umzuege.Go(func() {
+				if err := db.MoveTenant(bg, tenant, nach); err != nil {
+					t.Errorf("MoveTenant nach %s: %v", nach, err)
+				}
+			})
+		}
+		umzuege.Wait()
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(stopp)
+	wg.Wait()
+
+	regionen := map[ID]string{zieht: ziele[len(ziele)-1], gegen: andersherum, bleibt: "eu-central"}
+	for _, b := range bestaende {
+		geo := regionen[b.tenant]
+		erwarteZeilen(t, db, b.table, "id", b.id, fmt.Sprintf("%s/%d", geo, b.events))
+		for _, table := range []string{b.table + "_events", b.table + "_events_archive", b.table + "_snapshots"} {
+			for _, z := range zeilen(t, db, table, "aggregate_id", b.id) {
+				if !strings.HasPrefix(z, geo+"/") {
+					t.Errorf("%s: Zeile %s außerhalb von %s", table, z, geo)
+				}
+			}
+		}
+		var events, verschieden int64
+		if err := db.q().QueryRowContext(bg, fmt.Sprintf(`SELECT COUNT(*), COUNT(DISTINCT aggregate_seq) FROM
+			(SELECT aggregate_seq FROM %[1]s_events WHERE aggregate_id = ?
+			 UNION ALL SELECT aggregate_seq FROM %[1]s_events_archive WHERE aggregate_id = ?) e`, b.table),
+			b.id.String(), b.id.String()).Scan(&events, &verschieden); err != nil {
+			t.Fatal(err)
+		}
+		if events != b.events || verschieden != b.events {
+			t.Errorf("%s: %d Events, %d verschiedene, erwartet %d", b.table, events, verschieden, b.events)
+		}
+	}
+	erwarteZugestellt(t, db, &gesehen)
+}
+
+// erwarteZugestellt wartet, bis die Reaktoren jedes Event der Logs kennen.
+func erwarteZugestellt(t *testing.T, db *DB, gesehen *sync.Map) {
+	t.Helper()
+	ids, err := queryStrings(context.Background(), db.q(),
+		`SELECT event_id FROM ticket_events UNION ALL SELECT event_id FROM lieferung_events`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Die Frist gilt je Fortschritt: Unter Last braucht das Zustellen länger.
+	fehlten, frist := len(ids)+1, time.Time{}
+	for {
+		fehlen := 0
+		for _, id := range ids {
+			if _, ok := gesehen.Load(id); !ok {
+				fehlen++
+			}
+		}
+		if fehlen == 0 {
+			return
+		}
+		if fehlen < fehlten {
+			fehlten, frist = fehlen, time.Now().Add(45*time.Second)
+		}
+		if time.Now().After(frist) {
+			t.Errorf("%d von %d Events nie zugestellt", fehlen, len(ids))
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestUmzugWaehrendDesErstenStapels: Ein Reaktor, der in der Region noch nie
+// etwas verarbeitet hat, führt dort noch keinen Lesezeiger. Auch er darf
+// seinen Stand nach dem Umzug nicht über das Ende des Logs setzen.
+func TestUmzugWaehrendDesErstenStapels(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	if !partitioniert(db) {
+		t.Skip("braucht Partitionen: SQLite hat nur einen Schreiber")
+	}
+	var gesehen sync.Map
+	angehalten, los := make(chan struct{}), make(chan struct{})
+	halt := sync.OnceFunc(func() {
+		close(angehalten)
+		<-los
+	})
+	OnEvent[Ticket](db, "ticket.*", func(_ context.Context, ce CloudEvent, _ Tx) error {
+		halt()
+		gesehen.Store(ce.ID, true)
+		return nil
+	}, Named("erster-stapel"))
+	zieht := neuerTenant(t, db, "Zieht")
+	bleibt := inRegion(neuerTenant(t, db, "Bleibt"), "eu-central")
+	ticketMitNotiz(t, db, inRegion(zieht, "eu-central"))
+
+	fertig := make(chan struct{})
+	go func() {
+		defer close(fertig)
+		db.newRegionWorker("").processOnce(bg)
+	}()
+	<-angehalten
+	if err := db.MoveTenant(bg, zieht, "na"); err != nil {
+		t.Errorf("MoveTenant: %v", err)
+	}
+	close(los)
+	<-fertig
+
+	neu := ticketMitNotiz(t, db, bleibt)
+	db.newRegionWorker("").processOnce(bg)
+	var erstes string
+	if err := db.q().QueryRowContext(bg,
+		`SELECT event_id FROM ticket_events WHERE aggregate_id = ? AND aggregate_seq = 1`, neu.ID().String()).Scan(&erstes); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gesehen.Load(erstes); !ok {
+		t.Error("der Reaktor hat das erste neue Event der alten Region übersprungen")
+	}
+}
+
+// TestUmzugNummeriertDasArchivNeu: Reaktoren lesen Hot-Log und Archiv
+// gemeinsam. Behielten archivierte Events ihre alte seq, spränge der
+// Lesezeiger der Zielregion über die Events mit kleinerer Nummer.
+func TestUmzugNummeriertDasArchivNeu(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := umzugsDB(t)
+	var gesehen sync.Map
+	OnEvent[Ticket](db, "ticket.*", func(_ context.Context, ce CloudEvent, _ Tx) error {
+		gesehen.Store(ce.ID, true)
+		return nil
+	}, Named("archiv-view"))
+	m := db.reg.byName["Ticket"]
+	bleibt := inRegion(neuerTenant(t, db, "Bleibt"), "eu-central")
+	zieht := neuerTenant(t, db, "Zieht")
+	// Die Events des Ziehenden bekommen in der alten Region hohe Nummern.
+	for range 3 {
+		ticketMitNotiz(t, db, bleibt)
+	}
+	tk := ticketMitNotiz(t, db, inRegion(zieht, "eu-central"))
+	for range 2 { // zwei Snapshots, danach wandert der Anfang ins Archiv
+		if err := db.maybeSnapshot(bg, m, "eu-central"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tk.Append(inRegion(zieht, "eu-central"), NoteAdded{Note: "n"}, NoteAdded{Note: "m"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projiziere(t, db, "Ticket")
+	if err := errors.Join(db.maybeSnapshot(bg, m, "eu-central"), db.maybeArchive(bg, m, "eu-central")); err != nil {
+		t.Fatal(err)
+	}
+	if len(zeilen(t, db, "ticket_events_archive", "aggregate_id", tk.ID())) == 0 {
+		t.Fatal("Vorlauf: nichts archiviert")
+	}
+
+	if err := db.MoveTenant(bg, zieht, "na"); err != nil {
+		t.Fatalf("MoveTenant: %v", err)
+	}
+	db.newRegionWorker("").processOnce(bg) // der Reaktor liest die neue Region
+	if _, err := tk.Append(inRegion(zieht, "na"), NoteAdded{Note: "in na"}); err != nil {
+		t.Fatal(err)
+	}
+	db.newRegionWorker("").processOnce(bg)
+
+	ids, err := queryStrings(bg, db.q(), `SELECT event_id FROM ticket_events WHERE aggregate_id = ?
+		UNION ALL SELECT event_id FROM ticket_events_archive WHERE aggregate_id = ?`,
+		[]any{tk.ID().String(), tk.ID().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 7 {
+		t.Fatalf("%d Events, erwartet 7", len(ids))
+	}
+	for _, id := range ids {
+		if _, ok := gesehen.Load(id); !ok {
+			t.Errorf("Event %s nie zugestellt", id)
+		}
 	}
 }

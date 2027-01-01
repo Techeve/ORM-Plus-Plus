@@ -60,11 +60,38 @@ pos, err = zone.Append(ctx, RecordAdded{Record: rec})
 
 `Append` hängt Events **atomar** an und erwartet implizit die geladene
 Aggregat-Version — kam jemand dazwischen: `ErrVersionConflict` (dann
-`Refresh` + erneut). Die Read-Model-Zeile schreibt `Append` **in derselben
+`Refresh` + erneut). Das gilt auch, wenn das Log inzwischen kürzer, leer oder
+ersetzt ist. Die Read-Model-Zeile schreibt `Append` **in derselben
 Transaktion** mit: ab dem Commit sieht jede `Query` auf jedem Knoten den
 neuen Stand, ohne auf einen Worker zu warten. Jedes `Append` löst danach
 die Trigger-Kette aus: eingebaute Projektion (zieht nach, nur vorwärts) →
 `OnEvent`-Reaktoren → `Watch`-Streams.
+
+- Ein vergebener `unique`-Wert ist `ErrUniqueConflict`.
+- `Apply` bekommt beim Schreiben den gespeicherten Payload, also dasselbe wie
+  beim Lesen: Felder mit `json:"-"` und nicht exportierte Felder sind leer.
+- Setzt oder ändert ein `Append` ein `ref`-Feld, muss das Ziel im selben Tenant
+  existieren (`ErrInvalidReference`). `ondelete` wirkt auf solche Felder nur im
+  Read-Model, das Event-Log bleibt unverändert.
+- `required` gilt beim ersten `Append` und wenn ein `Append` das Feld leert,
+  `enum` für geänderte Werte. Werte aus alten Events bleiben, wie sie sind.
+- Scheitert ein `Append` in einer `Tx`, bleibt von ihm nichts zurück und die
+  `Tx` bleibt nutzbar.
+
+## Viele Schreiber
+
+Appends verschiedener Aggregate dürfen gleichzeitig laufen. Auf PostgreSQL und
+YugabyteDB schreibt ORM++ alle, die während einer laufenden Transaktion
+eintreffen, gemeinsam in der nächsten; ein einzelner wartet nicht. Das gilt je
+App-Instanz und Region. Muss die gemeinsame Transaktion länger als eine Sekunde
+auf eine Sperre warten, schreibt ORM++ den betroffenen Append allein; er wartet
+dann, solange der Kontext es erlaubt. Appends innerhalb einer eigenen `Tx` schreiben einzeln
+und halten die Region bis zu deren Ende besetzt, also gehören dort keine langen
+Arbeiten hinein.
+
+Läuft der Kontext ab, während der Append schon unterwegs ist, kann er trotzdem
+im Log landen, wie bei einem Verbindungsabbruch. Das Objekt lädt sich vor dem
+nächsten `Append` von selbst neu.
 
 ## Lesen: Zustand, Historie, Zeitreisen
 
@@ -77,6 +104,7 @@ zone, err = orm.Load[DNSZone](ctx, db, zoneID, orm.WaitFor(pos, 2*time.Second))
 
 old, err := zone.AtVersion(ctx, 42)   // Zustand nach Event 42
 old, err  = zone.AtTime(ctx, ts)      // Zustand zu einem Zeitpunkt
+                                      // AtVersion unter 1 ⇒ ErrNotFound
 
 for ev, err := range zone.History(ctx) {  // Event-Strom (Audit) als CloudEvents
 	fmt.Println(ev.Sequence, ev.Type, ev.Time, ev.Data)
@@ -87,7 +115,18 @@ for ev, err := range zone.History(ctx) {  // Event-Strom (Audit) als CloudEvents
 
 **`OnEvent` — der verlässliche Pfad.** Persistent, at-least-once,
 checkpointed, lease-koordiniert, rebuildfähig — für abgeleitete Read-Views,
-Such-Indizes, Benachrichtigungs-Fanout. Handler müssen **idempotent** sein.
+Such-Indizes, Benachrichtigungs-Fanout. Handler müssen **idempotent** sein und
+gleichzeitige Aufrufe vertragen: Mit mehreren Regionen stellt jede ihre Events für
+sich zu, der Reihe nach nur innerhalb der Region. Ein ungültiges Muster lässt
+`StartWorkers` scheitern. Eine Panik im Handler wird zum Fehler, der Checkpoint
+bleibt stehen. Passende Reaktoren bekommen auch Ereignistypen, die diese Instanz
+nicht deklariert.
+
+Ein Reaktor bekommt mehrere Events in einer Transaktion, jedes mit eigenem
+Sicherungspunkt. Scheitert eines, bleiben die davor zugestellt, und der
+Checkpoint bleibt vor ihm stehen. Handler lesen und schreiben deshalb über das
+übergebene `tx`: Sonst sehen sie nicht, was frühere Events derselben Gruppe
+geschrieben haben.
 
 ```go
 orm.OnEvent[DNSZone](db, "zone.*",
@@ -98,7 +137,14 @@ orm.OnEvent[DNSZone](db, "zone.*",
 ```
 
 **`Watch` — der schnelle Pfad.** Flüchtige Live-Benachrichtigung an
-verbundene Clients (SSE/WebSocket).
+verbundene Clients (SSE/WebSocket). Tenant und Heimatregion filtert `Watch` vor
+dem Puffer; liest ein Empfänger zu langsam, verliert er Events.
+
+## Rebuild
+
+`orm.RebuildProjection[DNSZone](ctx, db)` baut das Read-Model neu auf, etwa nach
+einer Änderung an `Apply`. Ein Aggregat, das sich nicht falten lässt, hält die
+übrigen nicht auf; der Aufruf liefert die Fehler gesammelt.
 
 ## Upcaster (Event-Schema-Versionen)
 
@@ -113,7 +159,24 @@ orm.Upcast(db, "zone.record_added", 1,
 )
 ```
 
+Ein Upcaster hängt nur am Ereignisnamen. Dieselbe Version zweimal registriert
+lehnt `Migrate` ab: Namen mit Upcastern müssen über alle Models eindeutig sein.
+
 ## Snapshots
 
 Snapshots entstehen automatisch nach der Model-Politik (`SnapshotEvery`),
 asynchron, nie im Schreibpfad. `Load` faltet Snapshot + Restevents transparent.
+Fehlt dabei ein Event auch im Archiv, liefert `Load` einen Fehler statt eines
+gekürzten Stands.
+
+Felder des Models mit `json:"-"` bleiben in Snapshot und Export erhalten; mit
+eigenem `SnapshotMarshal` ist die App dafür zuständig. Ginge im
+Standard-Snapshot Zustand verloren (nicht exportierte Felder oder `json:"-"` in
+verschachtelten Typen), legt ORM++ für dieses Model keine Snapshots an und
+warnt einmal mit den Feldnamen. Es lädt dann aus Log und Archiv.
+`SnapshotMarshal` und `SnapshotUnmarshal` heben das auf.
+
+Ein Worker-Lauf nimmt höchstens 200 Aggregate und setzt beim nächsten fort. Jedes
+Aggregat hat für Projektion, Snapshot und Archiv 10 s. Reicht das nicht oder
+scheitert es, wird es übersprungen, im Log gemeldet und in wachsenden Abständen
+bis zu einer Stunde erneut versucht. Die übrigen laufen weiter.

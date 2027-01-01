@@ -24,6 +24,7 @@ Die folgenden Quelldokumente bleiben als knappe Referenz erhalten und speisen di
 - **[doc/ROADMAP.md](doc/ROADMAP.md)** — Architektur-Entscheidungen, physisches Schema und Phasenplan.
 - **[examples/demo](examples/demo)** — die durchkommentierte Beispielanwendung: `go run ./examples/demo` zeigt jede Fähigkeit einmal (CRUD, Event Sourcing, Tenants, Geo, Verschlüsselung, Migration mit Dual-Write, Upcaster, DSGVO, Observability).
 - **[examples/bench](examples/bench)** — der Performance-Benchmark: dasselbe Szenario gegen SQLite/PostgreSQL/YugabyteDB, Latenzen (p50/p95/p99) + Durchsatz, Bericht als JSON und im Go-Benchmark-Format (benchstat-kompatibel).
+- **[examples/load](examples/load)** — der Lasttest mit Tausenden gleichzeitiger Clients: Durchsatz und Wartezeiten je Stufe.
 
 ## Status
 

@@ -19,6 +19,8 @@ type openOptions struct {
 	defaultSnapshotEach int
 	eventTypePrefix     string
 	keys                KeyProvider // orm.Encryption
+	requireBound        bool        // orm.RequireBound
+	integrity           KeyProvider // orm.Integrity
 }
 
 // OpenOption konfiguriert Open.
@@ -49,6 +51,12 @@ func EventTypePrefix(p string) OpenOption {
 	return func(o *openOptions) { o.eventTypePrefix = p }
 }
 
+// Integrity setzt einen eigenen Schlüssel für den Verifizierungshash
+// (orm.Verified). Ohne ihn wird er aus orm.Encryption abgeleitet.
+func Integrity(p KeyProvider) OpenOption {
+	return func(o *openOptions) { o.integrity = p }
+}
+
 // --- Model-Modus & -Optionen ---
 
 type modelKind int
@@ -76,12 +84,13 @@ const (
 )
 
 type modelOptions struct {
-	tenantFree   bool
-	geoMode      geoMode
-	writeForward bool
-	uniques      [][]string
-	indexes      [][]string
-	events       []EventDecl
+	tenantFree bool
+	verified   bool // orm.Verified
+	sealOnly   bool // orm.SealOnly
+	geoMode    geoMode
+	uniques    [][]string
+	indexes    [][]string
+	events     []EventDecl
 
 	snapshotEvery    int
 	snapshotMaxAge   time.Duration
@@ -98,6 +107,27 @@ func TenantFree() ModelOption {
 	return func(m *modelOptions) { m.tenantFree = true }
 }
 
+// VerifiedOption konfiguriert Verified.
+type VerifiedOption func(*modelOptions)
+
+// Verified sichert jede Zeile eines CRUD-Models mit einem Verifizierungshash
+// (Spalte row_mac). Fehlt er oder passt er nicht, scheitert das Lesen mit
+// ErrIntegrity. Count und Exists prüfen nicht.
+func Verified(opts ...VerifiedOption) ModelOption {
+	return func(m *modelOptions) {
+		m.verified = true
+		for _, o := range opts {
+			o(m)
+		}
+	}
+}
+
+// SealOnly schreibt den Hash, prüft beim Lesen aber noch nicht: die
+// Einführungsphase, bis SealExisting den Bestand versiegelt hat.
+func SealOnly() VerifiedOption {
+	return func(m *modelOptions) { m.sealOnly = true }
+}
+
 // GeoScoped: genau eine Region pro Datensatz (Default).
 func GeoScoped() ModelOption {
 	return func(m *modelOptions) { m.geoMode = geoScoped }
@@ -108,20 +138,27 @@ func GeoGlobal() ModelOption {
 	return func(m *modelOptions) { m.geoMode = geoGlobal }
 }
 
-// GeoFlexibleOption konfiguriert GeoFlexible.
+// GeoFlexibleOption konfiguriert GeoFlexible; die vorhandenen sind ohne Wirkung.
 type GeoFlexibleOption func(*modelOptions)
 
-// WriteForwarding leitet Schreibzugriffe auf Replikate an die Heimatregion weiter.
+// WriteForwarding ist ohne Wirkung: Jede Instanz schreibt direkt in die
+// Heimatregion des Datensatzes.
+//
+// Deprecated: Es gibt keine lesenden Kopien, von denen weiterzuleiten wäre.
 func WriteForwarding() GeoFlexibleOption {
-	return func(m *modelOptions) { m.writeForward = true }
+	return func(*modelOptions) {}
 }
 
-// WriteHomeOnly lehnt Schreibzugriffe auf Replikate ab (Default).
+// WriteHomeOnly ist ohne Wirkung: Jede Instanz darf in die Heimatregion
+// schreiben.
+//
+// Deprecated: Es gibt keine lesenden Kopien, die Schreiben ablehnen könnten.
 func WriteHomeOnly() GeoFlexibleOption {
-	return func(m *modelOptions) { m.writeForward = false }
+	return func(*modelOptions) {}
 }
 
-// GeoFlexible: Heimatregion + Replikate pro Datensatz wählbar.
+// GeoFlexible: Die Heimatregion gilt je Datensatz; weitere Regionen lassen sich
+// am Datensatz vermerken.
 func GeoFlexible(opts ...GeoFlexibleOption) ModelOption {
 	return func(m *modelOptions) {
 		m.geoMode = geoFlexible
@@ -132,7 +169,7 @@ func GeoFlexible(opts ...GeoFlexibleOption) ModelOption {
 }
 
 // Unique deklariert einen Unique-Constraint über mehrere Felder
-// (Go-Feldnamen). Tenant/Geo werden automatisch einbezogen.
+// (Go-Feldnamen). Er gilt pro Tenant, mit Topologie je Region.
 func Unique(fields ...string) ModelOption {
 	return func(m *modelOptions) { m.uniques = append(m.uniques, fields) }
 }
