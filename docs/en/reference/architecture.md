@@ -121,8 +121,11 @@ sub-packages for the public API. The most important files:
 | `driver.go` / `sqlite.go` / `postgres.go` | Driver interface and the three dialect implementations |
 | `db.go` | `Open`, `Register[T]`, `Migrate`, worker lifecycle |
 | `schema.go` | DDL generation, additive diff |
+| `lockern*.go` | Bring existing columns to the loosened declaration |
 | `repo.go` | `Repository[T]` — CRUD on classic models |
 | `aggregate.go` / `event.go` | `orm.Aggregate`, event fold core |
+| `event_praefix.go` | Event prefix check during `Migrate` |
+| `snapshot_form.go` | Mark of the model shape in the default snapshot |
 | `projection.go` | Worker loop, checkpoints, `OnEvent`/`Watch`, snapshots |
 | `migrator.go` / `dualwrite.go` | State machine expanding → backfill → dual-write → finalizing, tail |
 | `tenants.go` / `import*.go` | Tenant registry, export, purge and import |

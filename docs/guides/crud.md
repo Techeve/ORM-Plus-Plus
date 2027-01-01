@@ -97,7 +97,9 @@ n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 Die **Einfüge-Strategie wählt die Engine**, nicht der Aufrufer: PostgreSQL und
 YugabyteDB bekommen bis zu 500 Zeilen je Anweisung, SQLite ein Prepared Statement
 je Transaktion. Scheitert `InsertMany` in einer eigenen `Tx`, bleibt nichts davon
-zurück. `Limit` und `Offset` gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind
+zurück. Bei Models mit Verweis auf sich selbst schreibt ORM++ Eltern vor Kindern,
+die Reihenfolge im Slice ist egal; Verweise im Kreis werden vor dem ersten
+Schreiben abgelehnt (`ErrInvalidReference`). `Limit` und `Offset` gelten nur beim Lesen; mit `UpdateSet`/`Delete` sind
 sie ein Fehler. Tenant-, Referenz-, `enum`- und `required`-Prüfungen gelten in
 jedem Pfad.
 

@@ -602,6 +602,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkNewEnumColumns(ctx); err != nil {
 		return err
 	}
+	if err := d.checkEventPrefix(ctx); err != nil {
+		return err
+	}
 	if err := d.awaitBoundReaders(ctx); err != nil {
 		return err
 	}
@@ -675,6 +678,11 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 		if err := d.runUpgrade(ctx, st, plan); err != nil {
 			return err
 		}
+	}
+
+	// Auch ohne neue Schema-Version: Frühere Ausgaben ließen Spalten strenger stehen als deklariert.
+	if err := d.relaxColumns(ctx); err != nil {
+		return err
 	}
 
 	if d.schemaVersion >= max(st.current, st.target) {

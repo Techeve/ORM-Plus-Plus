@@ -124,8 +124,11 @@ Unterpakete für die öffentliche API. Die wichtigsten Dateien:
 | `driver.go` / `sqlite.go` / `postgres.go` | Treiber-Interface und die drei Dialekt-Implementierungen |
 | `db.go` | `Open`, `Register[T]`, `Migrate`, Worker-Lebenszyklus |
 | `schema.go` | DDL-Generierung, additiver Diff |
+| `lockern*.go` | Vorhandene Spalten auf die gelockerte Deklaration bringen |
 | `repo.go` | `Repository[T]` — CRUD auf klassischen Modellen |
 | `aggregate.go` / `event.go` | `orm.Aggregate`, Event-Fold-Kern |
+| `event_praefix.go` | Prüfung des Ereignis-Präfixes bei `Migrate` |
+| `snapshot_form.go` | Kennung der Model-Form im Standard-Snapshot |
 | `projection.go` | Worker-Loop, Checkpoints, `OnEvent`/`Watch`, Snapshots |
 | `migrator.go` / `dualwrite.go` | Zustandsmaschine expanding → backfill → dual-write → finalizing, Nachlauf |
 | `tenants.go` / `import*.go` | Tenant-Register, Export, Purge und Import |

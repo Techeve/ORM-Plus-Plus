@@ -36,6 +36,7 @@ func (o onDelete) sql() string {
 
 // field ist der kompilierte Plan für ein persistiertes Struct-Feld.
 type field struct {
+	model    string // Name des Models, für Fehlermeldungen
 	name     string // Go-Feldname
 	column   string // Spaltenname
 	index    []int  // reflect-Indexpfad
@@ -126,6 +127,8 @@ type model struct {
 	// updateLookups: davon die in Updates beschreibbaren (Feld nicht immutable).
 	lookups       []*field
 	updateLookups []*field
+
+	selfRefs []*field // Verweise auf das eigene Model
 
 	macCols []macCol // vom Verifizierungshash erfasst (nur Verified)
 	forms   formState
@@ -266,6 +269,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		if f.json {
 			r.checkJSONSecrets(m, sf)
 		}
+		f.model = m.name
 		m.fields = append(m.fields, f)
 		if f.pk {
 			if m.pk != nil {
@@ -636,8 +640,11 @@ func (m *model) buildSQL() {
 	for i, f := range m.fields {
 		cols[i] = f.column
 	}
-	m.lookups, m.updateLookups = nil, nil
+	m.lookups, m.updateLookups, m.selfRefs = nil, nil, nil
 	for _, f := range m.fields {
+		if f.ref == m {
+			m.selfRefs = append(m.selfRefs, f)
+		}
 		if f.lookup {
 			m.lookups = append(m.lookups, f)
 			if !f.pk && !f.immutable {

@@ -73,7 +73,7 @@ it still arrived.
 | `orm.MigrationRole(role)` | `MigrationNone` \| `MigrationWorker` | `MigrationNone` |
 | `orm.AppVersion(v string)` | Application version (ops view). | `""` |
 | `orm.DefaultSnapshotEvery(n int)` | Global snapshot default for ES models. | `100` |
-| `orm.EventTypePrefix(p string)` | Prefix for CloudEvents types. | module-path based |
+| `orm.EventTypePrefix(p string)` | Prefix for CloudEvents types, for all models. [Do not change it](/en/guides/event-sourcing/) once events are stored. | module-path based |
 | `orm.Encryption(p KeyProvider)` | Enable field encryption. | — |
 | `orm.Integrity(p KeyProvider)` | Separate key for `orm.Verified()`. | derived from `Encryption` |
 

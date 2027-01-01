@@ -86,8 +86,9 @@ What you can rely on:
 - **A record is at most 64 MiB.** The import refuses larger rows, events or
   snapshots.
 - **One at a time.** One import, `Purge` or `MoveTenant` runs per tenant, else
-  `ErrTenantBusy`. If other instances are running, the import waits about 16.5 s
-  before writing.
+  `ErrTenantBusy`. Of two simultaneous imports with the same IDs, at most the
+  one that finishes first succeeds. If other instances are running, the import
+  waits about 16.5 s before writing.
 - **No silent half state.** During the import the tenant sits at
   `importing`; every write and `Export` fail with `ErrImportIncomplete`. If the
   import aborts after it changed something, that status stays — the tenant is
@@ -111,6 +112,7 @@ What you can rely on:
   not taken from the stream, the worker creates them.
 - **Foreign schema states are rejected**, never silently applied
   (`ErrExportSchemaMismatch`) — allow deliberately with
-  `orm.AllowSchemaDrift()`.
+  `orm.AllowSchemaDrift()`. The import accepts older event versions if a
+  complete upcaster chain leads to the declared version.
 
 See also [Geo-partitioning](/en/guides/geo/).

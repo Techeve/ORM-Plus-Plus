@@ -88,6 +88,9 @@ func (d *DB) buildAside(ctx context.Context, q queryer, spec geoTableSpec, run d
 			return err
 		}
 	}
+	if err := d.carryRules(q, spec.table, tmp, run); err != nil {
+		return err
+	}
 	if err := d.copyRows(ctx, q, spec.table, tmp, spec.key[0]); err != nil {
 		return duplicateRows(err, spec.table)
 	}
@@ -165,7 +168,7 @@ func (d *DB) addAsideFKs(ctx context.Context, q queryer, spec geoTableSpec, run 
 	}
 	add := func(column, clause string) error {
 		return run(fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q %s`, asideName(spec.table, asideNew),
-			clipName(spec.table+"_"+column+"_fkey", pgMaxName), clause))
+			constraintName(spec.table+"_"+column+"_fkey"), clause))
 	}
 	if spec.tenantFK() {
 		if err := add("tenant_id", `FOREIGN KEY ("tenant_id")`+tenantReference); err != nil {

@@ -50,14 +50,18 @@ type ProviderAccount struct {
 | `-` | Field is not persisted |
 
 **Nullability** follows the Go type: non-pointer fields are `NOT NULL`,
-pointer fields (`*string`, `*time.Time`) allow `NULL`. You do **not** declare
-`tenant_id` or the geo columns — they are implicitly present in every table
-and controlled via the context.
+pointer fields (`*string`, `*time.Time`) allow `NULL`. If a required field
+later becomes a pointer or `enum` gets more values, [`Migrate` loosens the
+column](/en/guides/migration/#declaration). You do **not** declare `tenant_id`
+or the geo columns — they are implicitly present in every table and controlled
+via the context.
 
 Times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above
 `math.MaxInt64` cannot be stored (`ErrInvalidValue`). The same applies to
 text with a NUL byte or invalid UTF-8, to JSON with `\u0000` or nested deeper
-than 1000 levels, and to duplicate keys in newly written JSON.
+than 1000 levels, and to duplicate keys in newly written JSON. If a stored value
+does not fit the number type of the field, reading ends with `ErrInvalidValue`
+too.
 
 **Limits:** indexed text holds at most 1500 bytes per index (fields in `index`,
 `unique`, `prefix` and composite indexes, `encrypted` does not count). JSON
@@ -70,9 +74,12 @@ existing value above that may stay as long as it does not change.
   fields into the model, keep it as a named field with `orm:"json"`, or exclude
   it with `orm:"-"`
 - a field on an engine column (`geo`, `tenant_id`, with `GeoFlexible`
-  `geo_replicas`) or on the search column `<column>_lookup` of a `lookup` field
+  `geo_replicas`, in ES models too) or on the search column `<column>_lookup` of
+  a `lookup` field
 - `orm.Unique`/`orm.Index` without fields, with an unknown field, or over an
   `encrypted` field without `lookup`
+- models that claim the same table, side tables (`_events`, `_events_archive`,
+  `_snapshots`) and partitions included
 
 ## Scope and geo options
 

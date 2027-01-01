@@ -64,7 +64,7 @@ orm.Yugabyte(dsn string)     // distributed; DSN should include the regionally c
 | `orm.MigrationRole(role)` | `orm.MigrationNone` \| `orm.MigrationWorker` — may this instance take on backfill shards? | `MigrationNone` |
 | `orm.AppVersion(v string)` | Application version, recorded in the instance registry (ops view). | `""` |
 | `orm.DefaultSnapshotEvery(n int)` | Global snapshot default for all ES models. | `100` |
-| `orm.EventTypePrefix(p string)` | Prefix for CloudEvents types, e.g. `"de.techeve.dns"`. | module-path based |
+| `orm.EventTypePrefix(p string)` | Prefix for CloudEvents types, e.g. `"de.techeve.dns"`; applies to all models (Section 7.1). | module-path based |
 | `orm.Integrity(p KeyProvider)` | Separate key for `orm.Verified()`. | derived from `Encryption` |
 
 **Example — smallest sensible app (SQLite, no geo, no multi-tenant operation):**
@@ -249,11 +249,11 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // export without a ve
 | Topic | Guarantee |
 |---|---|
 | Semantics | **Replace, don't merge.** The target must be `active` and empty (else `ErrTenantNotEmpty`) or `archived` — then the import replaces what is there. An `Archive` during the import stays in effect. |
-| Checking | **Before the first change** the import checks the whole stream, for an empty tenant too: signature, header, known models, unique IDs, events of each aggregate together and without gaps, `Apply` and upcasters, readable snapshots, storable values (Section 5.2), `enum`, `unique` and references. Aggregate, row and event IDs must not belong to another tenant in any region. If anything fails, the tenant stays as it was (`ErrInvalidExport`, `ErrInvalidValue`, `ErrUniqueConflict`, `ErrInvalidReference`). The import does not enforce `required`; only an empty required reference with a foreign key is `ErrRequiredField`. |
+| Checking | **Before the first change** the import checks the whole stream, for an empty tenant too: signature, header, known models, unique IDs, events of each aggregate together and without gaps, `Apply` and upcasters, readable snapshots, storable values (Section 5.2), `enum`, `unique` and references. Aggregate, row and event IDs must not belong to another tenant in any region; the event IDs are checked once more before the tenant is released. If anything fails, the tenant stays as it was (`ErrInvalidExport`, `ErrInvalidValue`, `ErrUniqueConflict`, `ErrInvalidReference`). The import does not enforce `required`; only an empty required reference with a foreign key is `ErrRequiredField`. |
 | Signature | With `orm.Integrity` or `orm.Encryption`, `Export` signs the export in its terminator line. `Import` always refuses an altered export (`ErrInvalidExport`). An export without a signature or with an unknown key, for instance from an older version or from an installation with a different key, is accepted only with `orm.AllowUnsigned()`. After a key rotation `Key(id)` must still supply the old key. An installation without keys neither signs nor verifies. |
 | Size | A record (one row, event or snapshot) may be at most 64 MiB, otherwise `ErrInvalidExport`. |
 | Temporary file | The pre-check reads the stream twice. An `io.ReadSeeker` (file) is rewound; any other stream is stored encrypted in `os.TempDir()` and removed afterwards. |
-| Concurrency | One import, `Purge` or `MoveTenant` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
+| Concurrency | One import, `Purge` or `MoveTenant` runs per tenant, also across instances; the second call gets `ErrTenantBusy`. Of two simultaneous imports with the same IDs, at most the one that finishes first succeeds. If other instances are alive, the import waits about 16.5 s before writing, until none of them considers the tenant writable from its cache. |
 | Abort | No silent half state: during the import the tenant sits at `importing` and every write fails with `ErrImportIncomplete`, as does `Export`. If the import has changed nothing yet, the tenant gets its previous status back, otherwise the status stays. Running it again discards the remains and starts over. If the import refuses the stream without changing anything, `Activate` makes a previously archived tenant writable again with its old data. |
 | Truncated stream | The export ends with a terminator line (`{"type":"end"}`). Without it the import refuses with `ErrImportIncomplete` — a half-written backup point would otherwise look like a whole one. |
 | Encryption | The export carries `encrypted` fields in clear text; the import re-encrypts them with the target database's **current** key. An import is therefore also the path for a key rotation. |
@@ -262,7 +262,7 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // export without a ve
 | Read models | Read models and snapshots are **not** taken from the stream: the read models come from the imported events, snapshots are created by the worker. |
 | Reactors | `OnEvent` reactors receive the events only after the import has ended; while it runs, the region's reactor waits. It skips the remains of an aborted import. |
 | Continuing | Events land at the end of the target region's geo sequence. `Append` continues seamlessly; `WaitFor` and projections behave as on grown data. |
-| Schema state | The header carries `schema_version` and the model checksum. If it differs (or is missing, because the export predates v1.2.0) the import refuses with `ErrExportSchemaMismatch`. `orm.AllowSchemaDrift()` allows it deliberately: event payloads then run through the upcaster chain (unknown types ⇒ `ErrUnknownEventType`), rows are matched by field name. |
+| Schema state | The header carries `schema_version` and the model checksum. If either differs or is missing (exports before v1.3.0 carry neither), the import refuses with `ErrExportSchemaMismatch`. `orm.AllowSchemaDrift()` allows it deliberately: event payloads then run through the upcaster chain, rows are matched by field name. The import accepts older event versions if a complete upcaster chain leads to the declared version, also in a new database; other undeclared types ⇒ `ErrUnknownEventType`. |
 | Memory | The stream is processed in batches, never read as a whole. |
 | Audit | One row in `ormpp_schema_history` (`tenant-import`), as with `Purge`. |
 
@@ -291,9 +291,10 @@ orm.EventSourced()    // event sourcing (struct must embed orm.Aggregate)
 Registration happens at startup, before `Migrate`. The registry validates the struct (tags, PK, embedding) and compiles the mapping plan once (no reflection in the hot path). What it cannot deliver, `Migrate` reports as an error:
 
 - an embedded struct with exported fields (other than `orm.Aggregate`): write the fields into the model, keep it as a named field with `orm:"json"`, or exclude it with `orm:"-"`.
-- a field on an engine column (`geo`; `tenant_id` in tenant-bound models; `geo_replicas` with `GeoFlexible`) or on the search column `<column>_lookup` of a `lookup` field.
+- a field on an engine column (`geo`; `tenant_id` in tenant-bound models; `geo_replicas` with `GeoFlexible`, also on EventSourced models) or on the search column `<column>_lookup` of a `lookup` field.
 - `orm.Unique`/`orm.Index` without fields, with an unknown field, or over an `encrypted` field without `lookup`.
 - a very long model name if two of its tables would have the same name on PostgreSQL after clipping to 63 characters.
+- models that claim the same table, side tables (`_events`, `_events_archive`, `_snapshots`) and partitions included.
 
 **Scope options:**
 
@@ -364,7 +365,7 @@ type ProviderAccount struct {
 | `deprecated` | Field is marked for removal (expand/contract, Section 8) |
 | `-` | Field is not persisted |
 
-**Nullability** follows the Go type, not a tag: non-pointer fields are `NOT NULL` (the Go zero value is the default), pointer fields (`*string`, `*time.Time`) allow `NULL`. When a new version adds such a field, existing rows get the `default` value or otherwise the zero value, exactly like an insert with an empty field. `required` tightens this for non-pointer fields: even the zero value is disallowed at insert — the value *must* be deliberately set.
+**Nullability** follows the Go type, not a tag: non-pointer fields are `NOT NULL` (the Go zero value is the default), pointer fields (`*string`, `*time.Time`) allow `NULL`. When a new version adds such a field, existing rows get the `default` value or otherwise the zero value, exactly like an insert with an empty field. `required` tightens this for non-pointer fields: even the zero value is disallowed at insert — the value *must* be deliberately set. If a required field later becomes a pointer or `enum` gets more values, `Migrate` loosens the existing column (Section 8.2).
 
 **Storable values:** these values cannot be stored ⇒ `orm.ErrInvalidValue`:
 
@@ -372,6 +373,8 @@ type ProviderAccount struct {
 - Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: it survives `Update`, rebuilds and `Import` as long as it does not change.
 - JSON with `\u0000` or nested deeper than 1000 levels.
 - Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
+
+If a stored value does not fit the number type of the field, reading ends with `orm.ErrInvalidValue`, also during export.
 
 **Sizes:** indexed text is limited to 1500 bytes per index on all backends (`string`, `[]byte` and `json` fields in `index`, `unique`, `prefix` and composite indexes; `encrypted` does not count). JSON numbers must fit into `float64` and may have at most 400 digits when written out. Otherwise `orm.ErrInvalidValue`. An existing value above the limit may stay on `Update` and `Upsert` as long as it does not change.
 
@@ -592,7 +595,7 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
 **Rules:**
 
 - `SetGeo` applies to **every** geo mode except `GeoGlobal` (which is everywhere by definition). Replica options (`ReplicateTo`/`ReplicateAll`) stay reserved for `GeoFlexible`; on `GeoScoped` they are an error.
-- On **event-sourced** models `SetGeo` moves the whole aggregate: event log, archive and read model together — otherwise geo pinning would break. Whether the aggregate exists is decided by the event log, not by the (possibly lagging) read model.
+- On **event-sourced** models `SetGeo` moves the whole aggregate: event log, archive and read model together — otherwise geo pinning would break. Whether the aggregate exists is decided by the event log, not by the (possibly lagging) read model. With `GeoFlexible` the read model carries the replica list (`geo_replicas`) too; `Export` and `Import` do not carry it.
 - On partitioned backends the rows move **physically** into the target region's partition. On collapsed backends it stays a column value — same API, same observable behaviour.
 - The geo sequence (`seq`) is monotonic per region. Moved events, archived ones included, therefore get fresh `seq` values at the tail of the target region; projections there see them as latecomers and re-apply them (at-least-once, idempotent).
 - Before the first change `MoveTenant` checks that no ID of the tenant belongs to another tenant in the target region (`ErrUniqueConflict`).
@@ -679,6 +682,8 @@ n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 
 **The insert strategy is chosen by the engine, not the caller** (core principle). PostgreSQL and YugabyteDB receive up to 500 rows per statement, SQLite one prepared statement per transaction. Tenant, reference, `enum` and `required` checks apply in every path; references are looked up together per batch. Inside a `Tx`, `InsertMany` belongs to that transaction, even with `orm.Chunked`; if it fails, nothing of it remains and the `Tx` stays usable.
 
+If the model references itself, `InsertMany` writes parents before children; the order in the slice does not matter, and the slice stays unchanged. It rejects circular references, a row pointing to itself included, before the first write (`ErrInvalidReference`). The number of inserted rows in the error (`orm.Chunked`) then counts in the sorted order.
+
 Set-based `UpdateSet`/`Delete` respect tenant/geo scope and trigger `ondelete` rules, all or nothing. `UpdateSet` checks every assignment as an insert does, even if no row matches: the value must fit the field type without loss (else `ErrInvalidValue`), and `required`, `enum` and references apply. `nil` empties a pointer field. A `json` field takes a Go value or JSON text (`string`, `[]byte`, `json.RawMessage`); the text is read into the field type and checked (`ErrInvalidValue`, also for duplicate keys). `"null"` acts like `nil`: a pointer field becomes `NULL`, a required field gives `ErrRequiredField`. `pk` and `immutable` fields cannot be assigned. `UpdateSet` increments the `version` field and sets `autoupdate` fields; the `version` field itself cannot be assigned. `Limit` and `Offset` apply to reads only — with `UpdateSet`/`Delete` they are an error, as are both calls on event-sourced models.
 
 ### 6.4 Pessimistic locking
@@ -755,7 +760,9 @@ func (z *DNSZone) Apply(e orm.Event) error {
 }
 ```
 
-Events are named at registration (Section 5.3). The full CloudEvents type is `EventTypePrefix + Name + ".v" + Version`, e.g. `de.techeve.dns.zone.record_added.v1`.
+Events are named at registration (Section 5.3). The full CloudEvents type is `EventTypePrefix + Name + ".v" + Version`, e.g. `de.techeve.dns.zone.record_added.v1`. Without the option the prefix is the package path of the model.
+
+Once events are stored, the prefix belongs to them: if it no longer matches (another `EventTypePrefix`, model in another Go package), `Migrate` fails with `ErrUnknownEventType` and names the old prefix. `EventTypePrefix` applies to all models. Do not change event names either.
 
 ### 7.2 Writing: append
 
@@ -865,7 +872,7 @@ err := orm.RebuildProjection[DNSZone](ctx, db)
 err  = orm.RebuildView(ctx, db, "zone-dashboard")     // named OnEvent consumer
 ```
 
-`RebuildProjection` folds every aggregate from its first event and replaces its snapshots too — the way to go after a change to `Apply`. An aggregate that cannot be folded does not hold up the others; the call returns the errors collected. Both run alongside workers and appends; read-model rows stay readable throughout.
+`RebuildProjection` folds every aggregate from its first event and replaces its snapshots too — the way to go after a change to `Apply`. An aggregate that cannot be folded does not hold up the others; the call returns the errors collected. Both run alongside workers and appends; read-model rows stay readable throughout. `RebuildView` returns an error if `Migrate` has not run or a region cannot be read; the read cursor then stays where it is.
 
 ### 7.6 Event schema versions: upcasters
 
@@ -888,7 +895,7 @@ orm.Upcast(db, "zone.record_added", 1,
 )
 ```
 
-Missing an upcaster for an old version present in the DB ⇒ startup error (not only discovered at read time). An upcaster hangs on the event name only: `Migrate` rejects the same version registered twice, so names with upcasters must be unique across all models.
+Missing an upcaster for an old version present in the DB ⇒ startup error (not only discovered at read time). An upcaster hangs on the event name only: `Migrate` rejects the same version registered twice, so names with upcasters must be unique across all models. `Import` accepts older versions if their chain is complete (Section 4.1).
 
 ### 7.7 Snapshots
 
@@ -901,7 +908,9 @@ func (z *DNSZone) SnapshotMarshal() ([]byte, error)
 func (z *DNSZone) SnapshotUnmarshal(b []byte) error
 ```
 
-The default snapshot and `tenants.Export` also keep the model's fields with `json:"-"`. With your own `SnapshotMarshal` the app is responsible for them. If the default snapshot would lose state (unexported fields, or `json:"-"` in nested types) and the pair `SnapshotMarshal`/`SnapshotUnmarshal` is missing, no snapshots are taken for the model; a warning names the fields, and it is loaded from log and archive.
+The default snapshot and `tenants.Export` also keep the model's fields with `json:"-"`. With your own `SnapshotMarshal` the app is responsible for them. If the default snapshot would lose state (unexported fields, `json:"-"` in nested types, or interface fields such as `any`) and the pair `SnapshotMarshal`/`SnapshotUnmarshal` is missing, no snapshots are taken for the model and nothing is archived; a warning names the fields, and it is loaded from log and archive.
+
+The default snapshot carries a mark of the model's shape. If the shape changes (field added, removed, renamed, another type), ORM++ loads the aggregate from log and archive until a new snapshot is taken. Snapshots up to v1.6.0 carry no mark; they count as long as the model knows all their fields. After a change to `Apply`, `RebuildProjection` remains the way (Section 7.5).
 
 **Steps:** a snapshot or archive run takes at most 200 aggregates and continues at the remembered position. The archive moves in slices of 1000 events, oldest first; very long aggregates are folded with intermediate snapshots every 1000 events.
 
@@ -950,9 +959,9 @@ err = db.Migrate(ctx, orm.MigrationPlan{        // cluster fine-tuning (optional
 })
 ```
 
-`Migrate` is idempotent and a no-op at the current version (only instance registration). State machine: `idle → expanding → backfill → dual-write → finalizing → idle`.
+`Migrate` is idempotent and, apart from syncs such as indexes, regions and loosened columns, a no-op at the current version. State machine: `idle → expanding → backfill → dual-write → finalizing → idle`.
 
-- **expanding:** additive DDL, global, one leader (lease).
+- **expanding:** additive DDL and loosened columns, global, one leader (lease).
 - **backfill:** geo-parallel; the work unit is the shard `(step, geo, key range)`, leased only to workers **in the same region** (`MigrationRole(MigrationWorker)`). Resumable, throttleable. Rows the new model rejects wait in the dual-write queue (Section 8.1).
 - **dual-write:** old instances keep running unchanged and write into the old structure; their changes (insert/update/delete) are continuously carried into the new structure via a trigger tail (a worker applies every entry exactly once). A delete acts like `Repository.Delete`; what the new generation has deleted is not created again by a later update after the backfill. An entry that fails because of its data is set aside, retried with a growing delay (up to 10 minutes) and reported in the log; only later changes of the same row wait. Both app generations coexist. The reverse direction — new instances also writing into the old structure — requires a reverse transform and is planned as an optional `ReplaceModel` extension.
 - **finalizing:** explicit —
@@ -962,6 +971,8 @@ err := db.FinalizeMigration(ctx, 3)
 ```
 
 Precondition (checked by ORM++): no live instance with an older schema version in the instance registry, all regions finished backfilling, queue processed. `FinalizeMigration` catches it up, deferred entries included; if entries remain, the call ends with `ErrMigrationPending` (table, key, error) and the phase stays `dual-write`. Then: end dual-write, remove `deprecated` fields and old tables.
+
+**Loosened columns:** If the declaration of an existing column becomes looser (a required field becomes a pointer and `NOT NULL` is dropped, `enum` gets more values or goes away), `Migrate` adjusts the column; like every model change this needs a higher `SchemaVersion`. Nothing is ever tightened: the database accepts the previous and the new values. An older instance does not change the schema, but may read `NULL` or new values afterwards. Plan for locks on large tables: SQLite rebuilds the table in one transaction (write lock, extra space), PostgreSQL checks all rows when an `enum` is widened and locks the table for that time.
 
 ---
 
@@ -1052,9 +1063,9 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrNoTenant` | Context without tenant (fail-closed) |
 | `orm.ErrUnknownTenant` | Tenant ID does not exist in the registry or is archived |
 | `orm.ErrRequiredField` | `required` field not set (zero value at insert or first `Append`; empty in `Update`, `UpdateSet` or `Append`; an empty required reference at import) |
-| `orm.ErrInvalidReference` | `ref` target does not exist or belongs to another tenant |
+| `orm.ErrInvalidReference` | `ref` target does not exist or belongs to another tenant; circular references in `InsertMany` |
 | `orm.ErrReferenceInUse` | Delete refused: record still referenced (`ondelete=restrict`) |
-| `orm.ErrInvalidValue` | Value outside the `enum` value set, not storable (Section 5.2), not matching the field type in `UpdateSet`; negative `Limit`/`Offset`; text with a NUL byte or invalid UTF-8, above the limits for indexed text, JSON numbers, `In` and patterns |
+| `orm.ErrInvalidValue` | Value outside the `enum` value set, not storable (Section 5.2), not matching the field type in `UpdateSet`; a stored number that does not fit the field type when read; negative `Limit`/`Offset`; text with a NUL byte or invalid UTF-8, above the limits for indexed text, JSON numbers, `In` and patterns |
 | `orm.ErrRequiresTx` | Operation (e.g. `GetForUpdate`) outside a transaction |
 | `orm.ErrTenantNotArchived` | `Purge` on a non-archived tenant |
 | `orm.ErrTenantNotEmpty` | `Import` into an active tenant that still holds data |
@@ -1062,7 +1073,7 @@ All errors are sentinel values checkable with `errors.Is`:
 | `orm.ErrInvalidExport` | Export stream is faulty, altered, without a verifiable signature (without `orm.AllowUnsigned()`), or a record is larger than 64 MiB |
 | `orm.ErrTenantBusy` | An `Import`, `Purge` or `MoveTenant` is already running for the tenant (also returned by `Activate`) |
 | `orm.ErrExportSchemaMismatch` | Export from a different schema state (without `AllowSchemaDrift`) |
-| `orm.ErrUnknownEventType` | Event in the stream whose type is not declared here |
+| `orm.ErrUnknownEventType` | Event type not declared here (on import also without a complete upcaster chain); `Migrate` with stored events under another prefix (Section 7.1) |
 | `orm.ErrNoGeo` | Multi-region topology, but no data geo in the context |
 | `orm.ErrRegionNotActive` | The named region is not part of the topology (`WithGeo`, `ReplicateTo`, `SetGeo`, `MoveTenant`); `RemoveRegion` on an unregistered region |
 | `orm.ErrPlacementNotFound` | `Placement(...)` names a tablespace the backend does not have |

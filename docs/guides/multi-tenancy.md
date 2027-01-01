@@ -88,8 +88,9 @@ Worauf Verlass ist:
 - **Ein Satz höchstens 64 MiB.** Größere Zeilen, Events oder Snapshots lehnt der
   Import ab.
 - **Einer zur Zeit.** Je Tenant läuft ein Import, `Purge` oder `MoveTenant`,
-  sonst `ErrTenantBusy`. Laufen weitere Instanzen, wartet der Import vor dem
-  Schreiben rund 16,5 s.
+  sonst `ErrTenantBusy`. Von zwei gleichzeitigen Importen mit denselben IDs
+  gelingt höchstens der zuerst fertige. Laufen weitere Instanzen, wartet der
+  Import vor dem Schreiben rund 16,5 s.
 - **Kein stiller Halb-Zustand.** Während des Imports steht der Tenant auf
   `importing`, jeder Schreibzugriff und `Export` scheitern mit
   `ErrImportIncomplete`. Bricht der Import ab, nachdem er etwas geändert hat,
@@ -116,6 +117,7 @@ Worauf Verlass ist:
   nicht aus dem Strom, die legt der Worker an.
 - **Fremde Schemastände werden abgelehnt**, nicht still eingespielt
   (`ErrExportSchemaMismatch`) — bewusst zulassen mit
-  `orm.AllowSchemaDrift()`.
+  `orm.AllowSchemaDrift()`. Ältere Ereignisversionen nimmt der Import an, wenn
+  eine vollständige Upcaster-Kette zur deklarierten Version führt.
 
 Siehe auch [Geo-Partitionierung](/guides/geo/).

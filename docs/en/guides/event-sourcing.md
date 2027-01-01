@@ -48,6 +48,12 @@ orm.Register[DNSZone](db, orm.EventSourced(),
 )
 ```
 
+Without `orm.EventTypePrefix` the prefix is the package path of the model. Once
+events are stored, it belongs to them: if it no longer matches (another
+`EventTypePrefix`, model in another Go package), `Migrate` fails with
+`ErrUnknownEventType` and names the old prefix. `EventTypePrefix` applies to all
+models. Do not change event names either.
+
 ## Writing: append
 
 ```go
@@ -158,6 +164,7 @@ orm.Upcast(db, "zone.record_added", 1,
 
 An upcaster hangs on the event name only. `Migrate` rejects the same version
 registered twice: names with upcasters must be unique across all models.
+`Import` accepts older versions if their chain is complete.
 
 ## Snapshots
 
@@ -168,9 +175,16 @@ returns an error instead of a truncated state.
 
 Fields of the model with `json:"-"` are kept in snapshots and exports; with your
 own `SnapshotMarshal` the app is responsible for them. If the default snapshot
-would lose state (unexported fields, or `json:"-"` in nested types), ORM++ takes
-no snapshots for that model and warns once with the field names. It then loads
-from log and archive. `SnapshotMarshal` and `SnapshotUnmarshal` lift this.
+would lose state (unexported fields, `json:"-"` in nested types, or interface
+fields such as `any`), ORM++ takes no snapshots for that model, archives nothing
+and warns once with the field names. It then loads from log and archive.
+`SnapshotMarshal` and `SnapshotUnmarshal` lift this.
+
+The default snapshot carries a mark of the model's shape. If the shape changes
+(field added, removed, renamed, another type), ORM++ loads the aggregate from log
+and archive until a new snapshot is taken. Snapshots up to v1.6.0 carry no mark;
+they count as long as the model knows all their fields. After a change to
+`Apply`, [`RebuildProjection`](#rebuild) remains the way.
 
 A worker run takes at most 200 aggregates and continues with the next run. Each
 aggregate has 10 s for projection, snapshot and archive. If that is not enough or

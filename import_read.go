@@ -210,8 +210,9 @@ func (d *DB) checkExportSchema(rec importRecord, cfg importCfg) error {
 		return fmt.Errorf("%w: Export hat Schemaversion %d, diese Anlage %d",
 			ErrExportSchemaMismatch, *rec.SchemaVersion, d.schemaVersion)
 	}
-	if sum := d.reg.checksum(); rec.Models != "" && rec.Models != sum {
-		return fmt.Errorf("%w: Modelle weichen ab (Export %s, Anlage %s) bei gleicher Schemaversion %d",
+	// Wer die Schemaversion in den Kopf schreibt, nennt auch die Modelle.
+	if sum := d.reg.checksum(); rec.Models != sum {
+		return fmt.Errorf("%w: Modelle weichen ab (Export %q, Anlage %q) bei gleicher Schemaversion %d",
 			ErrExportSchemaMismatch, rec.Models, sum, d.schemaVersion)
 	}
 	return nil
@@ -332,10 +333,9 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 		return invalidExport("Event %s: %w", m.name, err)
 	}
 	d := s.j.t.d
-	typeID, ok := d.esTypes.idOf(ev.Type)
-	if !ok {
-		return fmt.Errorf("%w: %q (%s) — der Typ ist in dieser Anlage nicht deklariert",
-			ErrUnknownEventType, ev.Type, m.name)
+	typeID, err := s.typeID(m, ev.Type)
+	if err != nil {
+		return err
 	}
 	agg, aggErr := ParseID(ev.Subject)
 	eventID, idErr := ParseID(ev.ID)
@@ -369,6 +369,22 @@ func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error
 		occurred: occurred, typeID: typeID, data: string(ev.Data),
 	})
 	return nil
+}
+
+// typeID ist die Nummer eines Ereignistyps. 0 heißt: eine ältere Version, die
+// erst nach der Prüfung ins Wörterbuch kommt.
+func (s *exportStream) typeID(m *model, full string) (int64, error) {
+	d := s.j.t.d
+	if id, ok := d.esTypes.idOf(full); ok {
+		return id, nil
+	}
+	// Beim Einspielen (der Tenant ist geleert) ist jeder geprüfte Typ eingetragen.
+	if s.j.cleared || !d.upcastable(m, full) {
+		return 0, fmt.Errorf("%w: %q (%s) — nicht deklariert, und keine Upcaster-Kette führt zur deklarierten Version",
+			ErrUnknownEventType, full, m.name)
+	}
+	s.j.olderTypes[full] = true
+	return 0, nil
 }
 
 // Snapshots werden geprüft, aber nicht übernommen. Die Ereignisse eines Models

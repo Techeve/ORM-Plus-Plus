@@ -22,6 +22,13 @@ orm.MigrationTo(db, 3,     // steps from 2 to 3; older MigrationTo stay in the c
 ```
 
 - **Additive changes** (new column/index/model) need no step (auto-diff).
+- **Loosened columns:** If a required field becomes a pointer, or `enum` gets
+  more values or goes away, `Migrate` adjusts the existing column, without a step
+  of its own. Nothing is ever tightened: the database accepts the previous and
+  the new values. Older instances may read `NULL` or new values afterwards. Plan
+  for locks on large tables: SQLite rebuilds the table in one transaction (write
+  lock, extra space), PostgreSQL checks all rows when an `enum` is widened and
+  locks the table for that time.
 - **Indexes** are synced by ORM++ after every start without stopping writes; the tags `index`, `unique` and `prefix` need no new `SchemaVersion`. State: `Health().Indexes`.
 - **Dropped fields** are marked `deprecated`, never deleted automatically.
 - **Drift protection:** models changed without a version bump ⇒ startup error (checksum).

@@ -131,11 +131,11 @@ test-yugabyte:
     - TESTS=$(./yb.test -test.list '^Test' | awk -v n="$CI_NODE_TOTAL" -v i="$CI_NODE_INDEX" 'NR % n == i % n' | paste -sd'|' -)
     - test -n "$TESTS"
     - ./yb.test -test.timeout 22m -test.parallel 1 -test.run "^($TESTS)\$"
+  # Nicht im Standardlauf: Die Suite kostet hier knapp vier Stunden Rechenzeit.
+  # Vor groesseren Versionen und nach Aenderungen am YugabyteDB-Teil von Hand:
+  #   glab ci run -b develop --variables-env YUGABYTE:true
   rules:
-    - *skip-on-issue-sync
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH
-    - if: $CI_COMMIT_TAG
+    - if: $YUGABYTE == "true"
 
 # golangci-lint wird per `go install` mit derselben Go-Version gebaut wie das
 # Projekt (fertige Images hinken der Toolchain hinter); der Modul-Cache macht

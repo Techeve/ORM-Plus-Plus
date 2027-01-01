@@ -137,13 +137,19 @@ func (j *importJob) ownMark(ctx context.Context, q queryer, statement string) er
 }
 
 // unmark nimmt die eigene Marke weg; restore setzt den Status zurück, "" lässt ihn.
-func (j *importJob) unmark(ctx context.Context, restore string) error {
+// check läuft in derselben Transaktion, sein Fehler lässt die Marke stehen.
+func (j *importJob) unmark(ctx context.Context, restore string, check func(context.Context, queryer) error) error {
 	var status string
 	err := j.t.d.Tx(ctx, func(tx Tx) error {
 		q := tx.q()
 		if err := j.ownMark(ctx, q, `DELETE FROM ormpp_tenant_imports
 			WHERE tenant_id = ? AND started_by = ?`); err != nil {
 			return err
+		}
+		if check != nil {
+			if err := check(ctx, q); err != nil {
+				return err
+			}
 		}
 		if restore != "" {
 			if err := setTenantStatus(ctx, q, j.id, restore); err != nil {
@@ -169,7 +175,7 @@ func (j *importJob) abandon(ctx context.Context) {
 		restore = "archived"
 	}
 	// Auch nach abgebrochenem Context; misslingt es, bleibt „importing“ und der Import wiederholbar.
-	_ = j.unmark(context.WithoutCancel(ctx), restore)
+	_ = j.unmark(context.WithoutCancel(ctx), restore, nil)
 }
 
 func setTenantStatus(ctx context.Context, q queryer, id ID, status string) error {

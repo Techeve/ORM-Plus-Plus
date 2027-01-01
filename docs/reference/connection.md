@@ -74,7 +74,7 @@ Fehler, denn offen ist, ob er noch ankam.
 | `orm.MigrationRole(role)` | `MigrationNone` \| `MigrationWorker` | `MigrationNone` |
 | `orm.AppVersion(v string)` | Version der Anwendung (Betriebs-Sicht). | `""` |
 | `orm.DefaultSnapshotEvery(n int)` | Globaler Snapshot-Default für ES-Modelle. | `100` |
-| `orm.EventTypePrefix(p string)` | Präfix für CloudEvents-Typen. | modulpfad-basiert |
+| `orm.EventTypePrefix(p string)` | Präfix für CloudEvents-Typen, für alle Modelle. [Nicht ändern](/guides/event-sourcing/), sobald Ereignisse gespeichert sind. | modulpfad-basiert |
 | `orm.Encryption(p KeyProvider)` | Feld-Verschlüsselung aktivieren. | — |
 | `orm.Integrity(p KeyProvider)` | Eigener Schlüssel für `orm.Verified()`. | aus `Encryption` abgeleitet |
 

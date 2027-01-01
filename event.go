@@ -118,6 +118,9 @@ type esInfo struct {
 
 	stateOnce sync.Once
 	lossy     bool // der Standard-Snapshot verlöre Felder, siehe snapshots
+
+	formOnce sync.Once
+	mark     []byte // Anfang des Standard-Snapshots, siehe formMark
 }
 
 func (es *esInfo) fullType(name string, v int) string {
@@ -209,30 +212,32 @@ func (d *DB) typeName(ctx context.Context, q queryer, id int64) (string, error) 
 // ES-Modelle und lädt das Typ-Wörterbuch.
 func (d *DB) bootstrapEventTypes(ctx context.Context) error {
 	var declared []string
-	for _, m := range d.reg.ordered {
-		if m.kind != kindEventSourced {
-			continue
-		}
-		m.es.prefix = d.opts.eventTypePrefix
-		if m.es.prefix == "" {
-			m.es.prefix = strings.ReplaceAll(m.goType.PkgPath(), "/", ".")
-		}
+	for _, m := range d.eventModels() {
 		for _, decl := range m.es.decls {
 			declared = append(declared, m.es.fullType(decl.name, decl.version))
 		}
 	}
+	dict, err := d.registerEventTypes(ctx, declared)
+	if err != nil {
+		return err
+	}
+	d.esTypes = dict
+	return nil
+}
+
+// registerEventTypes trägt die fehlenden Typen ein und liefert das Wörterbuch danach.
+func (d *DB) registerEventTypes(ctx context.Context, types []string) (*typeDict, error) {
 	for {
 		dict, err := loadEventTypes(ctx, d.q())
 		if err != nil {
-			return err
+			return nil, err
 		}
-		missing := slices.DeleteFunc(slices.Clone(declared), func(full string) bool {
+		missing := slices.DeleteFunc(slices.Clone(types), func(full string) bool {
 			_, ok := dict.byName[full]
 			return ok
 		})
 		if len(missing) == 0 {
-			d.esTypes = dict
-			return nil
+			return dict, nil
 		}
 		// Startet eine zweite Instanz gleichzeitig, vergibt sie dieselben
 		// Nummern: wer verliert, liest neu und nimmt die nächste freie.
@@ -243,7 +248,7 @@ func (d *DB) bootstrapEventTypes(ctx context.Context) error {
 		for i, full := range missing {
 			if _, err := d.q().ExecContext(ctx,
 				`INSERT INTO ormpp_event_types (type_id, type) VALUES (?, ?) ON CONFLICT DO NOTHING`, next+int64(i), full); err != nil {
-				return fmt.Errorf("orm: Event-Typ %q registrieren: %w", full, err)
+				return nil, fmt.Errorf("orm: Event-Typ %q registrieren: %w", full, err)
 			}
 		}
 	}

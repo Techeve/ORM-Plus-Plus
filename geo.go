@@ -466,34 +466,30 @@ func (d *DB) unusableIndexes(q queryer, table string, declared map[string]string
 // darstellbar; ondelete=cascade/setnull läge sonst bei niemandem, weil die
 // Engine GeoGlobal-Ziele nicht emuliert.
 func (d *DB) restoreIncomingFKs(ctx context.Context, q queryer, m *model) error {
-	existing, err := d.dial.incomingFKs(q, m.table)
+	found, err := d.dial.foreignKeys(ctx, q)
 	if err != nil {
 		return err
 	}
-	have := map[string]bool{}
-	for _, fk := range existing {
-		have[fk[1]] = true
+	// Ob einer schon da ist, entscheidet die Spalte: Namen kürzt die Datenbank.
+	have := map[foreignKeyRef]bool{}
+	for _, fk := range found {
+		have[fk.foreignKeyRef] = true
 	}
-	for _, child := range m.referencedBy {
-		if child.kind == kindEventSourced {
-			continue // Read-Models tragen nie FKs
+	for child, f := range refsTo(m) {
+		ref := foreignKeyRef{clipName(child.table, pgMaxName), clipName(f.column, pgMaxName), clipName(m.table, pgMaxName)}
+		if child.kind == kindEventSourced || have[ref] { // Read-Models tragen nie FKs
+			continue
 		}
-		for _, f := range child.fields {
-			name := fmt.Sprintf("fk_%s_%s", child.table, f.column)
-			if f.ref != m || have[name] {
-				continue
-			}
-			err := constraintErr(d.execDDL(ctx, q, fmt.Sprintf(
-				`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
-				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())), ErrInvalidReference)
-			switch {
-			case errors.Is(err, ErrInvalidReference):
-				// Ohne Fremdschlüssel setzt ORM++ die Regel selbst durch.
-				slog.Warn("orm: kein Fremdschlüssel, der Bestand hat Verweise ohne Ziel", "tabelle", child.table, "spalte", f.column)
-			case err != nil:
-				return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
-			}
-			have[name] = true // referencedBy kann ein Kind mehrfach führen
+		err := constraintErr(d.execDDL(ctx, q, fmt.Sprintf(
+			`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
+			child.table, constraintName(fmt.Sprintf("fk_%s_%s", child.table, f.column)),
+			f.column, m.table, m.pk.column, f.refOn.sql())), ErrInvalidReference)
+		switch {
+		case errors.Is(err, ErrInvalidReference):
+			// Ohne Fremdschlüssel setzt ORM++ die Regel selbst durch.
+			slog.Warn("orm: kein Fremdschlüssel, der Bestand hat Verweise ohne Ziel", "tabelle", child.table, "spalte", f.column)
+		case err != nil:
+			return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
 		}
 	}
 	return nil
@@ -943,6 +939,11 @@ func (d *DB) replaceAtTarget(ctx context.Context, h Handle, m *model, table stri
 		err := inTransaction(ctx, h, func(h Handle) error {
 			return atomically(ctx, h, func() error {
 				if d.partModel(m) {
+					if table == m.table && m.opts.geoMode == geoFlexible {
+						if err := keepReplicas(ctx, h.q(), table, ownerKey(m, key), f); err != nil {
+							return err
+						}
+					}
 					if err := dropOutdated(ctx, h.q(), table, ownerKey(m, key), f, to); err != nil {
 						return err
 					}
@@ -960,14 +961,29 @@ func (d *DB) replaceAtTarget(ctx context.Context, h Handle, m *model, table stri
 // dropOutdated löscht je Schlüssel alle Stände bis auf einen: den mit der
 // höchsten aggregate_seq, bei Gleichstand den am Ziel.
 func dropOutdated(ctx context.Context, q queryer, table string, key []string, f geoFilter, to string) error {
+	_, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %[1]q AS a WHERE %[2]s AND EXISTS (
+		SELECT 1 FROM %[1]q b WHERE %[3]s AND b.geo <> a.geo AND (b.aggregate_seq > a.aggregate_seq
+			OR b.aggregate_seq = a.aggregate_seq AND (b.geo = %[4]s OR a.geo <> %[4]s AND b.geo < a.geo)))`,
+		table, f.cond, sameKey(key), sqlLit(to)), f.args...)
+	return err
+}
+
+// sameKey verbindet die Zeilen a und b mit demselben Schlüssel.
+func sameKey(key []string) string {
 	same := make([]string, len(key))
 	for i, k := range key {
 		same[i] = fmt.Sprintf("b.%q = a.%q", k, k)
 	}
-	_, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %[1]q AS a WHERE %[2]s AND EXISTS (
-		SELECT 1 FROM %[1]q b WHERE %[3]s AND b.geo <> a.geo AND (b.aggregate_seq > a.aggregate_seq
-			OR b.aggregate_seq = a.aggregate_seq AND (b.geo = %[4]s OR a.geo <> %[4]s AND b.geo < a.geo)))`,
-		table, f.cond, strings.Join(same, " AND "), sqlLit(to)), f.args...)
+	return strings.Join(same, " AND ")
+}
+
+// keepReplicas: Eine am Ziel neu projizierte Read-Model-Zeile kennt die Replikate der alten nicht.
+func keepReplicas(ctx context.Context, q queryer, table string, key []string, f geoFilter) error {
+	other := fmt.Sprintf(`FROM %q b WHERE %s AND b."geo_replicas" <> '[]'`, table, sameKey(key))
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE %[1]q AS a SET "geo_replicas" = (SELECT MAX(b."geo_replicas") %[2]s)
+		WHERE %[3]s AND a."geo_replicas" = '[]' AND EXISTS (SELECT 1 %[2]s)`,
+		table, other, f.cond), f.args...)
 	return err
 }
 

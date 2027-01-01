@@ -22,6 +22,13 @@ orm.MigrationTo(db, 3,     // Schritte von 2 nach 3; ältere MigrationTo bleiben
 ```
 
 - **Additive Änderungen** (neue Spalte/Index/Model) brauchen keinen Schritt (Auto-Diff).
+- **Gelockerte Spalten:** Wird ein Pflichtfeld zum Zeiger oder bekommt `enum`
+  weitere Werte oder entfällt, passt `Migrate` die vorhandene Spalte an, ohne
+  eigenen Schritt. Verschärft wird nie: In der Datenbank gelten die bisherigen
+  und die neuen Werte. Ältere Instanzen können danach `NULL` oder neue Werte
+  lesen. Bei großen Tabellen Sperren einplanen: SQLite baut die Tabelle in einer
+  Transaktion neu (Schreibsperre, zusätzlicher Platz), PostgreSQL prüft beim
+  Erweitern eines `enum` alle Zeilen und sperrt die Tabelle so lange.
 - **Indizes** gleicht ORM++ nach jedem Start ab, ohne Schreibzugriffe anzuhalten; die Tags `index`, `unique` und `prefix` brauchen keine neue `SchemaVersion`. Stand: `Health().Indexes`.
 - **Entfallende Felder** werden mit `deprecated` markiert, nie automatisch gelöscht.
 - **Drift-Schutz:** Modelle geändert ohne Versions-Erhöhung ⇒ Startfehler (Checksum).
