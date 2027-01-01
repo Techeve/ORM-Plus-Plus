@@ -54,6 +54,7 @@ func TestIndexSollFolgtDerAblage(t *testing.T) {
 	bis(t, "Aufbau scheitert", func() bool { return indexHealth(t, db).Err != "" })
 
 	// Ein Umbau legt die Tabelle inzwischen ohne Partitionen ab.
+	weiter := haltAbgleichAn(t, db)
 	for _, stmt := range []string{
 		`CREATE TABLE geo_konto_flach (LIKE geo_konto INCLUDING DEFAULTS)`,
 		`INSERT INTO geo_konto_flach SELECT * FROM geo_konto WHERE id = 'a'`,
@@ -63,10 +64,45 @@ func TestIndexSollFolgtDerAblage(t *testing.T) {
 	} {
 		mustExec(t, alt, stmt)
 	}
-	waitIndexes(t, db)
-	for name, ix := range catalog(t, db) {
-		if ix.unique && slices.Contains(ix.cols, "login") && slices.Contains(ix.cols, "geo") {
-			t.Errorf("Index %s gilt nur je Region: %v", name, ix.cols)
+	weiter()
+	// Auf den Katalog warten, nicht auf Health: Zwischen Aufbau und Nachprüfung
+	// vergleicht Health noch mit dem alten Soll.
+	bis(t, "Login ist über alle Regionen eindeutig", func() bool {
+		global := false
+		for _, ix := range catalog(t, db) {
+			if !ix.unique || !slices.Contains(ix.cols, "login") {
+				continue
+			}
+			if slices.Contains(ix.cols, "geo") {
+				return false
+			}
+			global = true
 		}
+		return global
+	})
+	waitIndexes(t, db)
+}
+
+// haltAbgleichAn hält den Abgleich an, nachdem er sein Soll bestimmt hat und
+// bevor er baut: Er wartet auf die Lease, die hier eine offene Transaktion hält.
+func haltAbgleichAn(t *testing.T, db *DB) (weiter func()) {
+	t.Helper()
+	if db.dial.name() != "postgres" {
+		return func() {} // YugabyteDB meldet über pg_blocking_pids nicht, wer wartet
 	}
+	tx, err := db.sql.BeginTx(context.Background(), nil)
+	mussOk(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var pid int
+	mussOk(t, tx.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid))
+	_, err = tx.Exec(`INSERT INTO ormpp_leases (name, holder, fencing_token, expires_at) VALUES ($1, 'test', 1, '')
+		ON CONFLICT (name) DO UPDATE SET fencing_token = ormpp_leases.fencing_token`, indexLease)
+	mussOk(t, err)
+	bis(t, "Abgleich wartet auf die Lease", func() bool {
+		n := 0
+		mussOk(t, db.q().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid))`, pid).Scan(&n))
+		return n > 0
+	})
+	return func() { mussOk(t, tx.Rollback()) }
 }
