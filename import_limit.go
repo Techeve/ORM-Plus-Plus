@@ -14,12 +14,13 @@ var errRecordTooLarge = fmt.Errorf("%w: Satz ist größer als %d MiB", ErrInvali
 // und hält die Bytes, bis sie abgenommen sind.
 type recordReader struct {
 	r          io.Reader
+	max        int64  // Länge eines Satzes
 	tail       []byte // gelesen, noch nicht abgenommen
 	from, read int64  // Offsets vom Anfang von tail und vom Ende des Gelesenen
 }
 
 func (r *recordReader) Read(p []byte) (int, error) {
-	room := r.from + maxRecordBytes + 1 - r.read // +1: der Umbruch davor
+	room := r.from + r.max + 1 - r.read // +1: der Umbruch davor
 	if room <= 0 {
 		return 0, errRecordTooLarge
 	}

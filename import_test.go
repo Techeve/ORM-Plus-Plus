@@ -231,6 +231,7 @@ func TestImportAbbruch(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := importTestDB(t, newTestStore(t), 3)
+	db.importBatch = 10
 
 	mandant, err := db.Tenants().Create(bg, TenantInfo{Name: "Abbruch"})
 	if err != nil {
@@ -238,7 +239,7 @@ func TestImportAbbruch(t *testing.T) {
 	}
 	ctx := WithTenant(bg, mandant.ID)
 	// Mehr als zwei Stapel: der halbe Strom hat dann schon Zeilen festgeschrieben.
-	const zeilenzahl = 2*importBatch + 100
+	zeilenzahl := 2*db.importBatch + 5
 	var vaults []*Vault
 	for i := range zeilenzahl {
 		vaults = append(vaults, &Vault{Name: fmt.Sprint(i), APIKey: "k"})

@@ -65,13 +65,14 @@ func TestSiegelSetNullLiestStapelweise(t *testing.T) {
 func TestSiegelStapelTreffenJedeZeile(t *testing.T) {
 	t.Parallel()
 	jeTopologie(t, func(t *testing.T, db *DB, ctx context.Context) {
-		abteilung, _ := kinder(t, db, ctx, 2*sealedChunk+10)
-		gross := strings.Repeat("x", batchBytes/3)
+		db.sealedChunk, db.sealedBytes = 10, 64<<10
+		abteilung, _ := kinder(t, db, ctx, 2*db.sealedChunk+10)
+		gross := strings.Repeat("x", db.sealedBytes/3)
 		for range 7 {
 			mussEinfuegen(t, db, ctx, &Mitarbeiter{Name: gross, Abteilung: &abteilung.ID})
 		}
 		n, err := Query[Mitarbeiter](db, ctx).UpdateSet(Set("Chef", nil))
-		if err != nil || n != 2*sealedChunk+17 {
+		if err != nil || n != int64(2*db.sealedChunk+17) {
 			t.Fatalf("UpdateSet: %d %v", n, err)
 		}
 		mussOk(t, Repo[Abteilung](db).Delete(ctx, abteilung.ID))

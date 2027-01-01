@@ -103,7 +103,7 @@ func TestHaengendeRegionHatEigeneFrist(t *testing.T) {
 		}
 		return nil
 	})
-	db.regionTimeout = 2 * time.Second
+	db.regionTimeout = time.Second
 	ereignisse(t, db, ctx, "aa", "bb")
 	start := time.Now()
 	db.newRegionWorker("").processOnce(context.Background())
@@ -176,7 +176,8 @@ func TestHerzschlagLaeuftBeiHaengenderRegionWeiter(t *testing.T) {
 func TestProjektionArbeitetRueckstandInStapelnAb(t *testing.T) {
 	t.Parallel()
 	db, ctx := workerRegionDB(t, nil)
-	notes := make([]any, projectBatch+100)
+	db.work.maxBatch = 50
+	notes := make([]any, 2*db.work.maxBatch+10)
 	for i := range notes {
 		notes[i] = NoteAdded{Note: "n"}
 	}

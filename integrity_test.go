@@ -446,7 +446,8 @@ func TestSiegelStelleGehoertZumHash(t *testing.T) {
 func TestSiegelUpdateSetInStapeln(t *testing.T) {
 	t.Parallel()
 	db, ctx := siegelDB(t)
-	rows := make([]*Siegel, 2*sealedChunk+3)
+	db.sealedChunk = 10
+	rows := make([]*Siegel, 2*db.sealedChunk+3)
 	for i := range rows {
 		rows[i] = neuesSiegel("s")
 	}

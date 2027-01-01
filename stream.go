@@ -87,14 +87,14 @@ func (d *DB) replayEvents(ctx context.Context, q queryer, m *model, tenant ID, d
 				args = append(args, tenant.String())
 			}
 			query += fmt.Sprintf(` ORDER BY seq LIMIT %d`, limit)
-			batch, err := fetchEventRows(ctx, q, m, query, args)
+			batch, err := d.fetchEventRows(ctx, q, m, query, args)
 			if err != nil {
 				return err
 			}
 			if len(batch) == 0 {
 				break
 			}
-			limit = nextPage(limit, batch)
+			limit = d.nextPage(limit, batch)
 			for _, r := range batch {
 				ce, err := d.readEvent(ctx, q, m, r)
 				if err != nil {

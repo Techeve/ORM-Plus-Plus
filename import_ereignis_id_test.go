@@ -40,9 +40,11 @@ func (h *haltLeser) Read(p []byte) (int, error) {
 func TestGleichzeitigeImporteTeilenKeineEreignisID(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
-	strom, agg := ticketAuszug(t, importBatch)
+	const stapel = 5
+	strom, agg := ticketAuszug(t, stapel)
 	zweiter := strings.ReplaceAll(strom, agg.String(), NewID().String())
 	db := mussStarten(t, newTestStore(t), func(db *DB) { Register[Ticket](db, EventSourced(), ticketEvents()) })
+	db.importBatch = stapel
 	a, b := neuerTenant(t, db, "A"), neuerTenant(t, db, "B")
 
 	steht, weiter, fertig := make(chan struct{}), make(chan struct{}), make(chan error, 1)
@@ -74,7 +76,7 @@ func TestGleichzeitigeImporteTeilenKeineEreignisID(t *testing.T) {
 	}
 	info, err := db.Tenants().Get(bg, a)
 	mussOk(t, err)
-	if nA, nB := zaehle(t, db, "ticket_events", a), zaehle(t, db, "ticket_events", b); nA != 0 || nB != importBatch+1 ||
+	if nA, nB := zaehle(t, db, "ticket_events", a), zaehle(t, db, "ticket_events", b); nA != 0 || nB != stapel+1 ||
 		info.Status != "importing" {
 		t.Errorf("Ereignisse A=%d B=%d, Status A %q", nA, nB, info.Status)
 	}

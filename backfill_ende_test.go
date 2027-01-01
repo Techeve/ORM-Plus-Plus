@@ -57,20 +57,24 @@ func TestBackfillStapelNachBytes(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	alt := mussStarten(t, store, kundenGen1())
-	gross := strings.Repeat("x", 3<<20)
+	const stapelBytes = 256 << 10
+	gross := strings.Repeat("x", stapelBytes*3/8)
 	for range 6 {
 		mussEinfuegen(t, alt, einzeln, &Customer{Name: "g", City: gross})
 	}
 	var aufrufe atomic.Int32
 	stapel, groesster := 0, int32(0)
 
-	neu := nlMigriere(t, store, nlZaehlend(&aufrufe), MigrationPlan{}, func() {
+	neu := nlMigriere(t, store, func(db *DB) {
+		db.backfillBytes = stapelBytes
+		nlZaehlend(&aufrufe)(db)
+	}, MigrationPlan{}, func() {
 		stapel++
 		groesster = max(groesster, aufrufe.Swap(0))
 	})
 
 	if groesster > 3 || stapel < 2 {
-		t.Fatalf("%d Stapel mit höchstens %d Zeilen zu 3 MiB", stapel, groesster)
+		t.Fatalf("%d Stapel mit höchstens %d Zeilen zu %d Byte", stapel, groesster, len(gross))
 	}
 	if n, err := Query[Account](neu, einzeln).Count(); err != nil || n != 6 {
 		t.Fatalf("%d Konten (%v), erwartet 6", n, err)

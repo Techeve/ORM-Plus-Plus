@@ -8,13 +8,17 @@ import (
 	"testing"
 )
 
-// Ein Satz über 64 MiB, zu tiefe oder nicht speicherbare Payloads lehnt der Import ab.
+// Ein Satz über der Grenze (Vorgabe 64 MiB), zu tiefe oder nicht speicherbare Payloads lehnt der Import ab.
 func TestImportBegrenztSaetze(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := pruefDB(t, newTestStore(t))
+	if db.maxRecord != 64<<20 {
+		t.Fatalf("Vorgabe %d Byte je Satz, erwartet 64 MiB", db.maxRecord)
+	}
+	db.maxRecord = 64 << 10
 	riesig := satz{"type": "row", "model": "Vault", "data": satz{"ID": NewID(), "APIKey": "k",
-		"Name": strings.Repeat("x", maxRecordBytes)}}
+		"Name": strings.Repeat("x", int(db.maxRecord))}}
 	notiz := func(data any) []satz {
 		agg := NewID()
 		return []satz{eroeffnet(db, agg), ereignisSatz(db, agg, 2, "ticket.note_added", data)}

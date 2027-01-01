@@ -146,9 +146,9 @@ const rowChangedAttempts = 25
 type staleBatch int
 
 // wait pausiert vor dem nächsten Anlauf oder gibt mit der Zeile als Fehler auf.
-func (s *staleBatch) wait(ctx context.Context, m *model, k rowKey) error {
+func (s *staleBatch) wait(ctx context.Context, m *model, k rowKey, attempts int) error {
 	*s++
-	if *s >= rowChangedAttempts {
+	if int(*s) >= attempts {
 		return fmt.Errorf("%w: %s (%s), auch nach %d Versuchen", errRowChanged, m.table, k.pkText(), *s)
 	}
 	select {
