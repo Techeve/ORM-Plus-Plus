@@ -127,6 +127,10 @@ type dialect interface {
 	swapIndex(ctx ctxType, d *DB, s indexSpec) error
 	// columnIndexes nennt die Indizes, die auf der Spalte liegen.
 	columnIndexes(q queryer, table, column string) ([]string, error)
+	// columnRules liest je Spalte, was sie verbietet.
+	columnRules(q queryer, table string) (map[string]columnRule, error)
+	// relax lockert eine Tabelle auf das, was want zulässt.
+	relax(ctx ctxType, d *DB, table string, want map[string]columnLeeway) error
 	// blobColumns nennt die Binärspalten einer Tabelle.
 	blobColumns(q queryer, table string) ([]string, error)
 	// lockGeoSeq serialisiert die Vergabe der Geo-Sequenz eines Event-Logs

@@ -212,14 +212,7 @@ func (d *DB) typeName(ctx context.Context, q queryer, id int64) (string, error) 
 // ES-Modelle und lädt das Typ-Wörterbuch.
 func (d *DB) bootstrapEventTypes(ctx context.Context) error {
 	var declared []string
-	for _, m := range d.reg.ordered {
-		if m.kind != kindEventSourced {
-			continue
-		}
-		m.es.prefix = d.opts.eventTypePrefix
-		if m.es.prefix == "" {
-			m.es.prefix = strings.ReplaceAll(m.goType.PkgPath(), "/", ".")
-		}
+	for _, m := range d.eventModels() {
 		for _, decl := range m.es.decls {
 			declared = append(declared, m.es.fullType(decl.name, decl.version))
 		}

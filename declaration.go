@@ -127,7 +127,7 @@ func (r *registry) checkRules(m *model, rule string, sets [][]string) {
 func (r *registry) checkColumns(m *model) {
 	engine := map[string]bool{
 		"geo":          true,
-		"geo_replicas": m.kind == kindCRUD && m.opts.geoMode == geoFlexible,
+		"geo_replicas": m.opts.geoMode == geoFlexible,
 		"tenant_id":    m.tenanted(),
 	}
 	for _, f := range m.fields {
@@ -141,17 +141,23 @@ func (r *registry) checkColumns(m *model) {
 	}
 }
 
-// checkTableNames: PostgreSQL kürzt lange Namen. Zwei Tabellen, die danach gleich
-// heißen, wären dieselbe, ohne dass das Anlegen scheiterte.
+// checkTableNames: Keine zwei Modelle teilen sich eine Tabelle, Neben- und
+// Partitionstabellen eingeschlossen. PostgreSQL kürzt lange Namen, ohne dass das Anlegen scheiterte.
 func (d *DB) checkTableNames() error {
-	owned := map[string]string{}
+	type owner struct{ model, table string }
+	owned := map[string]owner{}
 	for _, m := range d.reg.ordered {
 		for _, name := range d.tableNames(m) {
 			short := clipName(name, pgMaxName)
-			if other, taken := owned[short]; taken && other != name {
-				return fmt.Errorf("orm: %s: Modellname zu lang — %s und %s hießen auf PostgreSQL beide %s", m.name, other, name, short)
+			other, taken := owned[short]
+			if taken && other.table != name {
+				return fmt.Errorf("orm: %s: Modellname zu lang — %s und %s hießen auf PostgreSQL beide %s",
+					m.name, other.table, name, short)
 			}
-			owned[short] = name
+			if taken && other.model != m.name {
+				return fmt.Errorf("orm: %s und %s beanspruchen beide die Tabelle %s", other.model, m.name, name)
+			}
+			owned[short] = owner{m.name, name}
 		}
 	}
 	return nil
