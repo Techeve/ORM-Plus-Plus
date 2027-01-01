@@ -1,0 +1,91 @@
+SET yb_wait_for_backends_catalog_version_timeout = 60000;
+
+SELECT c.relname, t.relname, x.indisunique, x.indisvalid AND x.indisready,
+			EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid),
+			NOT EXISTS (SELECT 1 FROM pg_inherits h
+				JOIN pg_class ci ON ci.oid = h.inhrelid
+				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
+				JOIN pg_class ct ON ct.oid = cx.indrelid
+				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct'::pg_catalog.text)::boolean, false),
+			COALESCE(a.attname, '')
+		FROM pg_index x
+		JOIN pg_class c ON c.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		CROSS JOIN LATERAL pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+		WHERE t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND k.ord <= x.indnkeyatts
+		ORDER BY c.relname, k.ord;
+
+SELECT c.relname, t.relname, x.indisunique, x.indisvalid AND x.indisready,
+			EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid),
+			NOT EXISTS (SELECT 1 FROM pg_inherits h
+				JOIN pg_class ci ON ci.oid = h.inhrelid
+				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
+				JOIN pg_class ct ON ct.oid = cx.indrelid
+				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct'::pg_catalog.text)::boolean, false),
+			COALESCE(a.attname, '')
+		FROM pg_index x
+		JOIN pg_class c ON c.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		CROSS JOIN LATERAL pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+		WHERE t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND k.ord <= x.indnkeyatts
+		ORDER BY c.relname, k.ord;
+
+SELECT relkind FROM pg_class
+		WHERE relname = $1 AND relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
+		  AND relkind IN ('r', 'p');
+-- args: "golden_project"
+
+CREATE INDEX CONCURRENTLY "ixn_6245c8b2e85b844c" ON "golden_project" ("tenant_id", "status", "created_at");
+
+SELECT c.relname, t.relname, x.indisunique, x.indisvalid AND x.indisready,
+			EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid),
+			NOT EXISTS (SELECT 1 FROM pg_inherits h
+				JOIN pg_class ci ON ci.oid = h.inhrelid
+				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
+				JOIN pg_class ct ON ct.oid = cx.indrelid
+				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct'::pg_catalog.text)::boolean, false),
+			COALESCE(a.attname, '')
+		FROM pg_index x
+		JOIN pg_class c ON c.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		CROSS JOIN LATERAL pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+		WHERE t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND k.ord <= x.indnkeyatts
+		ORDER BY c.relname, k.ord;
+
+SELECT relkind FROM pg_class
+		WHERE relname = $1 AND relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid
+		  AND relkind IN ('r', 'p');
+-- args: "golden_project"
+
+SET LOCAL lock_timeout = '3s'; DROP INDEX IF EXISTS "ix_golden_project_status_created_at";
+
+SET LOCAL lock_timeout = '3s'; ALTER INDEX "ixn_6245c8b2e85b844c" RENAME TO "ix_golden_project_status_created_at";
+
+SELECT c.relname, t.relname, x.indisunique, x.indisvalid AND x.indisready,
+			EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = x.indexrelid),
+			NOT EXISTS (SELECT 1 FROM pg_inherits h
+				JOIN pg_class ci ON ci.oid = h.inhrelid
+				JOIN pg_index cx ON cx.indexrelid = h.inhrelid
+				JOIN pg_class ct ON ct.oid = cx.indrelid
+				WHERE h.inhparent = x.indexrelid AND ci.reltablespace <> ct.reltablespace),
+			-- indnullsnotdistinct kennt erst PostgreSQL 15, über JSON auch ältere Server.
+			x.indpred IS NOT NULL OR COALESCE((pg_catalog.to_jsonb(x)->>'indnullsnotdistinct'::pg_catalog.text)::boolean, false),
+			COALESCE(a.attname, '')
+		FROM pg_index x
+		JOIN pg_class c ON c.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		CROSS JOIN LATERAL pg_catalog.unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+		LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+		WHERE t.relnamespace = pg_catalog.current_schema()::pg_catalog.regnamespace::pg_catalog.oid AND k.ord <= x.indnkeyatts
+		ORDER BY c.relname, k.ord;
+
+RESET yb_wait_for_backends_catalog_version_timeout;
