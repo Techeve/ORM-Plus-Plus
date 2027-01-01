@@ -1,0 +1,1 @@
+ALTER TABLE "golden_project" ALTER COLUMN "note" DROP NOT NULL, ALTER COLUMN "status" DROP NOT NULL, ADD CHECK ("status" IN ('draft', 'it''s', 'published')), DROP CONSTRAINT IF EXISTS "golden_project_status_check";
