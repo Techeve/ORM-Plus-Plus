@@ -68,6 +68,10 @@ Conditions: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
 names**; unknown fields ⇒ error at build time, not at runtime. The tenant
 filter (and geo scope) is **always** injected automatically.
 
+`Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set. A
+pointer field stores the zero time, the zero ID and `nil` bytes as `NULL`: there
+`Eq`, `Ne` and `In` treat such values like `nil`.
+
 `And()` without conditions matches every row, `Or()` and `In` without values
 match none. A negative `Limit` or `Offset` is an error (`ErrInvalidValue`).
 `In` takes at most 65535 values, `Like` and `Prefix` patterns at most 1000

@@ -36,7 +36,7 @@ type Cond struct {
 	children []Cond
 }
 
-// Eq: Feld = Wert; mit nil: Feld ist leer.
+// Eq: Feld = Wert; mit nil oder einem Wert, den das Feld als NULL speichert: Feld ist leer.
 func Eq(field string, v any) Cond { return Cond{op: "cmp", field: field, cmp: "=", value: v} }
 
 // Ne: Feld <> Wert; mit nil: Feld ist belegt. Leere Felder trifft Ne sonst nicht.
@@ -248,7 +248,11 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 		}
 		switch c.op {
 		case "cmp":
-			v, err := encodeQueryValue(f, c.value)
+			encode := encodeQueryValue
+			if c.cmp == "=" || c.cmp == "<>" {
+				encode = encodeEquality
+			}
+			v, err := encode(f, c.value)
 			if err != nil {
 				return "", nil, err
 			}
@@ -274,7 +278,7 @@ func (q *queryBuilder[T]) condSQL(c Cond) (string, []any, error) {
 			}
 			vals := make([]any, len(c.values))
 			for i, raw := range c.values {
-				if vals[i], err = encodeQueryValue(f, raw); err != nil {
+				if vals[i], err = encodeEquality(f, raw); err != nil {
 					return "", nil, err
 				}
 			}
@@ -393,6 +397,31 @@ func (q *queryBuilder[T]) lookupInSQL(f *field, cell cellRef, sought []any) (str
 	}
 	expr, args := inSQL(q.r.h.db().dial, f.lookupColumn(), kBlob, vals)
 	return expr, args, nil
+}
+
+// encodeEquality ist encodeQueryValue für Eq, Ne und In: Was als NULL gespeichert ist,
+// sucht nach NULL.
+func encodeEquality(f *field, v any) (any, error) {
+	if storedAsNull(f, v) {
+		return nil, nil
+	}
+	return encodeQueryValue(f, v)
+}
+
+// storedAsNull: encodeField speichert die leere Zeit, die leere ID und nil-Bytes in
+// einem Feld ohne NOT NULL als NULL.
+func storedAsNull(f *field, v any) bool {
+	rv := reflect.Indirect(reflect.ValueOf(v))
+	if f.notNull || !rv.IsValid() {
+		return false
+	}
+	switch val := rv.Interface().(type) {
+	case ID:
+		return f.dk == dID && val.IsZero()
+	case time.Time:
+		return f.dk == dTime && val.IsZero()
+	}
+	return f.dk == dBytes && rv.Kind() == reflect.Slice && rv.IsNil()
 }
 
 // encodeQueryValue wandelt Query-Parameter passend zur Spalte (ID→TEXT usw.).

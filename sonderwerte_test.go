@@ -239,10 +239,7 @@ func zeitFaelle() []sonderfall {
 		"vor 1970": utc(1969, 12, 31),
 	} {
 		wert := at
-		out = append(out, ja(name, "Zeit", at))
-		if !at.IsZero() { // die Nullzeit im Zeigerfeld prüft TestNullzeitUndNullIDSindAbfragbar
-			out = append(out, ja(name, "OptZeit", &wert))
-		}
+		out = append(out, ja(name, "Zeit", at), ja(name, "OptZeit", &wert))
 	}
 	for name, at := range map[string]time.Time{
 		"Jahr 10000": utc(10000, 1, 1), "Jahr -1": utc(-1, 12, 31),
@@ -259,6 +256,7 @@ func idFaelle() []sonderfall {
 	return []sonderfall{
 		ja("Null-ID", "Ziel", ID{}), ja("neue", "Ziel", neu), ja("höchste", "Ziel", hoechste),
 		ja("neue", "OptZiel", &neu), ja("höchste", "OptZiel", &hoechste), ja("NULL", "OptZiel", (*ID)(nil)),
+		ja("Null-ID", "OptZiel", &ID{}),
 	}
 }
 
@@ -294,7 +292,8 @@ func jsonFaelle() []sonderfall {
 // --- Vergleich ---
 
 // gleichWert: got ist der geschriebene Wert. Gleich gelten nur die Nullzeit im
-// Pflichtfeld in jeder Zone, ein Zeiger auf nil-Bytes wie NULL und JSON nach Inhalt.
+// Pflichtfeld in jeder Zone, ein Zeiger auf nil-Bytes, die Nullzeit oder die Null-ID
+// wie NULL und JSON nach Inhalt.
 func gleichWert(feld string, want, got any) bool {
 	if slices.Contains(jsonFelder, feld) {
 		return jsonGleich(want, got)
@@ -304,7 +303,16 @@ func gleichWert(feld string, want, got any) bool {
 		return w.Equal(got.(time.Time))
 	case *time.Time:
 		g := got.(*time.Time)
-		return w == nil && g == nil || w != nil && g != nil && w.Equal(*g)
+		if w == nil || w.IsZero() {
+			return g == nil
+		}
+		return g != nil && w.Equal(*g)
+	case *ID:
+		g := got.(*ID)
+		if w == nil || w.IsZero() {
+			return g == nil
+		}
+		return g != nil && *w == *g
 	case []byte:
 		return bytes.Equal(w, got.([]byte))
 	case *[]byte:
@@ -532,8 +540,7 @@ func TestSonderwerteAbfragen(t *testing.T) {
 	db, _, ctx := sonderDB(t)
 	faelle, zeilen := legeSonderfaelleAb(t, db, ctx)
 	for i, f := range faelle {
-		// Eq mit Zeiger auf nil prüft TestZeigerWerteSindAbfragbar.
-		if abfragbar(f.feld) && f.name != zeigerAufNil {
+		if abfragbar(f.feld) {
 			pruefeGleichheit(t, db, ctx, f, zeilen[i].ID)
 		}
 	}
@@ -945,15 +952,53 @@ func TestSuchwertAlterFormOhneIndexschluessel(t *testing.T) {
 }
 
 func TestZeigerWerteSindAbfragbar(t *testing.T) {
-	t.Skip("offen: Eq mit dem geschriebenen Zeigerwert soll die Zeile finden")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	var nichts []byte
 	geschrieben := &Sonderblatt{OptZeit: &time.Time{}, OptZiel: &ID{}, OptBytes: &nichts}
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, geschrieben))
 	for feld, wert := range map[string]any{"OptZeit": &time.Time{}, "OptZiel": &ID{}, "OptBytes": &nichts} {
-		if n, err := Query[Sonderblatt](db, ctx).Where(Eq(feld, wert)).Count(); err != nil || n != 1 {
-			t.Errorf("%s: %d Treffer (%v), erwartet 1", feld, n, err)
+		for name, fall := range map[string]struct {
+			c    Cond
+			want int64
+		}{"Eq": {Eq(feld, wert), 1}, "Ne": {Ne(feld, wert), 0}, "In": {In(feld, wert), 1}} {
+			if n, err := Query[Sonderblatt](db, ctx).Where(fall.c).Count(); err != nil || n != fall.want {
+				t.Errorf("%s %s: %d Treffer (%v), erwartet %d", name, feld, n, err, fall.want)
+			}
+		}
+	}
+}
+
+// Nur Gleichheit fragt nach NULL: Ein Vergleich rechnet mit dem Wert selbst, und Felder
+// mit NOT NULL speichern ihn als Wert.
+func TestLeerwerteInBedingungen(t *testing.T) {
+	t.Parallel()
+	db, _, ctx := sonderDB(t)
+	jetzt, ziel := time.Now(), NewID()
+	var ohne ID
+	var nichts []byte
+	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, &Sonderblatt{}))
+	mussOk(t, Repo[Sonderblatt](db).Insert(ctx,
+		&Sonderblatt{Zeit: jetzt, OptZeit: &jetzt, Ziel: ziel, OptZiel: &ziel, Bytes: []byte{1}}))
+	for name, fall := range map[string]struct {
+		c    Cond
+		want int64
+	}{
+		"Eq Zeit":           {Eq("OptZeit", time.Time{}), 1},
+		"Ne ID":             {Ne("OptZiel", ohne), 1},
+		"Eq Bytes":          {Eq("OptBytes", nichts), 2},
+		"In mit Wert":       {In("OptZeit", time.Time{}, jetzt), 2},
+		"Gt leere Zeit":     {Gt("OptZeit", time.Time{}), 1},
+		"Gte leere ID":      {Gte("OptZiel", ohne), 1},
+		"Lte leere Zeit":    {Lte("OptZeit", time.Time{}), 0},
+		"Eq Zeit NOT NULL":  {Eq("Zeit", time.Time{}), 1},
+		"Eq ID NOT NULL":    {Eq("Ziel", ohne), 1},
+		"Eq Bytes NOT NULL": {Eq("Bytes", nichts), 1},
+		"In ID NOT NULL":    {In("Ziel", ohne, ziel), 2},
+		"Ne Bytes NOT NULL": {Ne("Bytes", nichts), 1},
+	} {
+		if n, err := Query[Sonderblatt](db, ctx).Where(fall.c).Count(); err != nil || n != fall.want {
+			t.Errorf("%s: %d Treffer (%v), erwartet %d", name, n, err, fall.want)
 		}
 	}
 }
