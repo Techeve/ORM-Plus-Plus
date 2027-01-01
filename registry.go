@@ -199,6 +199,8 @@ type registry struct {
 	byName  map[string]*model
 	ordered []*model // Registrierungsreihenfolge
 	errs    []error
+
+	resolved int // so viele Modelle hat resolve aufgelöst
 }
 
 func newRegistry() *registry {
@@ -553,9 +555,14 @@ func (r *registry) resolve() error {
 	if len(r.errs) > 0 {
 		return joinErrs(r.errs)
 	}
+	// Migrate darf mehrmals laufen. Ab dem ersten Mal lesen andere Goroutinen die
+	// Modelle, sie ändern sich dann nicht mehr.
+	if r.resolved == len(r.ordered) {
+		return nil
+	}
 	var errs []error
 	for _, m := range r.ordered {
-		m.referencedBy = nil // Migrate darf mehrmals laufen
+		m.referencedBy = nil
 	}
 	for _, m := range r.ordered {
 		for _, f := range m.fields {
@@ -595,6 +602,7 @@ func (r *registry) resolve() error {
 		m.buildSQL()
 		m.textKeys = textKeys(m)
 	}
+	r.resolved = len(r.ordered)
 	return nil
 }
 
