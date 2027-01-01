@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -300,4 +301,44 @@ func TestKatalogLesenInTransaktionWiederholtNicht(t *testing.T) {
 	if !isRetryable(err) || quelle.abfragen.Load() != 1 {
 		t.Fatalf("err=%v nach %d Abfragen, erwartet den Abbruch nach einer", err, quelle.abfragen.Load())
 	}
+}
+
+// Offene Verbindungen kennen noch die Anweisungen für den früheren Spaltentyp:
+// Ändert ihn eine andere Instanz, merkt die Anwendung davon nichts.
+func TestTypwechselDerSpalteImBetrieb(t *testing.T) {
+	t.Parallel()
+	type Zettel struct {
+		ID   ID `orm:"pk"`
+		Text string
+	}
+	store := newTestStore(t)
+	setup := func(db *DB) { Register[Zettel](db, CRUD()) }
+	db := mussStarten(t, store, setup)
+	if db.dial.name() == "sqlite" {
+		t.Skip("SQLite kennt keine festen Spaltentypen")
+	}
+	schreibenUndLesen := func() {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				z := &Zettel{Text: "text"}
+				if err := Repo[Zettel](db).Insert(einzelTenant, z); err != nil {
+					t.Errorf("Insert: %v", err)
+					return
+				}
+				if got, err := Repo[Zettel](db).Get(einzelTenant, z.ID); err != nil || got.Text != "text" {
+					t.Errorf("Get: %v", err)
+				}
+				if err := db.Tx(einzelTenant, func(tx Tx) error {
+					return Repo[Zettel](tx).Insert(einzelTenant, &Zettel{Text: "in der Tx"})
+				}); err != nil {
+					t.Errorf("Tx: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	schreibenUndLesen()
+	mustExec(t, mussStarten(t, store, setup), `ALTER TABLE zettel ALTER COLUMN text TYPE BYTEA USING convert_to(text, 'UTF8')`)
+	schreibenUndLesen()
 }

@@ -53,6 +53,15 @@ func isCatalogLag(err error) bool {
 		(strings.Contains(pgErr.Message, "MISMATCHED_SCHEMA") || strings.Contains(pgErr.Message, "schema version mismatch"))
 }
 
+// isStalePlan: Die Verbindung hat die Anweisung noch für den früheren Spaltentyp
+// vorbereitet, eine andere Instanz hat ihn geändert. Ausgeführt ist nichts, und
+// pgx verwirft die Vorbereitung mit dem Fehler.
+func isStalePlan(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && (pgErr.Code == "42804" ||
+		pgErr.Code == "0A000" && strings.Contains(pgErr.Message, "cached plan"))
+}
+
 // retryConflicts führt op aus und wiederholt es bei Konfliktabbrüchen mit
 // wachsender Wartezeit samt Jitter (gleichzeitige Verlierer sollen nicht im
 // Gleichschritt erneut kollidieren). Ein beendeter Kontext bricht sofort ab.
@@ -61,7 +70,7 @@ func retryConflicts(ctx context.Context, op func() error) error {
 	wait := retryBackoff
 	for attempt := 1; ; attempt++ {
 		err := op()
-		if err == nil || !isRetryable(err) {
+		if err == nil || !isRetryable(err) && !isStalePlan(err) {
 			return err
 		}
 		if attempt >= retryAttempts && (!isCatalogLag(err) || time.Since(start) >= catalogLagWait) {
