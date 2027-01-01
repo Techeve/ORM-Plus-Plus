@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -71,15 +70,6 @@ var kernYugabyte = strings.Fields(`
 	HoldLease Reaktor AusfallEinerRegionHaeltNachbarnNichtAuf
 	HaengendeRegionHatEigeneFrist
 `)
-
-// nurKern überspringt auf Wunsch alles außerhalb der Auswahl.
-func nurKern(t testing.TB) {
-	t.Helper()
-	name, _, _ := strings.Cut(t.Name(), "/")
-	if os.Getenv("ORMPP_TEST_UMFANG") == "kern" && !slices.Contains(kernYugabyte, strings.TrimPrefix(name, "Test")) {
-		t.Skip("gehört nicht zur Kernauswahl")
-	}
-}
 
 // Ein umbenannter Test darf nicht still aus der Auswahl fallen.
 func TestKernauswahlNenntVorhandeneTests(t *testing.T) {

@@ -98,58 +98,8 @@ test:
       - coverage.txt
     expire_in: 1 week
 
-# Identische Verhaltenssuite gegen YugabyteDB (YSQL).
-#
-# YugabyteDB ist deutlich langsamer als PostgreSQL — jede DDL laeuft ueber
-# den Konsens des Einzelknotens. Die Suite braucht hier ein Vielfaches der
-# Postgres-Laufzeit, deshalb ein eigener Job-Timeout und ein passender
-# -timeout fuer `go test` (dessen Default sind ebenfalls 10 Minuten, sonst
-# bricht die Suite von innen ab, bevor der Job-Timeout greift).
-test-yugabyte:
-  stage: test
-  image: golang:1.26
-  # Unter der Runner-Obergrenze (30 min) bleiben, und -timeout darunter:
-  # laeuft die Suite fest, soll GO abbrechen und einen Goroutine-Dump
-  # hinterlassen. Schlaegt stattdessen der Runner zu, endet der Job
-  # wortlos — genau ohne die Diagnose, die man dann braucht.
-  timeout: 28m
-  # Rund 22 Tests je Teil: Die Runner schwanken bis zum 2,5-Fachen, und jeder
-  # Teil soll auch auf dem langsamsten deutlich unter dem Limit bleiben (dort
-  # zuletzt knapp 15 Minuten). Waechst die Suite, waechst diese Zahl mit.
-  parallel: 32
-  <<: *go-cache-lesend
-  services:
-    - name: yugabytedb/yugabyte:2025.2.9.1-b3
-      alias: yugabyte
-      command: ["bin/yugabyted", "start", "--background=false"]
-  variables:
-    ORMPP_TEST_BACKEND: yugabyte
-    ORMPP_TEST_DSN: postgres://yugabyte@yugabyte:5433/yugabyte
-  script:
-    # Auf die Bereitschaft wartet die Suite selbst (warteAufBackend in
-    # backend_test.go): ein offener TCP-Port ist kein Nachweis, YugabyteDB
-    # nimmt ihn entgegen, bevor YSQL Verbindungen annimmt.
-    #
-    # Bewusst -parallel 1. Die Tests sind unabhaengig (eigenes Schema je
-    # Test), und auf SQLite/PostgreSQL bringt Nebenlaeufigkeit das 2,5- bis
-    # 3-Fache. Ein YugabyteDB-EINZELKNOTEN traegt sie nicht:
-    #   - Tablets werden nach DROP SCHEMA nur asynchron freigegeben; die
-    #     Suite legt ueber 1200 kurzlebige Tabellen an und laeuft in das
-    #     vom Master durchgesetzte "safe system maximum" (543 Tablets).
-    #     Nachgemessen: bei -parallel 4 endete der Lauf auf exakt 543.
-    #   - Gleichzeitige DDL erzeugt Katalogfehler ("pg_attribute catalog is
-    #     missing", MISMATCHED_SCHEMA), die kein Retry sauber abfaengt.
-    # Ein echter Mehr-Knoten-Cluster hat beide Grenzen nicht — der
-    # Testcontainer ist hier der begrenzende Faktor, nicht die Bibliothek.
-    - go test -race -c -o yb.test .
-    - TESTS=$(./yb.test -test.list '^Test' | awk -v n="$CI_NODE_TOTAL" -v i="$CI_NODE_INDEX" 'NR % n == i % n' | paste -sd'|' -)
-    - test -n "$TESTS"
-    - ./yb.test -test.timeout 22m -test.parallel 1 -test.run "^($TESTS)\$"
-  # Nicht im Standardlauf: Die Suite kostet hier knapp vier Stunden Rechenzeit.
-  # Vor groesseren Versionen und nach Aenderungen am YugabyteDB-Teil von Hand:
-  #   glab ci run -b develop --variables-env YUGABYTE:true
-  rules:
-    - if: $YUGABYTE == "true"
+# YugabyteDB läuft bewusst nicht hier: Die Suite braucht dort Stunden. Wann und
+# wie sie läuft, steht in AGENTS.md, Abschnitt 7 (scripts/yugabyte-test.sh).
 
 # Das fertige Image muss mit mindestens der Go-Version aus go.mod gebaut sein.
 lint:

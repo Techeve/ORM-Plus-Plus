@@ -189,10 +189,30 @@ go vet ./...
 golangci-lint run ./...
 govulncheck ./...                        # bekannte Schwachstellen in Abhängigkeiten
 
-# Gegen PostgreSQL/YugabyteDB (docker compose up -d):
+go test -run Golden ./...                # nur die Vorlagen, ohne Datenbank
+go test -run Golden -update .            # Vorlagen neu schreiben, danach den Diff lesen
+
+# Gegen PostgreSQL (docker compose up -d):
 ORMPP_TEST_BACKEND=postgres ORMPP_TEST_DSN="postgres://orm:orm@localhost:5433/orm" go test -race ./...
-ORMPP_TEST_BACKEND=yugabyte ORMPP_TEST_DSN="postgres://yugabyte@localhost:5434/yugabyte" go test -race ./...
+
+# Gegen YugabyteDB, in eigenen Containern:
+scripts/yugabyte-test.sh                 # Kernauswahl (kern_test.go)
+scripts/yugabyte-test.sh --voll          # ganze Suite
 ```
+
+Was wo läuft:
+
+- **Code-Tests zuerst.** Erzeugtes SQL und gespeicherte Formate prüft ein
+  Golden-Test (`golden_*_test.go`), ungewöhnliche Werte die gemeinsame Liste in
+  `sonderwerte_test.go`, Datenbankfehler der Ersatztreiber in
+  `fehlertreiber_test.go`. Eine Datenbank braucht ein Test nur, wenn es auf ihr
+  Verhalten ankommt.
+- **Die CI** prüft SQLite und PostgreSQL.
+- **YugabyteDB stoßen wir selbst an:** die Kernauswahl, wenn sich eine Vorlage
+  unter `testdata/golden/yugabyte` ändert oder eine neue YugabyteDB-Version
+  kommt, die ganze Suite vor jeder größeren Version und vor einem Einsatz dort.
+- **Kein Test über 2 Sekunden** auf SQLite. Mengen und Fristen über die
+  vorhandenen Stellgrößen senken, auf Bedingungen warten statt auf die Uhr.
 
 Die Verhaltens-Testsuite läuft **unverändert** gegen alle drei Backends —
 keine backend-spezifischen Assertions einbauen.

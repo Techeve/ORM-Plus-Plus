@@ -55,7 +55,7 @@ arbeite() {
   for paket in "$arbeit"/offen/*; do
     name=$(basename "$paket")
     mv "$paket" "$arbeit/log/$name.tests" 2>/dev/null || continue
-    dock exec -w /tmp -e ORMPP_TEST_BACKEND=yugabyte -e ORMPP_TEST_UMFANG="$umfang" \
+    dock exec -w /tmp -e ORMPP_TEST_BACKEND=yugabyte \
       -e ORMPP_TEST_DSN=postgres://yugabyte@yb:5433/yugabyte "$lauf-$1" \
       ./orm.test -test.v -test.parallel 1 -test.timeout 25m \
       -test.run "^($(paste -sd'|' "$arbeit/log/$name.tests"))\$" \
@@ -68,8 +68,14 @@ GOWORK=off GOOS=linux GOARCH=${GOARCH:-amd64} CGO_ENABLED=0 go test -vet=off -c 
 echo "Starte $anzahl Container mit YugabyteDB $version"
 for i in $(seq "$anzahl"); do starte "$i"; done
 
-dock exec "$lauf-1" /tmp/orm.test -test.list "$muster" </dev/null | grep '^Test' >"$arbeit/alle"
-split -l 10 -a 3 "$arbeit/alle" "$arbeit/offen/"
+if [ "$umfang" = kern ]; then
+  sed -n '/^var kernYugabyte/,/^.)/p' kern_test.go | grep -oE '\b[A-Z][A-Za-z0-9]+\b' | grep -v '^Fields$' |
+    sed 's/^/Test/' | grep -E "$muster" >"$arbeit/alle"
+else
+  dock exec "$lauf-1" /tmp/orm.test -test.list "$muster" </dev/null | grep '^Test' >"$arbeit/alle"
+fi
+# Kleine Pakete: Ein langsames am Ende hält dann nur kurz auf.
+split -l 4 -a 3 "$arbeit/alle" "$arbeit/offen/"
 echo "$(wc -l <"$arbeit/alle" | tr -d ' ') Tests, Umfang $umfang, Protokolle in $arbeit/log"
 for i in $(seq "$anzahl"); do arbeite "$i" & done
 wait

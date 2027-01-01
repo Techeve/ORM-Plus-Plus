@@ -22,7 +22,6 @@ import (
 //
 //	ORMPP_TEST_BACKEND=sqlite (Default) | postgres | yugabyte
 //	ORMPP_TEST_DSN=postgres://… (für postgres/yugabyte, siehe docker-compose.yml)
-//	ORMPP_TEST_UMFANG=kern (nur die Auswahl aus kern_test.go)
 //
 // Auf Postgres/Yugabyte bekommt jeder Test ein eigenes Schema (search_path)
 // und räumt es am Ende weg — die Verhaltenssuite ist backend-identisch.
@@ -34,7 +33,6 @@ func newTestStore(t testing.TB) func() Driver {
 		file := filepath.Join(t.TempDir(), "test.db")
 		return func() Driver { return SQLite(file) }
 	case "postgres", "yugabyte":
-		nurKern(t)
 		dsn := os.Getenv("ORMPP_TEST_DSN")
 		if dsn == "" {
 			t.Fatalf("ORMPP_TEST_DSN fehlt für Backend %q", backend)
