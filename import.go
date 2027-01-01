@@ -58,7 +58,8 @@ import (
 //     Aggregat beieinander und lückenlos ab 1, speicherbare Werte, enum und
 //     unique, höchstens 64 MiB je Satz.
 //   - Aggregate, Zeilen- und Ereignis-IDs gehören über alle Regionen nur einem
-//     Tenant; sonst ErrUniqueConflict.
+//     Tenant; sonst ErrUniqueConflict. Von zwei gleichzeitigen Importen mit
+//     denselben IDs gelingt höchstens der zuerst fertige.
 //   - Verweise gelten nur innerhalb des Tenants (ErrInvalidReference). Ein
 //     Ziel, das es nirgends gibt und auf das kein Fremdschlüssel zeigt
 //     (ES-Aggregat, partitioniertes Ziel), ist ein verwaister Verweis aus dem
@@ -104,6 +105,7 @@ type importJob struct {
 	changed  bool           // es wurde schon gelöscht oder geschrieben
 
 	olderTypes map[string]bool // ältere Ereignisversionen, die noch ins Wörterbuch müssen
+	eventIDs   map[ID]bool     // die eingespielten Ereignisse
 }
 
 func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportOption) (*importJob, error) {
@@ -152,12 +154,15 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 	if err := j.mark(ctx); err != nil {
 		return err
 	}
-	if err := j.write(ctx, replay); err != nil {
+	err = j.write(ctx, replay)
+	if err == nil {
+		err = j.unmark(ctx, "", j.recheckEventIDs)
+	}
+	if err != nil {
 		j.discardEvents(ctx)
 		j.abandon(ctx)
-		return err
 	}
-	return j.unmark(ctx, "")
+	return err
 }
 
 // registerOlderTypes trägt die älteren Versionen des geprüften Stroms ein.
@@ -281,6 +286,7 @@ func (j *importJob) load(ctx context.Context, r io.Reader) error {
 	if j.digest != nil && !bytes.Equal(j.digest, s.digest.Sum(nil)) {
 		return invalidExport("der Strom hat sich zwischen Prüfung und Einspielen geändert")
 	}
+	j.eventIDs = s.eventIDs
 	for part := range slices.Chunk(links, importBatch) {
 		var orphans map[string]int
 		err := d.Tx(ctx, func(tx Tx) (err error) {

@@ -74,8 +74,9 @@ func (j *importJob) claimIDs(ctx context.Context, q queryer, p *pending) error {
 }
 
 // checkEventIDs: Kein anderer Tenant darf eine Ereignis-ID des Stroms tragen. Ein
-// Durchgang durch Log und Archiv, einen Index darauf gibt es nicht.
-func (j *importJob) checkEventIDs(ctx context.Context, ids map[ID]bool) error {
+// Durchgang durch Log und Archiv, einen Index darauf gibt es nicht. where
+// beschränkt, welche anderen Tenants zählen.
+func (j *importJob) checkEventIDs(ctx context.Context, q queryer, ids map[ID]bool, where string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -83,16 +84,16 @@ func (j *importJob) checkEventIDs(ctx context.Context, ids map[ID]bool) error {
 		if m.kind != kindEventSourced || !m.tenanted() {
 			continue
 		}
-		if err := j.checkLogIDs(ctx, m, ids); err != nil {
+		if err := j.checkLogIDs(ctx, q, m, ids, where); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (j *importJob) checkLogIDs(ctx context.Context, m *model, ids map[ID]bool) error {
-	rows, err := j.t.d.qr().QueryContext(ctx,
-		fmt.Sprintf(`SELECT event_id FROM %s WHERE tenant_id <> ?`, esEventsFrom(m, true)), j.id.String())
+func (j *importJob) checkLogIDs(ctx context.Context, q queryer, m *model, ids map[ID]bool, where string) error {
+	rows, err := q.QueryContext(ctx,
+		fmt.Sprintf(`SELECT event_id FROM %s WHERE tenant_id <> ?%s`, esEventsFrom(m, true), where), j.id.String())
 	if err != nil {
 		return err
 	}
@@ -107,6 +108,20 @@ func (j *importJob) checkLogIDs(ctx context.Context, m *model, ids map[ID]bool) 
 		}
 	}
 	return rows.Err()
+}
+
+// recheckEventIDs prüft vor dem Freigeben noch einmal: Ein gleichzeitiger Import
+// kann dieselben IDs geschrieben haben. Wer noch importiert, zählt nicht, er
+// prüft selbst, sobald er fertig ist.
+func (j *importJob) recheckEventIDs(ctx context.Context, q queryer) error {
+	if len(j.eventIDs) == 0 {
+		return nil
+	}
+	if err := lockAggregateIDs(ctx, q); err != nil {
+		return err
+	}
+	return j.checkEventIDs(ctx, q, j.eventIDs,
+		` AND tenant_id NOT IN (SELECT tenant_id FROM ormpp_tenant_imports)`)
 }
 
 // keyColumns nennt, wo die Schlüssel eines Models stehen.
