@@ -118,6 +118,9 @@ type esInfo struct {
 
 	stateOnce sync.Once
 	lossy     bool // der Standard-Snapshot verlöre Felder, siehe snapshots
+
+	formOnce sync.Once
+	mark     []byte // Anfang des Standard-Snapshots, siehe formMark
 }
 
 func (es *esInfo) fullType(name string, v int) string {

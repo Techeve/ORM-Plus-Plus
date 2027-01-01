@@ -117,8 +117,9 @@ func TestSnapshotOhneSolcheFelderBleibtReinesJSON(t *testing.T) {
 	mussOk(t, db.maybeSnapshot(context.Background(), modelVon[Ticket](db), ""))
 	var state []byte
 	mussOk(t, db.q().QueryRowContext(ctx, `SELECT state FROM ticket_snapshots`).Scan(&state))
-	want, err := json.Marshal(tk)
+	plain, err := json.Marshal(tk)
 	mussOk(t, err)
+	want := markForm(modelVon[Ticket](db).formMark(new(Ticket)), plain)
 	if !bytes.Equal(state, want) {
 		t.Fatalf("Stand %s, erwartet %s", state, want)
 	}
