@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,8 +101,10 @@ func TestAbfragenUndExportMeldenZuBreiteZahlen(t *testing.T) {
 	db := mussStarten(t, newTestStore(t), func(db *DB) { Register[Zahlbreiten](db, CRUD()) })
 	tenant := neuerTenant(t, db, "Z")
 	ctx := WithTenant(context.Background(), tenant)
-	kaputt := &Zahlbreiten{}
-	mussEinfuegen(t, db, ctx, &Zahlbreiten{}, kaputt, &Zahlbreiten{})
+	ids := []ID{NewID(), NewID(), NewID()}
+	slices.SortFunc(ids, func(a, b ID) int { return strings.Compare(a.String(), b.String()) })
+	kaputt := &Zahlbreiten{ID: ids[1]} // die mittlere beim Blättern
+	mussEinfuegen(t, db, ctx, &Zahlbreiten{ID: ids[0]}, kaputt, &Zahlbreiten{ID: ids[2]})
 	setzeSpalte(t, db, "zahlbreiten", "int8", kaputt.ID, int64(256))
 
 	abfrage := func() QueryBuilder[Zahlbreiten] { return Query[Zahlbreiten](db, ctx).OrderBy("ID", Asc) }
