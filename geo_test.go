@@ -1373,6 +1373,7 @@ func TestUmzugNebenWorkernUndAppends(t *testing.T) {
 	bg := context.Background()
 	db := umzugsDB(t)
 	db.aggregateTimeout = time.Minute // hier geht es um Umzüge, nicht um das Tempo des Rechners
+	db.moveBatch = 5                  // die Tickets jedes Mandanten ziehen in mehreren Stapeln um
 	var gesehen sync.Map
 	merke := func(_ context.Context, ce CloudEvent, _ Tx) error {
 		gesehen.Store(ce.ID, true)
@@ -1394,32 +1395,31 @@ func TestUmzugNebenWorkernUndAppends(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stopp := make(chan struct{})
-	var wg sync.WaitGroup
-	for i, schreibe := range schreiber {
-		b := bestaende[i]
-		wg.Go(func() {
-			for {
-				select {
-				case <-stopp:
-					return
-				default:
+	// Je Runde schreibt jedes Aggregat gleich oft, nebenbei laufen die Umzüge.
+	// So wächst der Bestand nicht mit der Dauer eines Umzugs.
+	runde := func(wg *sync.WaitGroup) {
+		for i, schreibe := range schreiber {
+			b := bestaende[i]
+			wg.Go(func() {
+				for range 2 {
+					time.Sleep(10 * time.Millisecond) // der Umzug hat dann begonnen
+					switch err := schreibe(); {
+					case err == nil:
+						b.events++
+					case errors.Is(err, ErrVersionConflict), errors.Is(err, ErrNotFound):
+						// In der eigenen Tx zwischen Laden und Schreiben umgezogen.
+					default:
+						t.Errorf("Append: %v", err)
+						return
+					}
 				}
-				switch err := schreibe(); {
-				case err == nil:
-					b.events++
-				case errors.Is(err, ErrVersionConflict), errors.Is(err, ErrNotFound):
-					// In der eigenen Tx zwischen Laden und Schreiben umgezogen.
-				default:
-					t.Errorf("Append: %v", err)
-					return
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-		})
+			})
+		}
 	}
+	stopp := make(chan struct{})
+	var wg, wartung sync.WaitGroup
 	// Snapshots und Archiv ohne die Drossel der Worker.
-	wg.Go(func() {
+	wartung.Go(func() {
 		for {
 			for _, region := range []string{"eu-central", "na"} {
 				select {
@@ -1433,27 +1433,30 @@ func TestUmzugNebenWorkernUndAppends(t *testing.T) {
 					return
 				}
 			}
+			time.Sleep(10 * time.Millisecond) // SQLite hat nur einen Schreiber
 		}
 	})
 
 	ziele := []string{"na", "eu-central", "na", "eu-central", "na"}
 	var andersherum string
+	runde(&wg) // Vorlauf
+	wg.Wait()
 	for i, ziel := range ziele {
 		andersherum = []string{"eu-central", "na"}[i%2]
-		time.Sleep(200 * time.Millisecond)
-		var umzuege sync.WaitGroup
+		runde(&wg)
 		for tenant, nach := range map[ID]string{zieht: ziel, gegen: andersherum} {
-			umzuege.Go(func() {
+			wg.Go(func() {
 				if err := db.MoveTenant(bg, tenant, nach); err != nil {
 					t.Errorf("MoveTenant nach %s: %v", nach, err)
 				}
 			})
 		}
-		umzuege.Wait()
+		wg.Wait()
 	}
-	time.Sleep(200 * time.Millisecond)
-	close(stopp)
+	runde(&wg) // Nachlauf: Was nach dem letzten Umzug entsteht, liegt am Ziel.
 	wg.Wait()
+	close(stopp)
+	wartung.Wait()
 
 	regionen := map[ID]string{zieht: ziele[len(ziele)-1], gegen: andersherum, bleibt: "eu-central"}
 	for _, b := range bestaende {
