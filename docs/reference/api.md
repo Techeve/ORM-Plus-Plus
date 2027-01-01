@@ -244,7 +244,7 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // Auszug ohne prüfba
 
 #### Sicherung & Wiederherstellung (`Import`)
 
-`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Ereignisse zählt `sequence` je Auszug ab 1. Der Vertrag:
+`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Ein `string`-Feld ohne gültiges UTF-8 steht zusätzlich Base64-kodiert unter `bytes`, damit `Import` es unverändert zurückschreibt. Ereignisse zählt `sequence` je Auszug ab 1. Der Vertrag:
 
 | Thema | Zusage |
 |---|---|
@@ -372,7 +372,10 @@ type ProviderAccount struct {
 - Zeiten mit einem Jahr außerhalb 0–9999 (UTC), `NaN`, `±Inf` und `uint64` über `math.MaxInt64` — beim Schreiben, in Query-Werten und in `default`.
 - Text mit NUL-Byte oder ungültigem UTF-8, auch in JSON und Event-Payloads. Ältere SQLite-Bestände können solchen Text enthalten: Er bleibt bei `Update`, Umbau und `Import` stehen, solange er sich nicht ändert.
 - JSON mit `\u0000` oder tiefer als 1000 Ebenen.
+- Zeiten in JSON und Event-Payloads, deren Zonenverschiebung Sekunden enthält (etwa Ortszeit vor 1900): JSON schreibt nur Minuten, der Zeitpunkt verschöbe sich. Vorher nach UTC wandeln.
 - Doppelte Schlüssel in neu geschriebenem JSON (etwa aus `any` oder eigenem `MarshalJSON`). Schon gespeicherte halten Import und Umbau nicht auf.
+
+`-0.0` wird in Zahlenfeldern als `0.0` gespeichert, auf jedem Backend gleich.
 
 Passt ein gespeicherter Wert nicht in den Zahlentyp des Feldes, endet das Lesen mit `orm.ErrInvalidValue`, auch beim Export.
 
@@ -641,7 +644,7 @@ Diese Bedingungen verhalten sich auf allen Backends gleich:
 - Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
 - `Like` unterscheidet Groß- und Kleinschreibung nicht, auch nicht bei Umlauten. `%` und `_` sind Platzhalter, ein `\` davor hebt sie auf.
 - `Prefix` findet Werte, die mit dem Suchtext beginnen, ohne Groß- und Kleinschreibung zu unterscheiden, auch nicht bei Umlauten. `%` und `_` sind hier gewöhnliche Zeichen, ein leerer Text trifft alle belegten Felder. Nur auf `string`-Feldern ohne `json` und `encrypted`. Mit dem Tag `prefix` trägt ein Index die Suche, ohne Tag ist das Ergebnis dasselbe. Beginnt der Suchtext mit einem Nicht-ASCII-Zeichen, hilft der Index nur beim Tenant. Treffer mitten im Wert findet nur `Like`.
-- `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht.
+- `Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte; `nil` in `In` trifft leere Felder mit. `Ne` mit einem Wert trifft leere Felder nicht. Die leere Zeit, die leere ID und `nil`-Bytes sind in einem Zeigerfeld als `NULL` gespeichert und zählen dort in `Eq`, `Ne` und `In` wie `nil`.
 - Beim Sortieren zählt ein leeres Feld als größter Wert: aufsteigend am Ende, absteigend am Anfang.
 - Zeiten vergleicht die Datenbank auf die Nanosekunde genau.
 

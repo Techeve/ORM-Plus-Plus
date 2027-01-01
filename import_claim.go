@@ -175,7 +175,20 @@ func (j *importJob) abandon(ctx context.Context) {
 		restore = "archived"
 	}
 	// Auch nach abgebrochenem Context; misslingt es, bleibt „importing“ und der Import wiederholbar.
-	_ = j.unmark(context.WithoutCancel(ctx), restore, nil)
+	_ = j.unmark(context.WithoutCancel(ctx), restore, j.checkUntouched)
+}
+
+// checkUntouched: Nach einer verlorenen Antwort auf COMMIT ist offen, ob gelöscht oder
+// geschrieben wurde. Das Löschen der Marke hat auf die Transaktion davor gewartet.
+func (j *importJob) checkUntouched(ctx context.Context, q queryer) error {
+	if !j.touched {
+		return nil // Zeilen darin stammen von anderen und gehören in den aktiven Tenant
+	}
+	table, err := j.t.d.tenantHasData(ctx, q, j.id)
+	if err == nil && (table != "") != j.hadData {
+		err = fmt.Errorf("%w: %s", ErrImportIncomplete, j.id)
+	}
+	return err
 }
 
 func setTenantStatus(ctx context.Context, q queryer, id ID, status string) error {

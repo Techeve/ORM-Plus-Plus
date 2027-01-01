@@ -59,9 +59,10 @@ via the context.
 Times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above
 `math.MaxInt64` cannot be stored (`ErrInvalidValue`). The same applies to
 text with a NUL byte or invalid UTF-8, to JSON with `\u0000` or nested deeper
-than 1000 levels, and to duplicate keys in newly written JSON. If a stored value
-does not fit the number type of the field, reading ends with `ErrInvalidValue`
-too.
+than 1000 levels, to duplicate keys in newly written JSON, and to times in JSON
+whose zone offset has seconds (such as local time before 1900, convert to UTC
+first). If a stored value does not fit the number type of the field, reading ends
+with `ErrInvalidValue` too.
 
 **Limits:** indexed text holds at most 1500 bytes per index (fields in `index`,
 `unique`, `prefix` and composite indexes, `encrypted` does not count). JSON

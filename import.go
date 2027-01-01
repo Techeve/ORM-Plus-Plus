@@ -103,6 +103,8 @@ type importJob struct {
 	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
 	digest   []byte         // Prüfsumme des geprüften Stroms
 	changed  bool           // es wurde schon gelöscht oder geschrieben
+	touched  bool           // der Import hat versucht zu löschen oder zu schreiben
+	hadData  bool           // der Tenant hielt unmittelbar davor Daten
 
 	olderTypes map[string]bool // ältere Ereignisversionen, die noch ins Wörterbuch müssen
 	eventIDs   map[ID]bool     // die eingespielten Ereignisse
@@ -135,7 +137,7 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	hasData, err := j.t.d.tenantHasData(ctx, j.id)
+	hasData, err := j.t.d.tenantHasData(ctx, j.t.d.qr(), j.id)
 	if err != nil {
 		return err
 	}
@@ -216,14 +218,15 @@ func (j *importJob) discardEvents(ctx context.Context) {
 // eine Instanz mit altem Cache schreiben.
 func (j *importJob) clear(ctx context.Context) error {
 	d := j.t.d
-	hasData, err := d.tenantHasData(ctx, j.id)
+	hasData, err := d.tenantHasData(ctx, d.qr(), j.id)
 	if err != nil {
 		return err
 	}
+	if j.previous == "active" && hasData != "" {
+		return errNotEmpty(hasData)
+	}
+	j.touched, j.hadData = true, hasData != ""
 	if j.previous == "active" {
-		if hasData != "" {
-			return errNotEmpty(hasData)
-		}
 		return nil
 	}
 	err = d.Tx(ctx, func(tx Tx) error {
@@ -436,14 +439,14 @@ func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo strin
 
 // tenantHasData liefert die erste Tabelle, die noch Zeilen des Tenants hält; es
 // zählt alles, was deleteTenantData löscht.
-func (d *DB) tenantHasData(ctx context.Context, id ID) (string, error) {
+func (d *DB) tenantHasData(ctx context.Context, q queryer, id ID) (string, error) {
 	tables := d.tenantTables()
 	for tbl := range d.replacedTables() {
 		tables = append(tables, tbl)
 	}
 	for _, tbl := range append(tables, dualWriteTables...) {
 		var n int
-		if err := d.qr().QueryRowContext(ctx,
+		if err := q.QueryRowContext(ctx,
 			fmt.Sprintf(`SELECT COUNT(*) FROM %q WHERE "tenant_id" = ?`, tbl), id.String()).Scan(&n); err != nil {
 			return "", err
 		}

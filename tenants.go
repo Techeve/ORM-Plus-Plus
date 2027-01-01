@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Frische des Verifikations-Caches. Mehrere Instanzen teilen sich eine
@@ -606,6 +607,9 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 		if hidden := hiddenFields(m, inst.Elem()); len(hidden) > 0 {
 			rec["hidden"] = hidden
 		}
+		if texts := brokenTexts(m, inst.Elem()); len(texts) > 0 {
+			rec["bytes"] = texts
+		}
 		if err := enc.Encode(rec); err != nil {
 			return err
 		}
@@ -623,6 +627,18 @@ func hiddenFields(m *model, rv reflect.Value) map[string]any {
 		}
 	}
 	return hidden
+}
+
+// brokenTexts sammelt die String-Felder ohne gültiges UTF-8: JSON ersetzte ihre Bytes still.
+func brokenTexts(m *model, rv reflect.Value) map[string][]byte {
+	texts := map[string][]byte{}
+	for _, f := range m.fields {
+		v := reflect.Indirect(rv.FieldByIndex(f.index))
+		if !f.json && v.Kind() == reflect.String && !utf8.ValidString(v.String()) {
+			texts[f.name] = []byte(v.String())
+		}
+	}
+	return texts
 }
 
 // exportEvents schreibt den Event-Strom (Hot + Archiv) als CloudEvents-JSON.

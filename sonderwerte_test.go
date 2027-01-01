@@ -7,12 +7,12 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 // Eine Liste ungewöhnlicher Werte für jeden Feldtyp, über die alle Wege laufen:
@@ -124,7 +124,6 @@ func sonderfaelle() []sonderfall {
 		zeitFaelle(), idFaelle(), jsonFaelle())
 }
 
-// textFaelle: Ungültiges UTF-8 in json-Feldern steht in TestJsonFelderLehnenUngueltigesUTF8Ab.
 func textFaelle() (out []sonderfall) {
 	for _, s := range sonderTexte() {
 		text := s.text
@@ -134,11 +133,10 @@ func textFaelle() (out []sonderfall) {
 		for feld, wert := range map[string]any{"Geheim": text, "OptGeheim": &text, "Suche": text} {
 			out = append(out, ja(s.name, feld, wert))
 		}
-		if s.binaer && strings.ContainsRune(text, 0) {
+		if s.binaer {
 			out = append(out, nein(s.name, "Liste", []string{text}), nein(s.name, "Karte", map[string]string{text: "x"}),
 				nein(s.name, "Frei", text))
-		}
-		if !s.binaer {
+		} else {
 			out = append(out, ja(s.name, "Liste", []string{text}), ja(s.name, "Karte", map[string]string{text: text}),
 				ja(s.name, "Frei", text))
 		}
@@ -200,21 +198,15 @@ func gleitFaelle() []sonderfall {
 	return out
 }
 
-// Diese beiden Fälle laufen nicht auf jedem Weg, siehe die offenen Punkte unten.
-const (
-	zeigerAufNil = "Zeiger auf nil"
-	leerImZeiger = "leer"
-)
-
 func byteFaelle() []sonderfall {
 	alle := make([]byte, 256)
 	for i := range alle {
 		alle[i] = byte(i)
 	}
 	leer, nichts := []byte{}, []byte(nil)
-	out := []sonderfall{ja("NULL", "OptBytes", (*[]byte)(nil)), ja(zeigerAufNil, "OptBytes", &nichts)}
+	out := []sonderfall{ja("NULL", "OptBytes", (*[]byte)(nil)), ja("Zeiger auf nil", "OptBytes", &nichts)}
 	for name, b := range map[string][]byte{
-		"nil": nichts, leerImZeiger: leer, "ein NUL": {0}, "alle Werte": alle, "lang": bytes.Repeat(alle, 1<<10),
+		"nil": nichts, "leer": leer, "ein NUL": {0}, "alle Werte": alle, "lang": bytes.Repeat(alle, 1<<10),
 	} {
 		wert := slices.Clone(b)
 		out = append(out, ja(name, "Bytes", b), ja(name, "GeheimBytes", b))
@@ -240,10 +232,7 @@ func zeitFaelle() []sonderfall {
 		"vor 1970": utc(1969, 12, 31),
 	} {
 		wert := at
-		out = append(out, ja(name, "Zeit", at))
-		if !at.IsZero() { // die Nullzeit im Zeigerfeld prüft TestNullzeitUndNullIDSindAbfragbar
-			out = append(out, ja(name, "OptZeit", &wert))
-		}
+		out = append(out, ja(name, "Zeit", at), ja(name, "OptZeit", &wert))
 	}
 	for name, at := range map[string]time.Time{
 		"Jahr 10000": utc(10000, 1, 1), "Jahr -1": utc(-1, 12, 31),
@@ -260,6 +249,7 @@ func idFaelle() []sonderfall {
 	return []sonderfall{
 		ja("Null-ID", "Ziel", ID{}), ja("neue", "Ziel", neu), ja("höchste", "Ziel", hoechste),
 		ja("neue", "OptZiel", &neu), ja("höchste", "OptZiel", &hoechste), ja("NULL", "OptZiel", (*ID)(nil)),
+		ja("Null-ID", "OptZiel", &ID{}),
 	}
 }
 
@@ -284,7 +274,7 @@ func jsonFaelle() []sonderfall {
 		ja("leere Liste", "Frei", []any{}), ja("leeres Objekt", "Frei", map[string]any{}),
 		ja("Zeichen im Schlüssel", "Frei", map[string]any{`a"b'c\`: "x", "": nil, "🙂.$": 1.5}),
 		ja("nil", "Roh", json.RawMessage(nil)), ja("null", "Roh", raw("null")), ja("Leerraum", "Roh", raw("[ 1 , 2 ]")),
-		ja("HTML-Zeichen", "Roh", raw(`"<ü&>"`)), ja("Tiefe 1000", "Roh", tief),
+		ja("HTML-Zeichen", "Roh", raw(`"<ü&>"`)), ja("Ersatzzeichen", "Roh", raw(`"\ufffd"`)), ja("Tiefe 1000", "Roh", tief),
 		nein("Tiefe 1001", "Roh", zuTief), nein("NUL", "Roh", raw(`"\u0000"`)),
 		nein("doppelter Schlüssel", "Roh", raw(`{"a":1,"a":2}`)), nein("Zahl 1e400", "Frei", json.Number("1e400")),
 		unkodierbar("NaN", "Frei", math.NaN()), unkodierbar("Inf", "Form", Sonderform{Tief: math.Inf(1)}),
@@ -295,7 +285,8 @@ func jsonFaelle() []sonderfall {
 // --- Vergleich ---
 
 // gleichWert: got ist der geschriebene Wert. Gleich gelten nur die Nullzeit im
-// Pflichtfeld in jeder Zone, ein Zeiger auf nil-Bytes wie NULL und JSON nach Inhalt.
+// Pflichtfeld in jeder Zone, ein Zeiger auf nil-Bytes, die Nullzeit oder die Null-ID
+// wie NULL und JSON nach Inhalt.
 func gleichWert(feld string, want, got any) bool {
 	if slices.Contains(jsonFelder, feld) {
 		return jsonGleich(want, got)
@@ -305,7 +296,16 @@ func gleichWert(feld string, want, got any) bool {
 		return w.Equal(got.(time.Time))
 	case *time.Time:
 		g := got.(*time.Time)
-		return w == nil && g == nil || w != nil && g != nil && w.Equal(*g)
+		if w == nil || w.IsZero() {
+			return g == nil
+		}
+		return g != nil && w.Equal(*g)
+	case *ID:
+		g := got.(*ID)
+		if w == nil || w.IsZero() {
+			return g == nil
+		}
+		return g != nil && *w == *g
 	case []byte:
 		return bytes.Equal(w, got.([]byte))
 	case *[]byte:
@@ -389,6 +389,7 @@ func sonderDB(t testing.TB) (*DB, ID, context.Context) {
 	}
 	t.Cleanup(func() { db.Close() })
 	Register[Sonderblatt](db, CRUD())
+	Register[Rohblatt](db, CRUD())
 	Register[Sonderakte](db, EventSourced(), Events(E[Vermerkt]("akte.vermerkt")))
 	if err := db.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -532,8 +533,7 @@ func TestSonderwerteAbfragen(t *testing.T) {
 	db, _, ctx := sonderDB(t)
 	faelle, zeilen := legeSonderfaelleAb(t, db, ctx)
 	for i, f := range faelle {
-		// Eq mit Zeiger auf nil prüft TestZeigerWerteSindAbfragbar.
-		if abfragbar(f.feld) && f.name != zeigerAufNil {
+		if abfragbar(f.feld) {
 			pruefeGleichheit(t, db, ctx, f, zeilen[i].ID)
 		}
 	}
@@ -586,16 +586,6 @@ func TestNichtSpeicherbareAbfragewerteWerdenAbgelehnt(t *testing.T) {
 
 // --- Export und Import ---
 
-// exportierbar: Verschlüsselte Bytefolgen ohne gültiges UTF-8 prüft
-// TestVerschluesselterTextUeberstehtExport.
-func exportierbar(f sonderfall) bool {
-	text, ok := f.wert.(string)
-	if p, zeiger := f.wert.(*string); zeiger && p != nil {
-		text, ok = *p, true
-	}
-	return !ok || utf8Gueltig(text)
-}
-
 func utf8Gueltig(s string) bool { return strings.ToValidUTF8(s, "") == s }
 
 func exportUndImport(t *testing.T, db *DB, tenant ID) {
@@ -612,8 +602,7 @@ func TestSonderwerteUeberstehenExportUndImport(t *testing.T) {
 	var faelle []sonderfall
 	var zeilen []*Sonderblatt
 	for _, f := range sonderfaelle() {
-		// Leere Bytes hinter einem Zeiger prüft TestLeereBytesImZeigerUeberstehenExport.
-		if !f.abgelehnt() && exportierbar(f) && (f.feld != "OptBytes" || f.name != leerImZeiger) {
+		if !f.abgelehnt() {
 			faelle, zeilen = append(faelle, f), append(zeilen, blattMit(f))
 		}
 	}
@@ -665,13 +654,13 @@ func ereignisFaelle() (out []ereignisFall) {
 	felder := map[string]string{"Text": "Inhalt", "Zeit": "Am", "Float64": "Wert", "Liste": "Extra"}
 	for _, f := range sonderfaelle() {
 		feld, ok := felder[f.feld]
-		// Ungültiges UTF-8 im Payload prüft TestJsonFelderLehnenUngueltigesUTF8Ab,
-		// Zonen mit Sekunden TestZeitMitSekundenZoneImPayload.
-		if text, istText := f.wert.(string); !ok || istText && !utf8Gueltig(text) || zoneMitSekunden(f.wert) {
+		if !ok {
 			continue
 		}
 		e := ereignisFall{sonderfall: f}
 		e.feld = feld
+		// In einer Spalte steht die Zeit in UTC, im Payload mit ihrer Zone.
+		e.nein = e.nein || zoneMitSekunden(f.wert)
 		reflect.ValueOf(&e.payload).Elem().FieldByName(feld).Set(reflect.ValueOf(f.wert))
 		// Jahre und Gleitwerte, die JSON nicht schreibt, scheitern schon beim Kodieren.
 		if _, err := json.Marshal(e.payload); err != nil {
@@ -783,10 +772,9 @@ func TestSonderwerteImTenantNamen(t *testing.T) {
 	}
 }
 
-// --- Offene Punkte ---
+// --- Einzelfälle ---
 
 func TestJsonFelderLehnenUngueltigesUTF8Ab(t *testing.T) {
-	t.Skip("offen: ungültiges UTF-8 in json-Feldern und Payloads soll ErrInvalidValue ergeben")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	for name, b := range map[string]*Sonderblatt{
@@ -806,7 +794,6 @@ func TestJsonFelderLehnenUngueltigesUTF8Ab(t *testing.T) {
 }
 
 func TestVerschluesselterTextUeberstehtExport(t *testing.T) {
-	t.Skip("offen: verschlüsselte Bytefolgen sollen Export und Import unverändert überstehen")
 	t.Parallel()
 	db, tenant, ctx := sonderDB(t)
 	b := &Sonderblatt{Geheim: "a\xffb", Suche: "x\xfey"}
@@ -817,8 +804,51 @@ func TestVerschluesselterTextUeberstehtExport(t *testing.T) {
 	}
 }
 
+// Rohblatt hält, was Sonderblatt nicht hat: Texte, die ein Auszug unter "hidden" führt, und
+// solche, die als Klartext schon in der Datenbank stehen können.
+type Rohblatt struct {
+	ID     ID `orm:"pk"`
+	Alt    string
+	OptAlt *string
+	Weg    string   `orm:"encrypted" json:"-"`
+	OptWeg *Farbton `orm:"encrypted" json:"-"`
+	Dunkel *[]byte  `orm:"encrypted"`
+}
+
+func TestTextOhneGueltigesUTF8UeberstehtExport(t *testing.T) {
+	t.Parallel()
+	db, tenant, ctx := sonderDB(t)
+	weg := Farbton("o\xfew")
+	b := &Rohblatt{Weg: "w\xff", OptWeg: &weg}
+	mussOk(t, Repo[Rohblatt](db).Insert(ctx, b))
+	// Nur SQLite nimmt solchen Text in einer gewöhnlichen Spalte: Bestand älterer Versionen.
+	if db.dial.keepsAnyText() {
+		setzeSpalte(t, db, "rohblatt", "alt", b.ID, "a\xffb")
+		setzeSpalte(t, db, "rohblatt", "opt_alt", b.ID, "c\xfed")
+	}
+	want := mussLesen[Rohblatt](t, db, ctx, b.ID)
+	exportUndImport(t, db, tenant)
+	if got := mussLesen[Rohblatt](t, db, ctx, b.ID); !reflect.DeepEqual(got, want) {
+		t.Errorf("gelesen %#v, erwartet %#v", got, want)
+	}
+}
+
+// Auszüge ohne "bytes" bleiben lesbar, fremde Namen darin werden übergangen.
+func TestBytesImAuszugGeltenNurFuerTextfelder(t *testing.T) {
+	t.Parallel()
+	db, _, _ := sonderDB(t)
+	texte := map[string][]byte{"OptAlt": []byte("a\xffb"), "Gibtsnicht": {1}, "ID": {0xff}}
+	for name, bytes := range map[string]map[string][]byte{"ohne": nil, "mit": texte} {
+		rv, err := decodeImportRow(db.reg.byName["Rohblatt"], importRecord{Data: json.RawMessage(`{"Alt":"x"}`), Bytes: bytes})
+		mussOk(t, err)
+		got := rv.Interface().(Rohblatt)
+		if got.Alt != "x" || !got.ID.IsZero() || (got.OptAlt != nil) != (bytes != nil) {
+			t.Errorf("%s: %#v", name, got)
+		}
+	}
+}
+
 func TestSuchwertTrenntVerschiedeneBytes(t *testing.T) {
-	t.Skip("offen: verschiedene Bytefolgen sollen verschiedene Suchwerte haben")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, &Sonderblatt{Suche: "x\xffy"}))
@@ -827,58 +857,278 @@ func TestSuchwertTrenntVerschiedeneBytes(t *testing.T) {
 	}
 }
 
+// Für gültigen Text bleibt der Suchwert, wie ihn ältere Versionen gerechnet haben; aus
+// ungültigem entsteht ihre Form, wenn man ihn noch einmal kleinschreibt.
+func TestSuchwertNormalisierungBleibtZumBestandPassend(t *testing.T) {
+	t.Parallel()
+	bisher := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	texte := []string{" ÄRGER \t", "İSTANBUL", "ǅ ǈ", "ΣΊΣΥΦΟΣ", "\u00a0Nbsp\u2028", "\ufffdA"}
+	for r := range unicode.MaxRune + 1 {
+		texte = append(texte, " A"+string(r)+"Z ")
+	}
+	for _, text := range texte {
+		if got := normalizeLookup(text); got != bisher(text) {
+			t.Fatalf("%q: %q, bisher %q", text, got, bisher(text))
+		}
+	}
+	for text, want := range map[string]string{
+		"X\xffY": "x\xffy", " Ä\xc3 ": "ä\xc3", "\xed\xa0\x80A": "\xed\xa0\x80a", "A\xff\xfe": "a\xff\xfe",
+	} {
+		got := normalizeLookup(text)
+		if got != want || strings.ToLower(got) != bisher(text) {
+			t.Errorf("%q: %q, erwartet %q", text, got, want)
+		}
+	}
+}
+
+// alteForm setzt die Suchwerte der Zeile so, wie ältere Versionen sie für "x\xffy" gerechnet haben.
+func alteForm(t *testing.T, db *DB, id ID, wert func(spalte string) ([]byte, error)) {
+	t.Helper()
+	for _, spalte := range []string{"mail", "alias"} {
+		alt, err := wert(spalte)
+		mussOk(t, err)
+		setzeSpalte(t, db, "abo", spalte+"_lookup", id, alt)
+	}
+}
+
+func TestSuchwertAlterFormBleibtAuffindbar(t *testing.T) {
+	t.Parallel()
+	db := aboStart(t, newTestStore(t), StaticKey(testKey(1)))
+	alt := &Abo{Owner: "alt", Mail: "x\xffy", Alias: "x\xffy"}
+	mussEinfuegen(t, db, einzeln, alt)
+	alteForm(t, db, alt.ID, func(spalte string) ([]byte, error) {
+		return db.keyedIndex(db.reg.byName["Abo"].cell(SingleTenant, alt.ID.String()), spalte, "x\ufffdy")
+	})
+
+	erwarteTreffer(t, db, Eq("Mail", "X\xffY"), "alt")
+	erwarteTreffer(t, db, In("Alias", "x\xffy"), "alt")
+	erwarteTreffer(t, db, Ne("Mail", "x\xffy"))
+	repo := Repo[Abo](db)
+	erwarteDublette(t, repo.Insert(einzeln, &Abo{Owner: "neu", Mail: "x\xffy"}))
+	zweit := &Abo{Owner: "zweit", Mail: "a@b"}
+	mussEinfuegen(t, db, einzeln, zweit)
+	_, err := repo.Query(einzeln).Where(Eq("ID", zweit.ID)).UpdateSet(Set("Mail", "x\xffy"))
+	erwarteDublette(t, err)
+	zweit.Mail = "x\xffy"
+	erwarteDublette(t, repo.Update(einzeln, zweit))
+	// Die eigene Zeile bleibt änderbar und bekommt dabei den neuen Suchwert.
+	alt.Owner = "geändert"
+	mussOk(t, repo.Update(einzeln, alt))
+	erwarteTreffer(t, db, Eq("Mail", "x\xffy"), "geändert")
+	erwarteTreffer(t, db, Eq("Mail", "x\xfey"))
+}
+
+// Neben einer älteren Instanz liegen auch Suchwerte ohne eigenen Indexschlüssel vor.
+func TestSuchwertAlterFormOhneIndexschluessel(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	db := aboStart(t, store, StaticKey(testKey(1)))
+	alteInstanz(t, db)
+	mussOk(t, db.Close())
+	db = aboStart(t, store, StaticKey(testKey(1)))
+	alt := &Abo{Owner: "alt", Mail: "x\xffy", Alias: "x\xffy"}
+	mussEinfuegen(t, db, einzeln, alt)
+	alteForm(t, db, alt.ID, func(string) ([]byte, error) { return altwert(testKey(1), "x\ufffdy"), nil })
+
+	erwarteTreffer(t, db, Eq("Mail", "x\xffy"), "alt")
+	erwarteDublette(t, Repo[Abo](db).Insert(einzeln, &Abo{Owner: "neu", Mail: "x\xffy"}))
+}
+
 func TestZeigerWerteSindAbfragbar(t *testing.T) {
-	t.Skip("offen: Eq mit dem geschriebenen Zeigerwert soll die Zeile finden")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	var nichts []byte
 	geschrieben := &Sonderblatt{OptZeit: &time.Time{}, OptZiel: &ID{}, OptBytes: &nichts}
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, geschrieben))
 	for feld, wert := range map[string]any{"OptZeit": &time.Time{}, "OptZiel": &ID{}, "OptBytes": &nichts} {
-		if n, err := Query[Sonderblatt](db, ctx).Where(Eq(feld, wert)).Count(); err != nil || n != 1 {
-			t.Errorf("%s: %d Treffer (%v), erwartet 1", feld, n, err)
+		for name, fall := range map[string]struct {
+			c    Cond
+			want int64
+		}{"Eq": {Eq(feld, wert), 1}, "Ne": {Ne(feld, wert), 0}, "In": {In(feld, wert), 1}} {
+			if n, err := Query[Sonderblatt](db, ctx).Where(fall.c).Count(); err != nil || n != fall.want {
+				t.Errorf("%s %s: %d Treffer (%v), erwartet %d", name, feld, n, err, fall.want)
+			}
+		}
+	}
+}
+
+// Nur Gleichheit fragt nach NULL: Ein Vergleich rechnet mit dem Wert selbst, und Felder
+// mit NOT NULL speichern ihn als Wert.
+func TestLeerwerteInBedingungen(t *testing.T) {
+	t.Parallel()
+	db, _, ctx := sonderDB(t)
+	jetzt, ziel := time.Now(), NewID()
+	var ohne ID
+	var nichts []byte
+	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, &Sonderblatt{}))
+	mussOk(t, Repo[Sonderblatt](db).Insert(ctx,
+		&Sonderblatt{Zeit: jetzt, OptZeit: &jetzt, Ziel: ziel, OptZiel: &ziel, Bytes: []byte{1}}))
+	for name, fall := range map[string]struct {
+		c    Cond
+		want int64
+	}{
+		"Eq Zeit":           {Eq("OptZeit", time.Time{}), 1},
+		"Ne ID":             {Ne("OptZiel", ohne), 1},
+		"Eq Bytes":          {Eq("OptBytes", nichts), 2},
+		"In mit Wert":       {In("OptZeit", time.Time{}, jetzt), 2},
+		"Gt leere Zeit":     {Gt("OptZeit", time.Time{}), 1},
+		"Gte leere ID":      {Gte("OptZiel", ohne), 1},
+		"Lte leere Zeit":    {Lte("OptZeit", time.Time{}), 0},
+		"Eq Zeit NOT NULL":  {Eq("Zeit", time.Time{}), 1},
+		"Eq ID NOT NULL":    {Eq("Ziel", ohne), 1},
+		"Eq Bytes NOT NULL": {Eq("Bytes", nichts), 1},
+		"In ID NOT NULL":    {In("Ziel", ohne, ziel), 2},
+		"Ne Bytes NOT NULL": {Ne("Bytes", nichts), 1},
+	} {
+		if n, err := Query[Sonderblatt](db, ctx).Where(fall.c).Count(); err != nil || n != fall.want {
+			t.Errorf("%s: %d Treffer (%v), erwartet %d", name, n, err, fall.want)
 		}
 	}
 }
 
 func TestLeereBytesImZeigerUeberstehenExport(t *testing.T) {
-	t.Skip("offen: leere Bytes sollen nach Export und Import nicht zu NULL werden")
 	t.Parallel()
 	db, tenant, ctx := sonderDB(t)
 	b := &Sonderblatt{OptBytes: &[]byte{}}
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, b))
-	exportUndImport(t, db, tenant)
-	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); got.OptBytes == nil {
-		t.Error("gelesen NULL, erwartet leere Bytes")
+	geheim := &Rohblatt{Dunkel: &[]byte{}}
+	mussOk(t, Repo[Rohblatt](db).Insert(ctx, geheim))
+	pruefe := func(wann string) {
+		offen := mussLesen[Sonderblatt](t, db, ctx, b.ID).OptBytes
+		dunkel := mussLesen[Rohblatt](t, db, ctx, geheim.ID).Dunkel
+		for name, got := range map[string]*[]byte{"offen": offen, "verschlüsselt": dunkel} {
+			if got == nil || *got == nil || len(*got) != 0 {
+				t.Errorf("%s %s: gelesen %#v, erwartet leere Bytes", wann, name, got)
+			}
+		}
 	}
+	pruefe("vor dem Export")
+	exportUndImport(t, db, tenant)
+	pruefe("nach dem Import")
 }
 
-func TestZeitMitSekundenZoneImPayload(t *testing.T) {
-	t.Skip("offen: Zeitpunkte in Payloads sollen auch in Zonen mit Sekunden erhalten bleiben")
+// JSON schreibt Zonen nur auf Minuten genau, der Zeitpunkt verschöbe sich.
+func TestZeitMitSekundenZoneInJsonWirdAbgelehnt(t *testing.T) {
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	at := time.Date(1890, 6, 1, 12, 0, 0, 0, time.FixedZone("z", 53*60+28))
-	a := New[Sonderakte](db)
-	_, err := a.Append(ctx, Vermerkt{Am: at})
-	if errors.Is(err, ErrInvalidValue) {
-		return
+	for name, b := range map[string]*Sonderblatt{
+		"freies Feld":     {Frei: at},
+		"Zeiger":          {Frei: &at},
+		"tief im Gebilde": {Form: Sonderform{Tief: []any{map[string]any{"am": at}}}},
+	} {
+		if err := Repo[Sonderblatt](db).Insert(ctx, b); !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("%s: %v, erwartet ErrInvalidValue", name, err)
+		}
 	}
-	mussOk(t, err)
-	got, err := Load[Sonderakte](ctx, db, a.ID())
-	if err != nil || !got.Am.Equal(at) {
-		t.Errorf("Load: %v, erwartet %v (%v)", got.Am, at, err)
+	if _, err := New[Sonderakte](db).Append(ctx, Vermerkt{Am: at}); !errors.Is(err, ErrInvalidValue) {
+		t.Errorf("Payload: %v, erwartet ErrInvalidValue", err)
+	}
+	if _, err := New[Sonderakte](db).Append(ctx, Vermerkt{Am: at.UTC()}); err != nil {
+		t.Errorf("Payload in UTC: %v", err)
 	}
 }
 
-func TestMinusNullBehaeltDasVorzeichen(t *testing.T) {
-	if b := os.Getenv("ORMPP_TEST_BACKEND"); b == "" || b == "sqlite" {
-		t.Skip("offen: -0.0 soll auch auf SQLite sein Vorzeichen behalten")
-	}
+// UpdateSet liest JSON-Text und Werte anderen Typs in den Typ des Felds, beides
+// ersetzte dabei ungültige Bytes.
+func TestUpdateSetLehntUngueltigesUTF8Ab(t *testing.T) {
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
-	b := &Sonderblatt{Float64: math.Copysign(0, -1)}
+	b := &Sonderblatt{Liste: []string{"bleibt"}}
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, b))
-	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); !math.Signbit(got.Float64) {
-		t.Errorf("gelesen %v, erwartet -0", got.Float64)
+	for name, wert := range map[string]any{
+		"Text":          "[\"a\xffb\"]",
+		"Bytes":         []byte("[\"a\xffb\"]"),
+		"anderer Typ":   []any{"a\xffb"},
+		"Feldtyp":       []string{"a\xffb"},
+		"Zeiger darauf": &[]string{"a\xffb"},
+	} {
+		_, err := Query[Sonderblatt](db, ctx).Where(Eq("ID", b.ID)).UpdateSet(Set("Liste", wert))
+		if !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("%s: %v, erwartet ErrInvalidValue", name, err)
+		}
 	}
+	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); !reflect.DeepEqual(got.Liste, b.Liste) {
+		t.Errorf("gelesen %q", got.Liste)
+	}
+}
+
+type selbstGeschrieben struct {
+	Am    time.Time
+	innen string
+}
+
+func (s selbstGeschrieben) MarshalJSON() ([]byte, error) { return []byte(`"\ufffd"`), nil }
+
+type nurAlsZeiger struct{ Text string }
+
+func (*nurAlsZeiger) MarshalJSON() ([]byte, error) { return []byte(`"\ufffd"`), nil }
+
+type alsText struct{ text string }
+
+func (a alsText) MarshalText() ([]byte, error) { return []byte(a.text), nil }
+
+type verdeckt struct{ Innen string }
+
+// Geprüft wird nur, was encoding/json selbst aus dem Wert schreibt.
+func TestJsonVerlustWirdNurImGeschriebenenGesucht(t *testing.T) {
+	t.Parallel()
+	const schlecht = "a\xffb"
+	at := time.Date(1890, 6, 1, 12, 0, 0, 0, time.FixedZone("z", 53*60+28))
+	for name, fall := range map[string]struct {
+		wert    any
+		verlust bool
+	}{
+		"echtes Ersatzzeichen": {"a\ufffdb", false},
+		"nicht exportiert":     {struct{ a, B string }{a: schlecht}, false},
+		"ausgenommen": {struct {
+			A string `json:"-"`
+		}{schlecht}, false},
+		"Feld namens Strich": {struct {
+			A string `json:"-,"` //nolint:staticcheck // das Feld heißt wirklich "-"
+		}{schlecht}, true},
+		"eingebettet":            {struct{ verdeckt }{verdeckt{schlecht}}, true},
+		"eingebetteter Zeiger":   {struct{ *verdeckt }{&verdeckt{schlecht}}, true},
+		"eigene Form":            {selbstGeschrieben{Am: at, innen: schlecht}, false},
+		"Zeiger auf eigene Form": {&selbstGeschrieben{Am: at}, false},
+		"Methode am Zeiger":      {&nurAlsZeiger{schlecht}, false},
+		"Methode nicht genutzt":  {nurAlsZeiger{schlecht}, true},
+		"Methode am Element":     {[]nurAlsZeiger{{schlecht}}, false},
+		"Textform":               {alsText{schlecht}, false},
+		"Bytes":                  {[]byte(schlecht), false},
+		"Feld von Feldern":       {[2]string{"a", schlecht}, true},
+		"Schlüssel mit Textform": {map[alsText]int{{"a"}: 1}, false},
+		"Textschlüssel":          {map[Farbton]int{schlecht: 1}, true},
+		"Zeit":                   {at, true},
+		"Zeit hinter Zeiger":     {&at, true},
+		"leerer Zeiger":          {(*time.Time)(nil), false},
+		"nichts":                 {nil, false},
+	} {
+		if got := alteredByJSON(reflect.ValueOf(fall.wert)); (got != "") != fall.verlust {
+			t.Errorf("%s: %q, erwartet Verlust %v", name, got, fall.verlust)
+		}
+	}
+}
+
+// SQLite speichert in Zahlenspalten kein Vorzeichen an der Null, deshalb schreibt kein
+// Backend eines.
+func TestMinusNullWirdOhneVorzeichenGespeichert(t *testing.T) {
+	t.Parallel()
+	db, _, ctx := sonderDB(t)
+	repo := Repo[Sonderblatt](db)
+	null := math.Copysign(0, -1)
+	b := &Sonderblatt{Float32: float32(null), Float64: null, OptFloat: &null}
+	mussOk(t, repo.Insert(ctx, b))
+	pruefe := func(weg string) {
+		got := mussLesen[Sonderblatt](t, db, ctx, b.ID)
+		for name, x := range map[string]float64{"Float32": float64(got.Float32), "Float64": got.Float64, "OptFloat": *got.OptFloat} {
+			if x != 0 || math.Signbit(x) {
+				t.Errorf("%s %s: gelesen %v, erwartet 0", weg, name, x)
+			}
+		}
+	}
+	pruefe("Insert")
+	_, err := repo.Query(ctx).Where(Eq("ID", b.ID)).UpdateSet(Set("Float64", null))
+	mussOk(t, err)
+	pruefe("UpdateSet")
 }
