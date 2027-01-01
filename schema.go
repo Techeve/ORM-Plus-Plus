@@ -176,6 +176,10 @@ func (d *DB) ensureESTables(ctx context.Context, m *model) error {
 	if err := d.ensureSnapshotGeo(ctx, m); err != nil {
 		return err
 	}
+	// Ebenso Read-Models: Die Spalte kommt auch ohne neue Schema-Version.
+	if err := d.ensureReadModelReplicas(ctx, m); err != nil {
+		return err
+	}
 	// Nachträglich deklarierte Regionen zieht reconcileGeoPartitions bei
 	// jedem Migrate nach — hier entstehen nur die Partitionen der bereits
 	// bekannten Topologie, gleich mit der frisch angelegten Tabelle.
@@ -203,6 +207,21 @@ func (d *DB) ensureSnapshotGeo(ctx context.Context, m *model) error {
 		if err := d.execDDL(ctx, d.q(), s); err != nil {
 			return fmt.Errorf("orm: %s um geo ergänzen: %w", sn, err)
 		}
+	}
+	return nil
+}
+
+func (d *DB) ensureReadModelReplicas(ctx context.Context, m *model) error {
+	if m.opts.geoMode != geoFlexible {
+		return nil
+	}
+	cols, err := d.dial.tableColumns(d.q(), m.table)
+	if err != nil || len(cols) == 0 || slices.Contains(cols, "geo_replicas") {
+		return err
+	}
+	stmt := fmt.Sprintf("ALTER TABLE %q ADD COLUMN %s", m.table, geoReplicasColumn)
+	if err := d.execDDL(ctx, d.q(), stmt); err != nil {
+		return fmt.Errorf("orm: Spalte %s.geo_replicas ergänzen: %w", m.table, err)
 	}
 	return nil
 }
@@ -365,6 +384,9 @@ func esReadModelSQL(d *DB, m *model) []string {
 	cols = append(cols,
 		`geo TEXT NOT NULL DEFAULT 'local'`,
 		fmt.Sprintf(`"aggregate_seq" %s NOT NULL DEFAULT 0`, dial.columnType(kInt)))
+	if m.opts.geoMode == geoFlexible {
+		cols = append(cols, geoReplicasColumn)
+	}
 	create := fmt.Sprintf("CREATE TABLE %q (\n  %s\n)", m.table, strings.Join(cols, ",\n  "))
 	if part {
 		create = fmt.Sprintf("CREATE TABLE %q (\n  %s,\n  PRIMARY KEY (%s)\n)%s",

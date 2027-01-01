@@ -127,7 +127,7 @@ func (r *registry) checkRules(m *model, rule string, sets [][]string) {
 func (r *registry) checkColumns(m *model) {
 	engine := map[string]bool{
 		"geo":          true,
-		"geo_replicas": m.kind == kindCRUD && m.opts.geoMode == geoFlexible,
+		"geo_replicas": m.opts.geoMode == geoFlexible,
 		"tenant_id":    m.tenanted(),
 	}
 	for _, f := range m.fields {

@@ -939,6 +939,11 @@ func (d *DB) replaceAtTarget(ctx context.Context, h Handle, m *model, table stri
 		err := inTransaction(ctx, h, func(h Handle) error {
 			return atomically(ctx, h, func() error {
 				if d.partModel(m) {
+					if table == m.table && m.opts.geoMode == geoFlexible {
+						if err := keepReplicas(ctx, h.q(), table, ownerKey(m, key), f); err != nil {
+							return err
+						}
+					}
 					if err := dropOutdated(ctx, h.q(), table, ownerKey(m, key), f, to); err != nil {
 						return err
 					}
@@ -956,14 +961,29 @@ func (d *DB) replaceAtTarget(ctx context.Context, h Handle, m *model, table stri
 // dropOutdated löscht je Schlüssel alle Stände bis auf einen: den mit der
 // höchsten aggregate_seq, bei Gleichstand den am Ziel.
 func dropOutdated(ctx context.Context, q queryer, table string, key []string, f geoFilter, to string) error {
+	_, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %[1]q AS a WHERE %[2]s AND EXISTS (
+		SELECT 1 FROM %[1]q b WHERE %[3]s AND b.geo <> a.geo AND (b.aggregate_seq > a.aggregate_seq
+			OR b.aggregate_seq = a.aggregate_seq AND (b.geo = %[4]s OR a.geo <> %[4]s AND b.geo < a.geo)))`,
+		table, f.cond, sameKey(key), sqlLit(to)), f.args...)
+	return err
+}
+
+// sameKey verbindet die Zeilen a und b mit demselben Schlüssel.
+func sameKey(key []string) string {
 	same := make([]string, len(key))
 	for i, k := range key {
 		same[i] = fmt.Sprintf("b.%q = a.%q", k, k)
 	}
-	_, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %[1]q AS a WHERE %[2]s AND EXISTS (
-		SELECT 1 FROM %[1]q b WHERE %[3]s AND b.geo <> a.geo AND (b.aggregate_seq > a.aggregate_seq
-			OR b.aggregate_seq = a.aggregate_seq AND (b.geo = %[4]s OR a.geo <> %[4]s AND b.geo < a.geo)))`,
-		table, f.cond, strings.Join(same, " AND "), sqlLit(to)), f.args...)
+	return strings.Join(same, " AND ")
+}
+
+// keepReplicas: Eine am Ziel neu projizierte Read-Model-Zeile kennt die Replikate der alten nicht.
+func keepReplicas(ctx context.Context, q queryer, table string, key []string, f geoFilter) error {
+	other := fmt.Sprintf(`FROM %q b WHERE %s AND b."geo_replicas" <> '[]'`, table, sameKey(key))
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE %[1]q AS a SET "geo_replicas" = (SELECT MAX(b."geo_replicas") %[2]s)
+		WHERE %[3]s AND a."geo_replicas" = '[]' AND EXISTS (SELECT 1 %[2]s)`,
+		table, other, f.cond), f.args...)
 	return err
 }
 
