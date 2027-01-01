@@ -181,6 +181,9 @@ func (j *importJob) abandon(ctx context.Context) {
 // checkUntouched: Nach einer verlorenen Antwort auf COMMIT ist offen, ob gelöscht oder
 // geschrieben wurde. Das Löschen der Marke hat auf die Transaktion davor gewartet.
 func (j *importJob) checkUntouched(ctx context.Context, q queryer) error {
+	if !j.touched {
+		return nil // Zeilen darin stammen von anderen und gehören in den aktiven Tenant
+	}
 	table, err := j.t.d.tenantHasData(ctx, q, j.id)
 	if err == nil && (table != "") != j.hadData {
 		err = fmt.Errorf("%w: %s", ErrImportIncomplete, j.id)

@@ -103,7 +103,8 @@ type importJob struct {
 	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
 	digest   []byte         // Prüfsumme des geprüften Stroms
 	changed  bool           // es wurde schon gelöscht oder geschrieben
-	hadData  bool           // der Tenant hielt vor dem Import Daten
+	touched  bool           // der Import hat versucht zu löschen oder zu schreiben
+	hadData  bool           // der Tenant hielt unmittelbar davor Daten
 
 	olderTypes map[string]bool // ältere Ereignisversionen, die noch ins Wörterbuch müssen
 	eventIDs   map[ID]bool     // die eingespielten Ereignisse
@@ -140,7 +141,6 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	j.hadData = hasData != ""
 	if info.Status == "active" && hasData != "" {
 		return errNotEmpty(hasData)
 	}
@@ -222,11 +222,11 @@ func (j *importJob) clear(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	j.hadData = hasData != ""
+	if j.previous == "active" && hasData != "" {
+		return errNotEmpty(hasData)
+	}
+	j.touched, j.hadData = true, hasData != ""
 	if j.previous == "active" {
-		if hasData != "" {
-			return errNotEmpty(hasData)
-		}
 		return nil
 	}
 	err = d.Tx(ctx, func(tx Tx) error {

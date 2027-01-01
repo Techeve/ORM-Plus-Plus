@@ -117,6 +117,26 @@ func TestImportLaesstSpaeteZeileStehen(t *testing.T) {
 	}
 }
 
+// Endet der Import vor dem Leeren, gehört eine inzwischen geschriebene Zeile zum aktiven
+// Tenant; bliebe er auf importing, löschte sie der nächste Versuch.
+func TestImportAbbruchVorDemLeerenLaesstFremdeZeile(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	tenant, ctx := pruefTenant(t, db)
+	j, err := db.Tenants().newImportJob(bg, tenant, nil)
+	mussOk(t, err)
+	j.previous = "active"
+	mussOk(t, Repo[Vault](db).Insert(ctx, &Vault{Name: "spät", APIKey: "k"}))
+	mussOk(t, j.mark(bg))
+	j.abandon(bg)
+	info, err := db.Tenants().Get(bg, tenant)
+	mussOk(t, err)
+	if n := zaehle(t, db, "vault", tenant); n != 1 || info.Status != "active" {
+		t.Fatalf("%d Zeilen, Status %q", n, info.Status)
+	}
+}
+
 // Zeilen, die erst in der alten Tabelle eines Umbaus stehen, sind Daten des Tenants.
 func TestImportSiehtDatenInDerAltenTabelle(t *testing.T) {
 	t.Parallel()
