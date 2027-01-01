@@ -244,7 +244,7 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // export without a ve
 
 #### Backup & restore (`Import`)
 
-`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. Events are numbered in `sequence` from 1 within each export. The contract:
+`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. A `string` field that is not valid UTF-8 is additionally stored base64-encoded under `bytes`, so `Import` writes it back unchanged. Events are numbered in `sequence` from 1 within each export. The contract:
 
 | Topic | Guarantee |
 |---|---|

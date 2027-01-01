@@ -387,6 +387,7 @@ func sonderDB(t testing.TB) (*DB, ID, context.Context) {
 	}
 	t.Cleanup(func() { db.Close() })
 	Register[Sonderblatt](db, CRUD())
+	Register[Rohblatt](db, CRUD())
 	Register[Sonderakte](db, EventSourced(), Events(E[Vermerkt]("akte.vermerkt")))
 	if err := db.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
@@ -803,7 +804,6 @@ func TestJsonFelderLehnenUngueltigesUTF8Ab(t *testing.T) {
 }
 
 func TestVerschluesselterTextUeberstehtExport(t *testing.T) {
-	t.Skip("offen: verschlüsselte Bytefolgen sollen Export und Import unverändert überstehen")
 	t.Parallel()
 	db, tenant, ctx := sonderDB(t)
 	b := &Sonderblatt{Geheim: "a\xffb", Suche: "x\xfey"}
@@ -811,6 +811,49 @@ func TestVerschluesselterTextUeberstehtExport(t *testing.T) {
 	exportUndImport(t, db, tenant)
 	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); got.Geheim != b.Geheim || got.Suche != b.Suche {
 		t.Errorf("gelesen %q und %q, erwartet %q und %q", got.Geheim, got.Suche, b.Geheim, b.Suche)
+	}
+}
+
+// Rohblatt hält, was Sonderblatt nicht hat: Texte, die ein Auszug unter "hidden" führt, und
+// solche, die als Klartext schon in der Datenbank stehen können.
+type Rohblatt struct {
+	ID     ID `orm:"pk"`
+	Alt    string
+	OptAlt *string
+	Weg    string   `orm:"encrypted" json:"-"`
+	OptWeg *Farbton `orm:"encrypted" json:"-"`
+}
+
+func TestTextOhneGueltigesUTF8UeberstehtExport(t *testing.T) {
+	t.Parallel()
+	db, tenant, ctx := sonderDB(t)
+	weg := Farbton("o\xfew")
+	b := &Rohblatt{Weg: "w\xff", OptWeg: &weg}
+	mussOk(t, Repo[Rohblatt](db).Insert(ctx, b))
+	// Nur SQLite nimmt solchen Text in einer gewöhnlichen Spalte: Bestand älterer Versionen.
+	if db.dial.keepsAnyText() {
+		setzeSpalte(t, db, "rohblatt", "alt", b.ID, "a\xffb")
+		setzeSpalte(t, db, "rohblatt", "opt_alt", b.ID, "c\xfed")
+	}
+	want := mussLesen[Rohblatt](t, db, ctx, b.ID)
+	exportUndImport(t, db, tenant)
+	if got := mussLesen[Rohblatt](t, db, ctx, b.ID); !reflect.DeepEqual(got, want) {
+		t.Errorf("gelesen %#v, erwartet %#v", got, want)
+	}
+}
+
+// Auszüge ohne "bytes" bleiben lesbar, fremde Namen darin werden übergangen.
+func TestBytesImAuszugGeltenNurFuerTextfelder(t *testing.T) {
+	t.Parallel()
+	db, _, _ := sonderDB(t)
+	texte := map[string][]byte{"OptAlt": []byte("a\xffb"), "Gibtsnicht": {1}, "ID": {0xff}}
+	for name, bytes := range map[string]map[string][]byte{"ohne": nil, "mit": texte} {
+		rv, err := decodeImportRow(db.reg.byName["Rohblatt"], importRecord{Data: json.RawMessage(`{"Alt":"x"}`), Bytes: bytes})
+		mussOk(t, err)
+		got := rv.Interface().(Rohblatt)
+		if got.Alt != "x" || !got.ID.IsZero() || (got.OptAlt != nil) != (bytes != nil) {
+			t.Errorf("%s: %#v", name, got)
+		}
 	}
 }
 

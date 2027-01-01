@@ -19,6 +19,7 @@ type importRecord struct {
 	Data  json.RawMessage `json:"data"`
 
 	Hidden map[string]json.RawMessage `json:"hidden"` // Felder mit json:"-"
+	Bytes  map[string][]byte          `json:"bytes"`  // Strings ohne gültiges UTF-8
 
 	// Kopfzeile (seit v1.2.0; ältere Exporte tragen sie nicht).
 	SchemaVersion *int   `json:"schema_version"`
@@ -230,7 +231,7 @@ func (s *exportStream) addRow(p *pending, m *model, rec importRecord) error {
 	if m.kind == kindEventSourced {
 		return nil
 	}
-	row, id, err := s.j.t.d.importRow(m, rec.Data, rec.Hidden, s.j.id, s.j.geo, s.j.replicas)
+	row, id, err := s.j.t.d.importRow(m, rec, s.j.id, s.j.geo, s.j.replicas)
 	if err != nil {
 		return err
 	}
@@ -245,8 +246,8 @@ func (s *exportStream) addRow(p *pending, m *model, rec importRecord) error {
 
 // importRow dekodiert eine Zeile und kodiert sie für das Ziel — dabei
 // werden encrypted-Felder mit dem aktuellen Schlüssel neu verschlüsselt.
-func (d *DB) importRow(m *model, raw json.RawMessage, hidden map[string]json.RawMessage, tenant ID, geo, replicas string) (pendingRow, ID, error) {
-	rv, err := decodeImportRow(m, raw, hidden)
+func (d *DB) importRow(m *model, rec importRecord, tenant ID, geo, replicas string) (pendingRow, ID, error) {
+	rv, err := decodeImportRow(m, rec)
 	if err != nil {
 		return pendingRow{}, ID{}, err
 	}
@@ -301,17 +302,20 @@ func checkImportRow(m *model, rv reflect.Value, vals []any) error {
 	return nil
 }
 
-func decodeImportRow(m *model, raw json.RawMessage, hidden map[string]json.RawMessage) (reflect.Value, error) {
+func decodeImportRow(m *model, rec importRecord) (reflect.Value, error) {
 	inst := reflect.New(m.goType)
-	if err := json.Unmarshal(raw, inst.Interface()); err != nil {
+	if err := json.Unmarshal(rec.Data, inst.Interface()); err != nil {
 		return reflect.Value{}, invalidExport("Zeile %s: %w", m.name, err)
 	}
 	rv := inst.Elem()
 	for _, f := range m.fields {
-		if data, ok := hidden[f.name]; ok && f.jsonSkip {
+		if data, ok := rec.Hidden[f.name]; ok && f.jsonSkip {
 			if err := json.Unmarshal(data, rv.FieldByIndex(f.index).Addr().Interface()); err != nil {
 				return rv, invalidExport("Zeile %s.%s: %w", m.name, f.name, err)
 			}
+		}
+		if text, ok := rec.Bytes[f.name]; ok && !f.json {
+			restoreText(rv.FieldByIndex(f.index), text)
 		}
 		if f.dk != dTime {
 			continue
@@ -322,6 +326,22 @@ func decodeImportRow(m *model, raw json.RawMessage, hidden map[string]json.RawMe
 		}
 	}
 	return rv, nil
+}
+
+// restoreText setzt ein String-Feld auf die Bytes aus dem Auszug; andere Felder bleiben.
+func restoreText(v reflect.Value, text []byte) {
+	t := v.Type()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.String {
+		return
+	}
+	if v.Kind() == reflect.Pointer {
+		v.Set(reflect.New(t))
+		v = v.Elem()
+	}
+	v.SetString(string(text))
 }
 
 func (s *exportStream) addEvent(p *pending, m *model, raw json.RawMessage) error {

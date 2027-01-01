@@ -244,7 +244,7 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // Auszug ohne prüfba
 
 #### Sicherung & Wiederherstellung (`Import`)
 
-`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Ereignisse zählt `sequence` je Auszug ab 1. Der Vertrag:
+`Export` ist die DSGVO-Auskunft; zusammen mit `Import` ist es eine Sicherung. Der Auszug enthält alle gespeicherten Felder im Klartext, auch verschlüsselte und solche mit `json:"-"` (unter `hidden`) — entsprechend schützen. Ein `string`-Feld ohne gültiges UTF-8 steht zusätzlich Base64-kodiert unter `bytes`, damit `Import` es unverändert zurückschreibt. Ereignisse zählt `sequence` je Auszug ab 1. Der Vertrag:
 
 | Thema | Zusage |
 |---|---|
