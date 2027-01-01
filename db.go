@@ -602,6 +602,9 @@ func (d *DB) Migrate(ctx context.Context, plans ...MigrationPlan) error {
 	if err := d.checkNewEnumColumns(ctx); err != nil {
 		return err
 	}
+	if err := d.checkEventPrefix(ctx); err != nil {
+		return err
+	}
 	if err := d.awaitBoundReaders(ctx); err != nil {
 		return err
 	}
