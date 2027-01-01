@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -773,7 +772,7 @@ func TestSonderwerteImTenantNamen(t *testing.T) {
 	}
 }
 
-// --- Offene Punkte ---
+// --- Einzelfälle ---
 
 func TestJsonFelderLehnenUngueltigesUTF8Ab(t *testing.T) {
 	t.Parallel()
@@ -1111,15 +1110,25 @@ func TestJsonVerlustWirdNurImGeschriebenenGesucht(t *testing.T) {
 	}
 }
 
-func TestMinusNullBehaeltDasVorzeichen(t *testing.T) {
-	if b := os.Getenv("ORMPP_TEST_BACKEND"); b == "" || b == "sqlite" {
-		t.Skip("offen: -0.0 soll auch auf SQLite sein Vorzeichen behalten")
-	}
+// SQLite speichert in Zahlenspalten kein Vorzeichen an der Null, deshalb schreibt kein
+// Backend eines.
+func TestMinusNullWirdOhneVorzeichenGespeichert(t *testing.T) {
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
-	b := &Sonderblatt{Float64: math.Copysign(0, -1)}
-	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, b))
-	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); !math.Signbit(got.Float64) {
-		t.Errorf("gelesen %v, erwartet -0", got.Float64)
+	repo := Repo[Sonderblatt](db)
+	null := math.Copysign(0, -1)
+	b := &Sonderblatt{Float32: float32(null), Float64: null, OptFloat: &null}
+	mussOk(t, repo.Insert(ctx, b))
+	pruefe := func(weg string) {
+		got := mussLesen[Sonderblatt](t, db, ctx, b.ID)
+		for name, x := range map[string]float64{"Float32": float64(got.Float32), "Float64": got.Float64, "OptFloat": *got.OptFloat} {
+			if x != 0 || math.Signbit(x) {
+				t.Errorf("%s %s: gelesen %v, erwartet 0", weg, name, x)
+			}
+		}
 	}
+	pruefe("Insert")
+	_, err := repo.Query(ctx).Where(Eq("ID", b.ID)).UpdateSet(Set("Float64", null))
+	mussOk(t, err)
+	pruefe("UpdateSet")
 }

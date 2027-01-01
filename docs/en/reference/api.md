@@ -375,6 +375,8 @@ type ProviderAccount struct {
 - Times in JSON and event payloads whose zone offset has seconds (such as local time before 1900): JSON writes whole minutes only, so the instant would shift. Convert to UTC first.
 - Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
 
+`-0.0` is stored as `0.0` in number fields, the same on every backend.
+
 If a stored value does not fit the number type of the field, reading ends with `orm.ErrInvalidValue`, also during export.
 
 **Sizes:** indexed text is limited to 1500 bytes per index on all backends (`string`, `[]byte` and `json` fields in `index`, `unique`, `prefix` and composite indexes; `encrypted` does not count). JSON numbers must fit into `float64` and may have at most 400 digits when written out. Otherwise `orm.ErrInvalidValue`. An existing value above the limit may stay on `Update` and `Upsert` as long as it does not change.

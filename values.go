@@ -116,7 +116,11 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	case dUint:
 		return int64(v.Uint()), nil
 	case dFloat:
-		return v.Float(), nil
+		x := v.Float()
+		if x == 0 {
+			x = 0 // SQLite speichert -0.0 als 0.0, alle Backends sollen gleich lesen
+		}
+		return x, nil
 	case dBytes:
 		if v.IsNil() && f.notNull {
 			return []byte{}, nil

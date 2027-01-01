@@ -384,6 +384,8 @@ type ProviderAccount struct {
 - JSON mit `\u0000` oder tiefer als 1000 Ebenen.
 - Doppelte Schlüssel in neu geschriebenem JSON (etwa aus `any` oder eigenem `MarshalJSON`). Schon gespeicherte halten Import und Umbau nicht auf.
 
+`-0.0` wird in Zahlenfeldern als `0.0` gespeichert, auf jedem Backend gleich.
+
 Passt ein gespeicherter Wert nicht in den Zahlentyp des Feldes, endet das Lesen mit `orm.ErrInvalidValue`, auch beim Export.
 
 **Größen:** Indexierter Text ist auf allen Backends auf 1500 Byte je Index begrenzt (`string`-, `[]byte`- und `json`-Felder in `index`, `unique`, `prefix` und zusammengesetzten Indizes; `encrypted` zählt nicht). JSON-Zahlen müssen in `float64` passen und dürfen ausgeschrieben höchstens 400 Stellen haben. Beides sonst `orm.ErrInvalidValue`. Ein vorhandener Wert über der Grenze darf bei `Update` und `Upsert` stehen bleiben, solange er sich nicht ändert.
