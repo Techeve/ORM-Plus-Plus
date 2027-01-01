@@ -211,7 +211,7 @@ func TestTenantExport(t *testing.T) {
 	if err := Repo[Vault](db).Insert(ctxA, &Vault{Name: "va", APIKey: "klartext-geheim"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Repo[Vault](db).Insert(ctxB, &Vault{Name: "vb", APIKey: "fremdes-geheimnis"}); err != nil {
+	if err := Repo[Vault](db).Insert(ctxB, &Vault{Name: "fremder-name", APIKey: "fremdes-geheimnis"}); err != nil {
 		t.Fatal(err)
 	}
 	tk := New[Ticket](db)
@@ -250,9 +250,11 @@ func TestTenantExport(t *testing.T) {
 	if !strings.Contains(out, "klartext-geheim") {
 		t.Fatal("encrypted-Feld muss im Export entschlüsselt sein")
 	}
-	// … und strikt tenant-getrennt.
-	if strings.Contains(out, "fremdes-geheimnis") || strings.Contains(out, "vb") {
-		t.Fatal("Export enthält Daten eines fremden Tenants")
+	// … und strikt tenant-getrennt. Die Suchtexte kommen in Base64 nicht vor.
+	for _, fremd := range []string{"fremdes-geheimnis", "fremder-name", tenB.ID.String()} {
+		if strings.Contains(out, fremd) {
+			t.Errorf("Export enthält Daten eines fremden Tenants: %s", fremd)
+		}
 	}
 
 	// Unbekannter Tenant.
