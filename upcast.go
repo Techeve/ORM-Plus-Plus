@@ -133,21 +133,38 @@ func (d *DB) validateUpcasters() error {
 			if v > decl.version {
 				return fmt.Errorf("orm: %s: DB enthält %s in v%d, deklariert ist nur v%d — App-Version zu alt?", m.name, name, v, decl.version)
 			}
-			var prevOut reflect.Type
-			for k := v; k < decl.version; k++ {
-				uc, ok := d.upcasters[name][k]
-				if !ok {
-					return fmt.Errorf("orm: %s: Upcaster für Event %q v%d→v%d fehlt (orm.Upcast registrieren)", m.name, name, k, k+1)
-				}
-				if prevOut != nil && uc.inType != prevOut {
-					return fmt.Errorf("orm: %s: Upcaster-Kette für %q bricht bei v%d — Eingangstyp %s, erwartet %s", m.name, name, k, uc.inType, prevOut)
-				}
-				prevOut = uc.outType
-			}
-			if prevOut != nil && prevOut != decl.goType {
-				return fmt.Errorf("orm: %s: letzter Upcaster für %q liefert %s statt des deklarierten Payload-Typs %s", m.name, name, prevOut, decl.goType)
+			if err := d.checkUpcastChain(m, decl, v); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+// checkUpcastChain prüft die Upcaster eines Ereignisses von Version v bis zur deklarierten.
+func (d *DB) checkUpcastChain(m *model, decl *eventDecl, v int) error {
+	name := decl.name
+	var prevOut reflect.Type
+	for k := v; k < decl.version; k++ {
+		uc, ok := d.upcasters[name][k]
+		if !ok {
+			return fmt.Errorf("orm: %s: Upcaster für Event %q v%d→v%d fehlt (orm.Upcast registrieren)", m.name, name, k, k+1)
+		}
+		if prevOut != nil && uc.inType != prevOut {
+			return fmt.Errorf("orm: %s: Upcaster-Kette für %q bricht bei v%d — Eingangstyp %s, erwartet %s", m.name, name, k, uc.inType, prevOut)
+		}
+		prevOut = uc.outType
+	}
+	if prevOut != nil && prevOut != decl.goType {
+		return fmt.Errorf("orm: %s: letzter Upcaster für %q liefert %s statt des deklarierten Payload-Typs %s", m.name, name, prevOut, decl.goType)
+	}
+	return nil
+}
+
+// upcastable: full ist eine ältere Version eines Events von m, die sich bis zur deklarierten heben lässt.
+func (d *DB) upcastable(m *model, full string) bool {
+	name, v, ok := m.es.parseType(full)
+	decl := m.es.byName[name]
+	return ok && decl != nil && v < decl.version && full == m.es.fullType(name, v) &&
+		d.checkUpcastChain(m, decl, v) == nil
 }

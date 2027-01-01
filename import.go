@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 )
 
@@ -101,11 +102,13 @@ type importJob struct {
 	cleared  bool           // der Tenant ist geleert, alles darin stammt vom Import
 	digest   []byte         // Prüfsumme des geprüften Stroms
 	changed  bool           // es wurde schon gelöscht oder geschrieben
+
+	olderTypes map[string]bool // ältere Ereignisversionen, die noch ins Wörterbuch müssen
 }
 
 func (t *TenantRegistry) newImportJob(ctx context.Context, id ID, opts []ImportOption) (*importJob, error) {
 	d := t.d
-	j := &importJob{t: t, id: id, token: NewID().String(), orphans: map[string]int{}}
+	j := &importJob{t: t, id: id, token: NewID().String(), orphans: map[string]int{}, olderTypes: map[string]bool{}}
 	for _, o := range opts {
 		o(&j.cfg)
 	}
@@ -142,6 +145,9 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 		return err
 	}
 	defer done()
+	if err := j.registerOlderTypes(ctx); err != nil {
+		return err
+	}
 	j.previous = info.Status
 	if err := j.mark(ctx); err != nil {
 		return err
@@ -152,6 +158,19 @@ func (j *importJob) replace(ctx context.Context, r io.Reader) error {
 		return err
 	}
 	return j.unmark(ctx, "")
+}
+
+// registerOlderTypes trägt die älteren Versionen des geprüften Stroms ein.
+func (j *importJob) registerOlderTypes(ctx context.Context) error {
+	if len(j.olderTypes) == 0 {
+		return nil
+	}
+	dict, err := j.t.d.registerEventTypes(ctx, slices.Sorted(maps.Keys(j.olderTypes)))
+	if err != nil {
+		return err
+	}
+	j.t.d.esTypes.merge(dict)
+	return nil
 }
 
 func errNotEmpty(table string) error {
@@ -231,8 +250,8 @@ func AllowUnsigned() ImportOption { return func(c *importCfg) { c.allowUnsigned 
 // einzuspielen ist der teuerste aller Fehler.
 //
 // Mit der Option gilt: Event-Payloads laufen ohnehin durch die
-// vorhandene Upcaster-Kette (die Typen müssen deklariert sein, sonst
-// ErrUnknownEventType); Zeilen werden über die Feldnamen zugeordnet —
+// vorhandene Upcaster-Kette (Name und Präfix müssen deklariert und die Kette
+// vollständig sein, sonst ErrUnknownEventType); Zeilen werden über die Feldnamen zugeordnet —
 // entfallene Felder fallen weg, neue bleiben leer.
 func AllowSchemaDrift() ImportOption { return func(c *importCfg) { c.allowDrift = true } }
 
