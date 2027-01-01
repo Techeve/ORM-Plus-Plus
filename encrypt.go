@@ -270,7 +270,7 @@ func (d *DB) backfillEncrypt(ctx context.Context, version int, ce *compiledEncry
 		started := nowUTC()
 		changed, err := d.writeEncryptBatch(ctx, version, ce, b, done+int64(b.rows))
 		if err == nil && changed != nil {
-			if err = stale.wait(ctx, ce.m, *changed); err == nil {
+			if err = stale.wait(ctx, ce.m, *changed, d.rowAttempts); err == nil {
 				continue // Stapel mit dem neuen Stand noch einmal lesen
 			}
 		}

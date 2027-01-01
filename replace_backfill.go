@@ -23,12 +23,12 @@ func lastOldKey(ctx context.Context, q queryer, m *model) (any, error) {
 }
 
 // nextLimit passt die Zeilenzahl des nächsten Stapels an die Größe der letzten an.
-func nextLimit(batch []oldRow, most int) int {
+func nextLimit(batch []oldRow, most, bytes int) int {
 	total := 0
 	for _, r := range batch {
 		total += r.size
 	}
-	return min(most, max(1, batchBytes*len(batch)/max(total, 1)))
+	return min(most, max(1, bytes*len(batch)/max(total, 1)))
 }
 
 // backfillPending überträgt den Bestand aller offenen Schritte.
@@ -103,7 +103,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 	after := resumeAfter(last)
 	for end != nil {
 		cond, args := cr.oldM.pageWhere(fmt.Sprintf("%q <= ?", cr.oldM.pk.column), []any{end}, after)
-		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, limit, batchBytes, "")
+		batch, err := d.queryOldRows(ctx, d.q(), cr.oldM, cond, args, limit, d.backfillBytes, "")
 		if err != nil {
 			return err
 		}
@@ -117,7 +117,7 @@ func (d *DB) backfillReplace(ctx context.Context, version int, cr *compiledRepla
 		}
 		tail := batch[len(batch)-1]
 		last, after = tail.pk, &rowKey{pk: tail.pk, geo: tail.geo}
-		limit = nextLimit(batch, plan.BatchSize)
+		limit = nextLimit(batch, plan.BatchSize, d.backfillBytes)
 		if d.afterBackfillBatch != nil {
 			d.afterBackfillBatch()
 		}

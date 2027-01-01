@@ -187,6 +187,7 @@ func TestUmzugVerlegtGanzeAggregate(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := umzugsDB(t)
+	db.moveBatch = 50
 	m := db.reg.byName["Ticket"]
 	tenant := neuerTenant(t, db, "Zieht")
 	alt := inRegion(tenant, "eu-central")
@@ -207,12 +208,12 @@ func TestUmzugVerlegtGanzeAggregate(t *testing.T) {
 	}
 	// Verschränkt, damit ein Stapel nach Sequenz jedes Aggregat zerschnitte.
 	tickets := []*Ticket{klein, New[Ticket](db), New[Ticket](db), New[Ticket](db)}
-	for _, menge := range []int{150, 150} {
+	for _, menge := range []int{15, 15} {
 		for _, tk := range tickets[1:] {
 			ticketMitEreignissen(t, db, alt, tk, menge)
 		}
 	}
-	ticketMitEreignissen(t, db, alt, tickets[3], 400) // größer als ein Stapel
+	ticketMitEreignissen(t, db, alt, tickets[3], 40) // größer als ein Stapel
 
 	f := geoFilter{cond: `"tenant_id" = ?`, args: []any{tenant.String()}}
 	ids, err := movingAggregates(bg, db.q(), esEventsTable(m), f, "na")

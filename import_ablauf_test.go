@@ -169,6 +169,7 @@ func TestImportPrueftVorDemLeeren(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := pruefDB(t, newTestStore(t))
+	db.importBatch = 5
 	_, anderer := pruefTenant(t, db)
 	fremd := New[Ticket](db)
 	_, err := fremd.Append(anderer, TicketOpened{Title: "fremd"})
@@ -182,7 +183,7 @@ func TestImportPrueftVorDemLeeren(t *testing.T) {
 
 	// Genug gute Sätze für mehrere Stapel vor dem Fehler.
 	var gut []satz
-	for range importBatch + 20 {
+	for range 4 * db.importBatch {
 		gut = append(gut, eroeffnet(db, NewID()))
 	}
 	mit := func(s satz) []byte { return sicherung(t, db, append(gut[:len(gut):len(gut)], s)...) }

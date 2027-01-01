@@ -31,12 +31,13 @@ func schreibbarBinnen(t *testing.T, db *DB, tenant ID) {
 }
 
 // Ohne Budget für einzelne Nachschläge lädt das Register höchstens einmal je
-// Sekunde neu, statt beim alten Stand zu bleiben.
+// Frist (recheck) neu, statt beim alten Stand zu bleiben.
 func TestNeuerUndAktivierterTenantTrotzLeeremBudget(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	a, b := zweiInstanzen(t)
 	b.Tenants().refreshAfter, b.Tenants().maxAge = time.Hour, time.Hour
+	b.Tenants().recheck = 200 * time.Millisecond
 
 	tn, err := a.Tenants().Create(bg, TenantInfo{Name: "neu"})
 	mussOk(t, err)

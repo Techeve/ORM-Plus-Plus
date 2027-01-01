@@ -13,6 +13,7 @@ func TestReaktorWartetAufImport(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := pruefDB(t, newTestStore(t))
+	db.importBatch = 5
 	var bekommen []string
 	OnEvent[Ticket](db, "*", func(_ context.Context, e CloudEvent, _ Tx) error {
 		bekommen = append(bekommen, e.Subject)
@@ -37,7 +38,7 @@ func TestReaktorWartetAufImport(t *testing.T) {
 
 	tenant, _ := pruefTenant(t, db)
 	var saetze []satz
-	for range importBatch + 1 {
+	for range db.importBatch + 1 {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
 	strom := sicherung(t, db, saetze...)

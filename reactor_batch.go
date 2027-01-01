@@ -54,14 +54,14 @@ func (d *DB) reactPage(ctx context.Context, m *model, r *reactor, consumer, geo 
 	inGeo, args := d.geoIs(geo, nil)
 	query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s AND seq > ? ORDER BY seq LIMIT %d`,
 		esEventSelect(m), esEventsFrom(m, true), inGeo, limit)
-	batch, err := fetchEventRows(ctx, d.qr(), m, query, append(args, cp.seq))
+	batch, err := d.fetchEventRows(ctx, d.qr(), m, query, append(args, cp.seq))
 	if err != nil || len(batch) == 0 {
 		return limit, false, true, err
 	}
 	todo, waits, readErr := d.deliveries(ctx, m, r, batch)
 	delivered, err = d.deliverAll(ctx, m, r, consumer, geo, cp, todo)
 	err = cmp.Or(err, readErr)
-	return nextPage(limit, batch), delivered, waits, err
+	return d.nextPage(limit, batch), delivered, waits, err
 }
 
 // deliveries bereitet die Events vor. waits: Der Rest wartet auf einen Import.

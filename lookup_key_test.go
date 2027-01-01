@@ -498,9 +498,12 @@ func TestSuchindexFormatwechselMittenImSchreiben(t *testing.T) {
 	for name, write := range schreiben {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			db, n := vorDemWechsel(t)
+			vorher := db.format.Load()
 			// Zwei Zeilen brauchen weniger als zwölf Griffe: jede Stelle kommt dran.
+			// Der Konflikt rollt alles zurück, deshalb dient eine Instanz für alle Stellen.
 			for griff := 1; griff <= 12; griff++ {
-				db, n := vorDemWechsel(t)
+				db.format.Store(vorher)
 				n.Store(int32(griff))
 				if err := write(db); !errors.Is(err, ErrUniqueConflict) {
 					t.Errorf("Wechsel beim %d. Griff: %v", griff, err)

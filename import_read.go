@@ -100,7 +100,7 @@ type exportStream struct {
 }
 
 func (j *importJob) stream(r io.Reader) *exportStream {
-	src := &recordReader{r: r}
+	src := &recordReader{r: r, max: j.t.d.maxRecord}
 	return &exportStream{j: j, src: src, dec: json.NewDecoder(src), digest: sha256.New(), rows: map[importKey]bool{},
 		eventIDs: map[ID]bool{}, lastSeq: map[importKey]int64{}, snapSeq: map[importKey]int64{}}
 }
@@ -119,7 +119,7 @@ func (s *exportStream) batches(flush func(*pending) error) error {
 		if err := s.add(p, rec); err != nil {
 			return err
 		}
-		if p.len() >= importBatch || p.bytes >= batchBytes {
+		if p.len() >= s.j.t.d.importBatch || p.bytes >= batchBytes {
 			if err := flush(p); err != nil {
 				return err
 			}

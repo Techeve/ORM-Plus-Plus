@@ -10,8 +10,9 @@ import (
 
 func TestSnapshotsUndArchivInStapeln(t *testing.T) {
 	t.Parallel()
-	const aggregate = maintainBatch + 30
+	const stapel, aggregate = 5, 8
 	db, ctx := esTestDB(t, ticketEvents(), SnapshotEvery(1))
+	db.maintainBatch, db.rebuildBatch = stapel, stapel
 	bg, m := context.Background(), modelVon[Ticket](db)
 	tickets := make([]*Ticket, aggregate)
 	for i := range tickets {
@@ -28,7 +29,7 @@ func TestSnapshotsUndArchivInStapeln(t *testing.T) {
 		}
 	}
 	mussOk(t, db.maybeSnapshot(bg, m, ""))
-	erwarte(`SELECT COUNT(*) FROM ticket_snapshots`, maintainBatch)
+	erwarte(`SELECT COUNT(*) FROM ticket_snapshots`, stapel)
 	mussOk(t, db.maybeSnapshot(bg, m, ""))
 	erwarte(`SELECT COUNT(*) FROM ticket_snapshots`, aggregate)
 
@@ -40,7 +41,7 @@ func TestSnapshotsUndArchivInStapeln(t *testing.T) {
 	mussOk(t, db.maybeSnapshot(bg, m, ""))
 	projiziere(t, db, "Ticket")
 	mussOk(t, db.maybeArchive(bg, m, ""))
-	erwarte(`SELECT COUNT(*) FROM ticket_events_archive`, maintainBatch)
+	erwarte(`SELECT COUNT(*) FROM ticket_events_archive`, stapel)
 	mussOk(t, db.maybeArchive(bg, m, ""))
 	erwarte(`SELECT COUNT(*) FROM ticket_events_archive`, aggregate)
 	jobs, err := db.archiveCandidates(bg, m, "", "", "")

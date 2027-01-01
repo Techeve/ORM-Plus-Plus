@@ -33,13 +33,14 @@ func TestAbgebrochenerImportRaeumtEreignisseWeg(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := pruefDB(t, newTestStore(t))
+	db.importBatch = 5
 	tenant, ctx := pruefTenant(t, db)
 	_, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "alt"})
 	mussOk(t, err)
 	mussOk(t, db.Tenants().Archive(bg, tenant))
 
 	var saetze []satz
-	for range importBatch + 20 {
+	for range db.importBatch + 3 {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
 	ganz := sicherung(t, db, saetze...)

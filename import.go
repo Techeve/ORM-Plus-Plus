@@ -287,7 +287,7 @@ func (j *importJob) load(ctx context.Context, r io.Reader) error {
 		return invalidExport("der Strom hat sich zwischen Prüfung und Einspielen geändert")
 	}
 	j.eventIDs = s.eventIDs
-	for part := range slices.Chunk(links, importBatch) {
+	for part := range slices.Chunk(links, d.importBatch) {
 		var orphans map[string]int
 		err := d.Tx(ctx, func(tx Tx) (err error) {
 			if err := j.fence(ctx, tx.q()); err != nil {
@@ -395,7 +395,7 @@ func (j *importJob) flush(ctx context.Context, p *pending, links []selfLink) err
 func (d *DB) reprojectTenant(ctx context.Context, m *model, tenant ID, geo string) error {
 	query := fmt.Sprintf(`SELECT DISTINCT "aggregate_id" FROM %q
 		WHERE "tenant_id" = ? AND "aggregate_id" > ? ORDER BY "aggregate_id" LIMIT %d`,
-		esEventsTable(m), importBatch)
+		esEventsTable(m), d.importBatch)
 	cursor := ""
 	for {
 		rows, err := d.qr().QueryContext(ctx, query, tenant.String(), cursor)

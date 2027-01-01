@@ -466,7 +466,9 @@ func TestGebundenErstWennAlleLesen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	start := func(opts ...EncryptionOption) error {
+	// Wer starten darf, kommt sofort durch; wer warten muss, wird nach kurzer Frist abgebrochen.
+	const kurz, reichlich = 500 * time.Millisecond, time.Minute
+	start := func(warten time.Duration, opts ...EncryptionOption) error {
 		d, err := Open(store(), Encryption(StaticKey(testKey(7)), opts...))
 		if err != nil {
 			t.Fatal(err)
@@ -474,23 +476,23 @@ func TestGebundenErstWennAlleLesen(t *testing.T) {
 		defer d.Close()
 		Register[Tresor](d, CRUD())
 		Register[Generalschluessel](d, CRUD(), TenantFree())
-		ctx, stop := context.WithTimeout(bg, 1500*time.Millisecond)
+		ctx, stop := context.WithTimeout(bg, warten)
 		defer stop()
 		return d.awaitBoundReaders(ctx)
 	}
 	instanz(formatFixedTime, nowUTC())
-	if err := start(); err == nil || !strings.Contains(err.Error(), "alt") {
+	if err := start(kurz); err == nil || !strings.Contains(err.Error(), "alt") {
 		t.Errorf("neben einer alten Instanz: %v", err)
 	}
 	instanz(formatFixedTime, nowUTC().Add(-2*instanceTTL))
-	if err := start(); err != nil {
+	if err := start(reichlich); err != nil {
 		t.Errorf("neben einer abgestürzten Instanz: %v", err)
 	}
 	instanz(formatReadsBound, nowUTC())
-	if err := start(); err != nil {
+	if err := start(reichlich); err != nil {
 		t.Errorf("neben einer lesenden Instanz: %v", err)
 	}
-	if err := start(RequireBound()); err == nil {
+	if err := start(kurz, RequireBound()); err == nil {
 		t.Error("RequireBound neben einer Instanz, die noch ungebunden schreibt")
 	}
 }

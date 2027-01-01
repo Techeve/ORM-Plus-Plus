@@ -382,7 +382,7 @@ func (d *DB) aggregateKeys(ctx context.Context, q queryer, m *model, after, regi
 	rows, err := q.QueryContext(ctx, fmt.Sprintf(`SELECT %[1]s, MAX(geo), MAX(aggregate_seq), MIN(occurred_at) FROM %[2]q
 		WHERE aggregate_id > ? AND aggregate_id <= (SELECT MAX(n.aggregate_id) FROM
 			(SELECT DISTINCT aggregate_id FROM %[2]q WHERE aggregate_id > ?%[4]s ORDER BY aggregate_id LIMIT %[3]d) n)%[4]s
-		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, rebuildBatch, andRegion("geo", region)), after, after)
+		GROUP BY %[1]s ORDER BY %[1]s`, aggColumns(m, ""), ev, d.rebuildBatch, andRegion("geo", region)), after, after)
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +770,7 @@ func (d *DB) maybeArchive(ctx context.Context, m *model, region string) error {
 func (d *DB) nextSnapshotID(ctx context.Context, m *model, region, after string) (last string, err error) {
 	err = d.qr().QueryRowContext(ctx, fmt.Sprintf(`SELECT COALESCE(MAX(n.aggregate_id), '') FROM
 		(SELECT DISTINCT aggregate_id FROM %q WHERE aggregate_id > ?%s ORDER BY aggregate_id LIMIT %d) n`,
-		esSnapsTable(m), andRegion("geo", region), rebuildBatch), after).Scan(&last)
+		esSnapsTable(m), andRegion("geo", region), d.rebuildBatch), after).Scan(&last)
 	return last, err
 }
 
@@ -985,7 +985,7 @@ func (d *DB) viewSource(ctx context.Context, r *reactor) (*model, []string, erro
 		inGeo, args := d.geoIs(geo, nil)
 		query := fmt.Sprintf(`SELECT %s FROM %s WHERE %s ORDER BY seq LIMIT 1`,
 			esEventSelect(m), esEventsFrom(m, true), inGeo)
-		if _, err := fetchEventRows(ctx, d.qr(), m, query, args); err != nil {
+		if _, err := d.fetchEventRows(ctx, d.qr(), m, query, args); err != nil {
 			return nil, nil, fmt.Errorf("orm: View %q: Region %q nicht lesbar: %w", r.name, geo, err)
 		}
 	}

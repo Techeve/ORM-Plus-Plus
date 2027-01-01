@@ -1000,7 +1000,7 @@ func (d *DB) moveEvents(ctx context.Context, h Handle, m *model, f geoFilter, to
 	ids, err := movingAggregates(ctx, h.q(), esEventsTable(m), f, to)
 	for err == nil && len(ids) > 0 {
 		var n int
-		n, err = d.moveRetried(ctx, h, m, f, to, ids[:min(len(ids), geoMoveBatch)])
+		n, err = d.moveRetried(ctx, h, m, f, to, ids[:min(len(ids), d.moveBatch)])
 		ids = ids[n:]
 		if err == nil && d.afterMoveBatch != nil {
 			err = d.afterMoveBatch()
@@ -1047,7 +1047,7 @@ func (d *DB) moveEventBatch(ctx context.Context, h Handle, m *model, f geoFilter
 	if err != nil || len(from) == 0 {
 		return len(ids), err
 	}
-	if ids, err = fittingAggregates(ctx, h.q(), m, f, from, ids); err != nil {
+	if ids, err = fittingAggregates(ctx, h.q(), m, f, from, ids, d.moveBatch); err != nil {
 		return 0, err
 	}
 	if err := d.lockRegions(ctx, h.q(), ev, append(slices.Clone(from), to)); err != nil {
@@ -1087,10 +1087,11 @@ func sourceRegions(ctx context.Context, q queryer, ev string, f geoFilter, to st
 }
 
 // fittingAggregates kürzt ids auf den nächsten Stapel: zusammen höchstens
-// geoMoveBatch Events samt Archiv, ein größeres Aggregat geht allein. Geteilt
+// limit Events samt Archiv, ein größeres Aggregat geht allein. Geteilt
 // wird keines: Seine Nummern am Ziel müssen unter denen des Hot-Logs bleiben,
 // sonst übergingen die Reaktoren den nächsten Append.
-func fittingAggregates(ctx context.Context, q queryer, m *model, f geoFilter, from, ids []string) ([]string, error) {
+func fittingAggregates(ctx context.Context, q queryer, m *model, f geoFilter, from, ids []string,
+	limit int) ([]string, error) {
 	where := fmt.Sprintf(`%s AND "geo" IN (%s)`, f.cond, sqlLits(from))
 	sizes := map[string]int{}
 	for _, table := range []string{esEventsTable(m), esArchiveTable(m)} {
@@ -1100,7 +1101,7 @@ func fittingAggregates(ctx context.Context, q queryer, m *model, f geoFilter, fr
 	}
 	events := 0
 	for i, id := range ids {
-		if events += sizes[id]; events > geoMoveBatch && i > 0 {
+		if events += sizes[id]; events > limit && i > 0 {
 			return ids[:i], nil
 		}
 	}
