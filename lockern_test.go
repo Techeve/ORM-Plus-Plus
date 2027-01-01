@@ -3,6 +3,7 @@ package orm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -13,12 +14,17 @@ func schemaAbdruck(t *testing.T, db *DB) string {
 	t.Helper()
 	query := `PRAGMA schema_version`
 	if db.dial.name() != "sqlite" {
-		query = `SELECT md5(string_agg(x, ',' ORDER BY x)) FROM (
-			SELECT 'a' || a.attrelid::text || '.' || a.attnum::text || ':' || a.xmin::text AS x
+		stand := "%s.xmin::text" // wechselt auch bei einer DDL ohne Wirkung
+		if db.dial.name() == "yugabyte" {
+			stand = "'-'" // kennt xmin nicht
+		}
+		query = fmt.Sprintf(`SELECT md5(string_agg(x, ',' ORDER BY x)) FROM (
+			SELECT concat_ws(':', 'a', a.attrelid, a.attnum, a.atttypid, a.attnotnull, %s) AS x
 			FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid
 			WHERE t.relnamespace = current_schema()::regnamespace AND t.relkind IN ('r', 'p') AND a.attnum > 0
-			UNION ALL SELECT 'c' || oid::text || ':' || xmin::text FROM pg_constraint
-			WHERE connamespace = current_schema()::regnamespace) s`
+			UNION ALL SELECT concat_ws(':', 'c', c.oid, pg_get_constraintdef(c.oid), %s) FROM pg_constraint c
+			WHERE c.connamespace = current_schema()::regnamespace) s`,
+			strings.ReplaceAll(stand, "%s", "a"), strings.ReplaceAll(stand, "%s", "c"))
 	}
 	var abdruck string
 	mussOk(t, db.q().QueryRowContext(context.Background(), query).Scan(&abdruck))
