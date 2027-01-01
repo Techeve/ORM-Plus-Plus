@@ -165,7 +165,7 @@ func (d *DB) addAsideFKs(ctx context.Context, q queryer, spec geoTableSpec, run 
 	}
 	add := func(column, clause string) error {
 		return run(fmt.Sprintf(`ALTER TABLE %q ADD CONSTRAINT %q %s`, asideName(spec.table, asideNew),
-			clipName(spec.table+"_"+column+"_fkey", pgMaxName), clause))
+			constraintName(spec.table+"_"+column+"_fkey"), clause))
 	}
 	if spec.tenantFK() {
 		if err := add("tenant_id", `FOREIGN KEY ("tenant_id")`+tenantReference); err != nil {

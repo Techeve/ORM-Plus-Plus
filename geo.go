@@ -466,34 +466,30 @@ func (d *DB) unusableIndexes(q queryer, table string, declared map[string]string
 // darstellbar; ondelete=cascade/setnull läge sonst bei niemandem, weil die
 // Engine GeoGlobal-Ziele nicht emuliert.
 func (d *DB) restoreIncomingFKs(ctx context.Context, q queryer, m *model) error {
-	existing, err := d.dial.incomingFKs(q, m.table)
+	found, err := d.dial.foreignKeys(ctx, q)
 	if err != nil {
 		return err
 	}
-	have := map[string]bool{}
-	for _, fk := range existing {
-		have[fk[1]] = true
+	// Ob einer schon da ist, entscheidet die Spalte: Namen kürzt die Datenbank.
+	have := map[foreignKeyRef]bool{}
+	for _, fk := range found {
+		have[fk.foreignKeyRef] = true
 	}
-	for _, child := range m.referencedBy {
-		if child.kind == kindEventSourced {
-			continue // Read-Models tragen nie FKs
+	for child, f := range refsTo(m) {
+		ref := foreignKeyRef{clipName(child.table, pgMaxName), clipName(f.column, pgMaxName), clipName(m.table, pgMaxName)}
+		if child.kind == kindEventSourced || have[ref] { // Read-Models tragen nie FKs
+			continue
 		}
-		for _, f := range child.fields {
-			name := fmt.Sprintf("fk_%s_%s", child.table, f.column)
-			if f.ref != m || have[name] {
-				continue
-			}
-			err := constraintErr(d.execDDL(ctx, q, fmt.Sprintf(
-				`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
-				child.table, name, f.column, m.table, m.pk.column, f.refOn.sql())), ErrInvalidReference)
-			switch {
-			case errors.Is(err, ErrInvalidReference):
-				// Ohne Fremdschlüssel setzt ORM++ die Regel selbst durch.
-				slog.Warn("orm: kein Fremdschlüssel, der Bestand hat Verweise ohne Ziel", "tabelle", child.table, "spalte", f.column)
-			case err != nil:
-				return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
-			}
-			have[name] = true // referencedBy kann ein Kind mehrfach führen
+		err := constraintErr(d.execDDL(ctx, q, fmt.Sprintf(
+			`ALTER TABLE %q ADD CONSTRAINT %q FOREIGN KEY (%q) REFERENCES %q (%q) ON DELETE %s`,
+			child.table, constraintName(fmt.Sprintf("fk_%s_%s", child.table, f.column)),
+			f.column, m.table, m.pk.column, f.refOn.sql())), ErrInvalidReference)
+		switch {
+		case errors.Is(err, ErrInvalidReference):
+			// Ohne Fremdschlüssel setzt ORM++ die Regel selbst durch.
+			slog.Warn("orm: kein Fremdschlüssel, der Bestand hat Verweise ohne Ziel", "tabelle", child.table, "spalte", f.column)
+		case err != nil:
+			return fmt.Errorf("orm: Fremdschlüssel %s.%s: %w", child.table, f.column, err)
 		}
 	}
 	return nil

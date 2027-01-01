@@ -240,6 +240,14 @@ func (s indexSpec) rule() string {
 	return strings.Join(keys, ",") + "|" + s.prefix
 }
 
+// constraintName kürzt nur Namen, die die Datenbank sonst selbst und damit doppeldeutig kürzte.
+func constraintName(name string) string {
+	if len(name) <= pgMaxName {
+		return name
+	}
+	return hashedName(name, pgMaxName)
+}
+
 // hashedName kürzt auf n Bytes und bleibt über einen Hash des ganzen Namens eindeutig.
 func hashedName(name string, n int) string { return withHash(name, name, n) }
 
