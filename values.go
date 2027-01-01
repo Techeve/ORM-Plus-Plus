@@ -312,7 +312,8 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if !ok {
 			return fmt.Errorf("orm: Spalte %s: %T statt Integer", f.column, raw)
 		}
-		if n < 0 || target.OverflowUint(uint64(n)) {
+		// Frühere Versionen speicherten uint64 über MaxInt64 negativ: Das bleibt lesbar.
+		if target.OverflowUint(uint64(n)) {
 			return f.tooWide(target.Type())
 		}
 		target.SetUint(uint64(n))

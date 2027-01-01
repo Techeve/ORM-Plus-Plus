@@ -60,8 +60,6 @@ func TestLesenLehntZuBreiteZahlenAb(t *testing.T) {
 		{"uint8", "uint8", []any{int64(256), int64(-1)}},
 		{"uint16", "uint16", []any{int64(math.MaxUint16) + 1, int64(-1)}},
 		{"uint32", "uint32", []any{int64(math.MaxUint32) + 1, int64(-1)}},
-		{"uint64", "uint64", []any{int64(-1)}},
-		{"uint", "uint", []any{int64(-1)}},
 		{"float32", "float32", []any{1e39, -1e39}},
 		{"opt_acht", "int8", []any{int64(256)}},
 		{"opt_wort", "uint32", []any{int64(-1)}},
@@ -82,6 +80,18 @@ func TestLesenLehntZuBreiteZahlenAb(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Frühere Versionen speicherten Werte über MaxInt64 als negative Zahl.
+func TestFruehereGrosseUint64BleibenLesbar(t *testing.T) {
+	t.Parallel()
+	db := mussStarten(t, newTestStore(t), func(db *DB) { Register[Zahlbreiten](db, CRUD()) })
+	row := &Zahlbreiten{}
+	mussEinfuegen(t, db, einzelTenant, row)
+	setzeSpalte(t, db, "zahlbreiten", "uint64", row.ID, int64(-1))
+	if got := mussLesen[Zahlbreiten](t, db, einzelTenant, row.ID); got.Uint64 != math.MaxUint64 {
+		t.Errorf("Uint64 = %d", got.Uint64)
 	}
 }
 
