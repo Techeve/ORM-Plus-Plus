@@ -221,6 +221,8 @@ err = orm.Repo[Zone](db).SetGeo(ctx, zoneID, "na")
   `GeoFlexible` vorbehalten.
 - Auf event-sourced Modellen zieht `SetGeo` das ganze Aggregat um — Event-Log,
   Archiv und Read-Model gemeinsam, sonst risse das Geo-Pinning.
+- Die Replikat-Liste (`geo_replicas`) eines `GeoFlexible`-Datensatzes oder
+  -Aggregats tragen `Export` und `Import` nicht mit.
 - Auf partitionierten Backends wandern die Zeilen dabei **physisch** in die
   Partition der Zielregion.
 - Umgezogene Events, auch archivierte, bekommen neue `seq`-Werte am Ende der

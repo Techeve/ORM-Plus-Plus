@@ -50,7 +50,9 @@ type ProviderAccount struct {
 | `-` | Feld wird nicht persistiert |
 
 **NULL-Fähigkeit** ergibt sich aus dem Go-Typ: Nicht-Pointer-Felder sind
-`NOT NULL`, Pointer-Felder (`*string`, `*time.Time`) erlauben `NULL`.
+`NOT NULL`, Pointer-Felder (`*string`, `*time.Time`) erlauben `NULL`. Wird aus
+einem Pflichtfeld später ein Zeiger oder bekommt `enum` weitere Werte,
+[lockert `Migrate` die Spalte](/guides/migration/#deklaration).
 `tenant_id` und die Geo-Spalten deklariert man **nicht** — sie sind implizit
 in jeder Tabelle vorhanden und werden über den Context gesteuert.
 
@@ -58,6 +60,8 @@ Nicht speichern lassen sich Zeiten mit einem Jahr außerhalb 0–9999 (UTC),
 `NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`). Das gilt
 auch für Text mit NUL-Byte oder ungültigem UTF-8, für JSON mit `\u0000` oder
 tiefer als 1000 Ebenen und für doppelte Schlüssel in neu geschriebenem JSON.
+Passt ein gespeicherter Wert nicht in den Zahlentyp des Feldes, endet auch das
+Lesen mit `ErrInvalidValue`.
 
 **Grenzen:** Indexierter Text fasst je Index höchstens 1500 Byte (Felder in
 `index`, `unique`, `prefix` und zusammengesetzten Indizes, `encrypted` zählt
@@ -71,9 +75,12 @@ nicht ändert.
   Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen
   oder mit `orm:"-"` ausnehmen
 - ein Feld auf einer Spalte der Engine (`geo`, `tenant_id`, bei `GeoFlexible`
-  `geo_replicas`) oder auf der Suchspalte `<spalte>_lookup` eines `lookup`-Felds
+  `geo_replicas`, auch in ES-Models) oder auf der Suchspalte `<spalte>_lookup`
+  eines `lookup`-Felds
 - `orm.Unique`/`orm.Index` ohne Felder, mit unbekanntem Feld oder über ein
   `encrypted`-Feld ohne `lookup`
+- Modelle, die dieselbe Tabelle beanspruchen, auch über Nebentabellen
+  (`_events`, `_events_archive`, `_snapshots`) und Partitionen
 
 ## Scope- und Geo-Optionen
 

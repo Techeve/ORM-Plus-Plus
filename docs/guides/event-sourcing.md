@@ -48,6 +48,12 @@ orm.Register[DNSZone](db, orm.EventSourced(),
 )
 ```
 
+Ohne `orm.EventTypePrefix` ist das Präfix der Paketpfad des Models. Sobald
+Ereignisse gespeichert sind, gehört es zu ihnen: Passt es nicht mehr (andere
+`EventTypePrefix`, Model in anderem Go-Paket), scheitert `Migrate` mit
+`ErrUnknownEventType` und nennt das alte Präfix. `EventTypePrefix` gilt für alle
+Modelle. Auch Ereignisnamen nicht ändern.
+
 ## Schreiben: Append
 
 ```go
@@ -161,6 +167,7 @@ orm.Upcast(db, "zone.record_added", 1,
 
 Ein Upcaster hängt nur am Ereignisnamen. Dieselbe Version zweimal registriert
 lehnt `Migrate` ab: Namen mit Upcastern müssen über alle Models eindeutig sein.
+`Import` nimmt ältere Versionen an, wenn ihre Kette vollständig ist.
 
 ## Snapshots
 
@@ -171,10 +178,17 @@ gekürzten Stands.
 
 Felder des Models mit `json:"-"` bleiben in Snapshot und Export erhalten; mit
 eigenem `SnapshotMarshal` ist die App dafür zuständig. Ginge im
-Standard-Snapshot Zustand verloren (nicht exportierte Felder oder `json:"-"` in
-verschachtelten Typen), legt ORM++ für dieses Model keine Snapshots an und
-warnt einmal mit den Feldnamen. Es lädt dann aus Log und Archiv.
-`SnapshotMarshal` und `SnapshotUnmarshal` heben das auf.
+Standard-Snapshot Zustand verloren (nicht exportierte Felder, `json:"-"` in
+verschachtelten Typen oder Interface-Felder wie `any`), legt ORM++ für dieses
+Model keine Snapshots an, archiviert nichts und warnt einmal mit den Feldnamen.
+Es lädt dann aus Log und Archiv. `SnapshotMarshal` und `SnapshotUnmarshal` heben
+das auf.
+
+Der Standard-Snapshot trägt eine Kennung der Model-Form. Ändert sich die Form
+(Feld dazu, weg, umbenannt, anderer Typ), lädt ORM++ das Aggregat aus Log und
+Archiv, bis ein neuer Snapshot entsteht. Snapshots bis v1.6.0 tragen keine
+Kennung; sie gelten, solange das Model alle ihre Felder kennt. Nach einer
+Änderung an `Apply` bleibt [`RebuildProjection`](#rebuild) der Weg.
 
 Ein Worker-Lauf nimmt höchstens 200 Aggregate und setzt beim nächsten fort. Jedes
 Aggregat hat für Projektion, Snapshot und Archiv 10 s. Reicht das nicht oder

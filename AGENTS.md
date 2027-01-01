@@ -62,6 +62,7 @@ DB-Details.
 | `dial.go`, `dial_linux.go`, `dial_other.go` | Fristen für verstummte Server, Wiederholung von Lesezugriffen nach Verbindungsabbruch |
 | `db.go` | `DB`-Struct, `Open`, `Register[T]`, `Migrate` (Erstinstallation/No-op/Upgrade), `Tx`, `Topology`, `Tenants`, `StartWorkers`/`Close` |
 | `schema.go` | DDL-Generierung (CRUD + ES-Read-Model/Events/Snapshots), additiver Diff |
+| `lockern.go`, `lockern_postgres.go`, `lockern_sqlite.go` | Vorhandene Spalten auf die gelockerte Deklaration bringen (`NOT NULL`, `enum`); SQLite baut die Tabelle neu |
 | `index.go` | `indexSpec`: Indizes als Daten (Tenant voran, Verweise, Eindeutigkeit, Präfix-Schlüssel), Namen, `CREATE INDEX` |
 | `index_sync.go`, `postgres_index.go` | Index-Abgleich nach `Migrate`: Soll gegen Katalog, Tausch im laufenden Betrieb unter der Lease `indexes`, `Health().Indexes` |
 | `prefix.go` | `orm.Prefix` und der Tag `prefix`: Suche nach Wortanfang mit gleichem Ergebnis auf allen Backends |
@@ -88,6 +89,7 @@ DB-Details.
 | `insert_many.go` | `InsertMany` und Import: viele Zeilen je Anweisung (`unnest`), Verweise gesammelt prüfen |
 | `query.go` | `QueryBuilder[T]` + freies `orm.Query[T]` (läuft auch gegen ES-Read-Models) |
 | `event.go` | `Event`, `CloudEvent`, `Position`, `Events`/`E`/`V`, Typ-Wörterbuch, Hot/Archiv-Union-Quelle |
+| `event_praefix.go` | Ereignis-Präfix: `Migrate` lehnt gespeicherte Ereignisse unter anderem Präfix ab, warnt vor Typen ohne Deklaration |
 | `aggregate.go` | `orm.Aggregate`: `New`/`Load`/`Append`/`Refresh`/`AtVersion`/`AtTime`/`History`, Fold-Kern |
 | `aggregate_errors.go` | Fehler einzelner Aggregate, Panik in `Apply`/Upcaster/Reaktor als Fehler |
 | `append_queue.go`, `append_refs.go` | Gleichzeitige Appends einer Instanz gemeinsam schreiben (eine Transaktion je Region), neue Verweisziele dabei sperren |
@@ -124,6 +126,7 @@ DB-Details.
 | `reactor_batch.go` | Mehrere Events je Reaktor-Transaktion, jeder Handler mit Sicherungspunkt |
 | `worker_state.go` | Merkpositionen, Stapelgrößen, Frist und Zurückstellen je Aggregat |
 | `snapshot_zustand.go` | Modelle ohne Snapshots, deren Zustand der Standard-Snapshot verlöre |
+| `snapshot_form.go` | Kennung der Model-Form im Standard-Snapshot |
 
 Tests: `crud_test.go` (Phase 1), `es_test.go` (Phase 2), `migration_test.go` (Phase 3), `crypto_test.go`/`observe_test.go` (Phase 5), `geo_test.go` (Phase 6), `import_test.go` (Phase 7) — laufen **unverändert** gegen alle drei Backends. Backend-Wahl über `ORMPP_TEST_BACKEND` (sqlite|postgres|yugabyte) + `ORMPP_TEST_DSN` (`backend_test.go`: Schema-pro-Test-Isolation). Lokal: `docker compose up -d` (PG auf 5433, YB-YSQL auf 5434), siehe README.
 

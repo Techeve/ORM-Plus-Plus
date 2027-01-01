@@ -97,6 +97,9 @@ n, err = accounts.Query(ctx).Where(orm.Lt("CreatedAt", cutoff)).Delete()
 The **insert strategy is chosen by the engine**, not the caller: PostgreSQL and
 YugabyteDB get up to 500 rows per statement, SQLite one prepared statement per
 transaction. If `InsertMany` fails inside your own `Tx`, nothing of it remains.
+For models that reference themselves ORM++ writes parents before children, so the
+order in the slice does not matter; circular references are rejected before the
+first write (`ErrInvalidReference`).
 `Limit` and `Offset` apply to reads only; with `UpdateSet`/`Delete` they are an
 error. Tenant, reference, `enum` and `required` checks apply in every path.
 
