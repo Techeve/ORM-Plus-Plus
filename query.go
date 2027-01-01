@@ -742,7 +742,7 @@ func (q *queryBuilder[T]) updateSet(fields []*field, sets []Assignment, where st
 		}
 	}
 	var rules [][]*field
-	if q.r.h.db().searchesBoth(q.r.m) {
+	if q.r.h.db().searchesBoth(q.r.m) || brokenAssignment(fields, sets) {
 		rules = q.r.m.lookupRules(fields)
 	}
 	if len(rules) == 0 {

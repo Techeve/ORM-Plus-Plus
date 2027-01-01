@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Blind-Index für encrypted,lookup-Felder: neben der Ciphertext-Spalte
@@ -41,8 +43,34 @@ const (
 func (f *field) lookupColumn() string { return f.column + lookupSuffix }
 
 // normalizeLookup ist die dokumentierte Vorgabe für string-lookup-Felder:
-// Gleichheit gilt case-insensitiv und ohne Randleerraum.
-func normalizeLookup(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+// Gleichheit gilt case-insensitiv und ohne Randleerraum. Ungültige Bytes bleiben,
+// wie sie sind: strings.ToLower machte aus jedem dasselbe Zeichen.
+func normalizeLookup(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.ValidString(s) {
+		return strings.ToLower(s)
+	}
+	var b strings.Builder
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && size == 1 {
+			b.WriteByte(s[0])
+		} else {
+			b.WriteRune(unicode.ToLower(r))
+		}
+		s = s[size:]
+	}
+	return b.String()
+}
+
+// lookupForms sind die Formen, in denen ein normalisierter Wert indiziert sein kann:
+// Bestand älterer Versionen hat U+FFFD an der Stelle jedes ungültigen Bytes.
+func lookupForms(norm string) []string {
+	if utf8.ValidString(norm) {
+		return []string{norm}
+	}
+	return []string{norm, strings.ToLower(norm)}
+}
 
 // deriveKey: HKDF-SHA-256 (RFC 5869, ein Block) mit leerem Salt —
 // Extract: PRK = HMAC(0^32, key), Expand: OKM = HMAC(PRK, info || 0x01).
@@ -126,11 +154,15 @@ func (d *DB) searchValues(m *model, cell cellRef, f *field, plain string) ([]any
 	if norm == "" {
 		return nil, nil
 	}
-	keyed, err := d.keyedIndex(cell, f.column, norm)
-	if err != nil {
-		return nil, err
+	forms := lookupForms(norm)
+	var values []any
+	for _, form := range forms {
+		keyed, err := d.keyedIndex(cell, f.column, form)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, keyed)
 	}
-	values := []any{keyed}
 	if !d.searchesBoth(m) {
 		return values, nil
 	}
@@ -138,7 +170,9 @@ func (d *DB) searchValues(m *model, cell cellRef, f *field, plain string) ([]any
 		return nil, err
 	}
 	d.lookup.legacy.Range(func(_, key any) bool {
-		values = append(values, legacyIndex(key.([]byte), norm))
+		for _, form := range forms {
+			values = append(values, legacyIndex(key.([]byte), form))
+		}
 		return true
 	})
 	return values, nil
@@ -256,8 +290,12 @@ func (p *lookupProbe) consistent(d *DB, m *model, cell cellRef, norm string, ind
 	case norm == "":
 		return false, nil
 	case len(raw) == keyedIndexSize && raw[0] == keyedIndexVersion:
-		want, err := d.keyedIndex(cell, p.f.column, norm)
-		return bytes.Equal(raw, want), err
+		for _, form := range lookupForms(norm) {
+			if want, err := d.keyedIndex(cell, p.f.column, form); err != nil || bytes.Equal(raw, want) {
+				return err == nil, err
+			}
+		}
+		return false, nil
 	case len(raw) == legacyIndexSize:
 		return p.consistentLegacy(d, m, norm, raw)
 	}
@@ -272,7 +310,9 @@ func (p *lookupProbe) consistentLegacy(d *DB, m *model, norm string, raw []byte)
 	}
 	known := false
 	d.lookup.legacy.Range(func(_, key any) bool {
-		known = bytes.Equal(raw, legacyIndex(key.([]byte), norm))
+		known = slices.ContainsFunc(lookupForms(norm), func(form string) bool {
+			return bytes.Equal(raw, legacyIndex(key.([]byte), form))
+		})
 		return !known
 	})
 	_, sought := p.want[string(raw)]

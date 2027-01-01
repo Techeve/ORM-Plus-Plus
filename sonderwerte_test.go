@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 // Eine Liste ungewöhnlicher Werte für jeden Feldtyp, über die alle Wege laufen:
@@ -858,13 +859,89 @@ func TestBytesImAuszugGeltenNurFuerTextfelder(t *testing.T) {
 }
 
 func TestSuchwertTrenntVerschiedeneBytes(t *testing.T) {
-	t.Skip("offen: verschiedene Bytefolgen sollen verschiedene Suchwerte haben")
 	t.Parallel()
 	db, _, ctx := sonderDB(t)
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, &Sonderblatt{Suche: "x\xffy"}))
 	if n, err := Query[Sonderblatt](db, ctx).Where(Eq("Suche", "x\xfey")).Count(); err != nil || n != 0 {
 		t.Errorf("Treffer %d (%v), erwartet keinen", n, err)
 	}
+}
+
+// Für gültigen Text bleibt der Suchwert, wie ihn ältere Versionen gerechnet haben; aus
+// ungültigem entsteht ihre Form, wenn man ihn noch einmal kleinschreibt.
+func TestSuchwertNormalisierungBleibtZumBestandPassend(t *testing.T) {
+	t.Parallel()
+	bisher := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	texte := []string{" ÄRGER \t", "İSTANBUL", "ǅ ǈ", "ΣΊΣΥΦΟΣ", "\u00a0Nbsp\u2028", "\ufffdA"}
+	for r := range unicode.MaxRune + 1 {
+		texte = append(texte, " A"+string(r)+"Z ")
+	}
+	for _, text := range texte {
+		if got := normalizeLookup(text); got != bisher(text) {
+			t.Fatalf("%q: %q, bisher %q", text, got, bisher(text))
+		}
+	}
+	for text, want := range map[string]string{
+		"X\xffY": "x\xffy", " Ä\xc3 ": "ä\xc3", "\xed\xa0\x80A": "\xed\xa0\x80a", "A\xff\xfe": "a\xff\xfe",
+	} {
+		got := normalizeLookup(text)
+		if got != want || strings.ToLower(got) != bisher(text) {
+			t.Errorf("%q: %q, erwartet %q", text, got, want)
+		}
+	}
+}
+
+// alteForm setzt die Suchwerte der Zeile so, wie ältere Versionen sie für "x\xffy" gerechnet haben.
+func alteForm(t *testing.T, db *DB, id ID, wert func(spalte string) ([]byte, error)) {
+	t.Helper()
+	for _, spalte := range []string{"mail", "alias"} {
+		alt, err := wert(spalte)
+		mussOk(t, err)
+		setzeSpalte(t, db, "abo", spalte+"_lookup", id, alt)
+	}
+}
+
+func TestSuchwertAlterFormBleibtAuffindbar(t *testing.T) {
+	t.Parallel()
+	db := aboStart(t, newTestStore(t), StaticKey(testKey(1)))
+	alt := &Abo{Owner: "alt", Mail: "x\xffy", Alias: "x\xffy"}
+	mussEinfuegen(t, db, einzeln, alt)
+	alteForm(t, db, alt.ID, func(spalte string) ([]byte, error) {
+		return db.keyedIndex(db.reg.byName["Abo"].cell(SingleTenant, alt.ID.String()), spalte, "x\ufffdy")
+	})
+
+	erwarteTreffer(t, db, Eq("Mail", "X\xffY"), "alt")
+	erwarteTreffer(t, db, In("Alias", "x\xffy"), "alt")
+	erwarteTreffer(t, db, Ne("Mail", "x\xffy"))
+	repo := Repo[Abo](db)
+	erwarteDublette(t, repo.Insert(einzeln, &Abo{Owner: "neu", Mail: "x\xffy"}))
+	zweit := &Abo{Owner: "zweit", Mail: "a@b"}
+	mussEinfuegen(t, db, einzeln, zweit)
+	_, err := repo.Query(einzeln).Where(Eq("ID", zweit.ID)).UpdateSet(Set("Mail", "x\xffy"))
+	erwarteDublette(t, err)
+	zweit.Mail = "x\xffy"
+	erwarteDublette(t, repo.Update(einzeln, zweit))
+	// Die eigene Zeile bleibt änderbar und bekommt dabei den neuen Suchwert.
+	alt.Owner = "geändert"
+	mussOk(t, repo.Update(einzeln, alt))
+	erwarteTreffer(t, db, Eq("Mail", "x\xffy"), "geändert")
+	erwarteTreffer(t, db, Eq("Mail", "x\xfey"))
+}
+
+// Neben einer älteren Instanz liegen auch Suchwerte ohne eigenen Indexschlüssel vor.
+func TestSuchwertAlterFormOhneIndexschluessel(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	db := aboStart(t, store, StaticKey(testKey(1)))
+	alteInstanz(t, db)
+	mussOk(t, db.Close())
+	db = aboStart(t, store, StaticKey(testKey(1)))
+	alt := &Abo{Owner: "alt", Mail: "x\xffy", Alias: "x\xffy"}
+	mussEinfuegen(t, db, einzeln, alt)
+	alteForm(t, db, alt.ID, func(string) ([]byte, error) { return altwert(testKey(1), "x\ufffdy"), nil })
+
+	erwarteTreffer(t, db, Eq("Mail", "x\xffy"), "alt")
+	erwarteDublette(t, Repo[Abo](db).Insert(einzeln, &Abo{Owner: "neu", Mail: "x\xffy"}))
 }
 
 func TestZeigerWerteSindAbfragbar(t *testing.T) {
