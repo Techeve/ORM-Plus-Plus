@@ -241,13 +241,16 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		}
 	}
 
+	// Hinter einem Zeiger sind leere Bytes nicht nil: sonst stünde im Auszug null und
+	// nach dem Import NULL.
+	var empty []byte
 	if target.Kind() == reflect.Pointer {
 		if raw == nil {
 			target.SetZero()
 			return nil
 		}
 		target.Set(reflect.New(target.Type().Elem()))
-		target = target.Elem()
+		target, empty = target.Elem(), []byte{}
 	} else if raw == nil {
 		target.SetZero()
 		return nil
@@ -269,6 +272,9 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if target.Kind() == reflect.String {
 			target.SetString(string(plain))
 		} else {
+			if plain == nil {
+				plain = empty
+			}
 			target.SetBytes(plain)
 		}
 	case dID:
@@ -336,7 +342,7 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if !ok {
 			return fmt.Errorf("orm: Spalte %s: %T statt BLOB", f.column, raw)
 		}
-		target.SetBytes(append([]byte(nil), b...))
+		target.SetBytes(append(empty, b...))
 	default:
 		return fmt.Errorf("orm: Spalte %s: nicht unterstützter Zieltyp %s", f.column, target.Type())
 	}

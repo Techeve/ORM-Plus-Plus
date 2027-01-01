@@ -199,21 +199,15 @@ func gleitFaelle() []sonderfall {
 	return out
 }
 
-// Diese beiden Fälle laufen nicht auf jedem Weg, siehe die offenen Punkte unten.
-const (
-	zeigerAufNil = "Zeiger auf nil"
-	leerImZeiger = "leer"
-)
-
 func byteFaelle() []sonderfall {
 	alle := make([]byte, 256)
 	for i := range alle {
 		alle[i] = byte(i)
 	}
 	leer, nichts := []byte{}, []byte(nil)
-	out := []sonderfall{ja("NULL", "OptBytes", (*[]byte)(nil)), ja(zeigerAufNil, "OptBytes", &nichts)}
+	out := []sonderfall{ja("NULL", "OptBytes", (*[]byte)(nil)), ja("Zeiger auf nil", "OptBytes", &nichts)}
 	for name, b := range map[string][]byte{
-		"nil": nichts, leerImZeiger: leer, "ein NUL": {0}, "alle Werte": alle, "lang": bytes.Repeat(alle, 1<<10),
+		"nil": nichts, "leer": leer, "ein NUL": {0}, "alle Werte": alle, "lang": bytes.Repeat(alle, 1<<10),
 	} {
 		wert := slices.Clone(b)
 		out = append(out, ja(name, "Bytes", b), ja(name, "GeheimBytes", b))
@@ -593,16 +587,6 @@ func TestNichtSpeicherbareAbfragewerteWerdenAbgelehnt(t *testing.T) {
 
 // --- Export und Import ---
 
-// exportierbar: Verschlüsselte Bytefolgen ohne gültiges UTF-8 prüft
-// TestVerschluesselterTextUeberstehtExport.
-func exportierbar(f sonderfall) bool {
-	text, ok := f.wert.(string)
-	if p, zeiger := f.wert.(*string); zeiger && p != nil {
-		text, ok = *p, true
-	}
-	return !ok || utf8Gueltig(text)
-}
-
 func utf8Gueltig(s string) bool { return strings.ToValidUTF8(s, "") == s }
 
 func exportUndImport(t *testing.T, db *DB, tenant ID) {
@@ -619,8 +603,7 @@ func TestSonderwerteUeberstehenExportUndImport(t *testing.T) {
 	var faelle []sonderfall
 	var zeilen []*Sonderblatt
 	for _, f := range sonderfaelle() {
-		// Leere Bytes hinter einem Zeiger prüft TestLeereBytesImZeigerUeberstehenExport.
-		if !f.abgelehnt() && exportierbar(f) && (f.feld != "OptBytes" || f.name != leerImZeiger) {
+		if !f.abgelehnt() {
 			faelle, zeilen = append(faelle, f), append(zeilen, blattMit(f))
 		}
 	}
@@ -830,6 +813,7 @@ type Rohblatt struct {
 	OptAlt *string
 	Weg    string   `orm:"encrypted" json:"-"`
 	OptWeg *Farbton `orm:"encrypted" json:"-"`
+	Dunkel *[]byte  `orm:"encrypted"`
 }
 
 func TestTextOhneGueltigesUTF8UeberstehtExport(t *testing.T) {
@@ -1004,15 +988,24 @@ func TestLeerwerteInBedingungen(t *testing.T) {
 }
 
 func TestLeereBytesImZeigerUeberstehenExport(t *testing.T) {
-	t.Skip("offen: leere Bytes sollen nach Export und Import nicht zu NULL werden")
 	t.Parallel()
 	db, tenant, ctx := sonderDB(t)
 	b := &Sonderblatt{OptBytes: &[]byte{}}
 	mussOk(t, Repo[Sonderblatt](db).Insert(ctx, b))
-	exportUndImport(t, db, tenant)
-	if got := mussLesen[Sonderblatt](t, db, ctx, b.ID); got.OptBytes == nil {
-		t.Error("gelesen NULL, erwartet leere Bytes")
+	geheim := &Rohblatt{Dunkel: &[]byte{}}
+	mussOk(t, Repo[Rohblatt](db).Insert(ctx, geheim))
+	pruefe := func(wann string) {
+		offen := mussLesen[Sonderblatt](t, db, ctx, b.ID).OptBytes
+		dunkel := mussLesen[Rohblatt](t, db, ctx, geheim.ID).Dunkel
+		for name, got := range map[string]*[]byte{"offen": offen, "verschlüsselt": dunkel} {
+			if got == nil || *got == nil || len(*got) != 0 {
+				t.Errorf("%s %s: gelesen %#v, erwartet leere Bytes", wann, name, got)
+			}
+		}
 	}
+	pruefe("vor dem Export")
+	exportUndImport(t, db, tenant)
+	pruefe("nach dem Import")
 }
 
 // JSON schreibt Zonen nur auf Minuten genau, der Zeitpunkt verschöbe sich.
