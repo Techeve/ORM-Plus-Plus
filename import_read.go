@@ -210,8 +210,9 @@ func (d *DB) checkExportSchema(rec importRecord, cfg importCfg) error {
 		return fmt.Errorf("%w: Export hat Schemaversion %d, diese Anlage %d",
 			ErrExportSchemaMismatch, *rec.SchemaVersion, d.schemaVersion)
 	}
-	if sum := d.reg.checksum(); rec.Models != "" && rec.Models != sum {
-		return fmt.Errorf("%w: Modelle weichen ab (Export %s, Anlage %s) bei gleicher Schemaversion %d",
+	// Wer die Schemaversion in den Kopf schreibt, nennt auch die Modelle.
+	if sum := d.reg.checksum(); rec.Models != sum {
+		return fmt.Errorf("%w: Modelle weichen ab (Export %q, Anlage %q) bei gleicher Schemaversion %d",
 			ErrExportSchemaMismatch, rec.Models, sum, d.schemaVersion)
 	}
 	return nil
