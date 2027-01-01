@@ -401,8 +401,6 @@ type ablauf struct {
 	tun func(*testing.T, *probe) func() error
 	// schrittweise: Zwischenstände sind erlaubt, eine Wiederholung vollendet.
 	schrittweise bool
-	// offen nennt Fälle, die ein eigener Test als offenen Punkt führt.
-	offen func(s stoerung, anweisung, stand string) bool
 }
 
 // standAbfragen beschreiben den Bestand ohne IDs und Zeiten, die je Lauf wechseln.
@@ -524,9 +522,6 @@ func (a ablauf) stoere(t *testing.T, v vorlage, stelle int, s stoerung, davor, d
 	fall := fmt.Sprintf("%s bei %d (%.70q): %v", s.name, stelle, anweisung, err)
 	p.pruefeFrei(t, fall)
 	got := p.stand(t)
-	if a.offen != nil && a.offen(s, anweisung, got) {
-		return
-	}
 	unfertig := strings.Contains(got, "[importing]")
 	switch {
 	case err == nil && got != danach && !a.schrittweise:
@@ -714,36 +709,107 @@ func importAblauf() ablauf {
 
 func TestStoerungBeimImport(t *testing.T) {
 	t.Parallel()
+	pruefeAblauf(t, importAblauf())
+}
+
+// leererImport spielt einen Auszug in einen aktiven Tenant ohne Daten ein.
+func leererImport() ablauf {
 	a := importAblauf()
-	// TestImportVerlorenesCommitBeimLeeren
-	a.offen = func(s stoerung, anweisung, stand string) bool {
-		return s.nachher && anweisung == "COMMIT" && !strings.Contains(stand, "zweites")
+	var auszug []byte
+	a.einrichten = func(t *testing.T, p *probe) {
+		zweiTickets(t, p)
+		auszug = export(t, p.db, p.tenant)
+		bg := context.Background()
+		mussOk(t, p.db.Tx(bg, func(tx Tx) error { return p.db.deleteTenantData(bg, tx, p.tenant) }))
 	}
-	pruefeAblauf(t, a)
+	a.tun = func(_ *testing.T, p *probe) func() error {
+		return func() error {
+			return p.db.Tenants().Import(context.Background(), p.tenant, bytes.NewReader(auszug))
+		}
+	}
+	return a
+}
+
+// gestoerterImport lässt den Import laufen und stört die Anweisung, die wann wählt.
+func gestoerterImport(t *testing.T, a ablauf, s stoerung, wann func(string) bool) (p *probe, status string, err error) {
+	t.Helper()
+	v := neueVorlage(t, a.einrichten)
+	p = v.lauf(t)
+	t.Cleanup(func() { _ = p.db.Close() })
+	arbeit := a.tun(t, p)
+	p.buch.wann = wann
+	p.buch.scharfStellen(0, s)
+	err = arbeit()
+	if _, getroffen := p.buch.entschaerfen(); getroffen == "" {
+		t.Fatal("keine Anweisung gestört")
+	}
+	info, getErr := p.db.Tenants().Get(context.Background(), p.tenant)
+	mussOk(t, getErr)
+	return p, info.Status, err
+}
+
+// alterZettel steht im Stand, solange die Zeile aus dem Bestand oder dem Auszug da ist.
+const alterZettel = "[alt]\n"
+
+// loeschtZettel ist eine Anweisung des Leerens.
+func loeschtZettel(anweisung string) bool {
+	return strings.HasPrefix(anweisung, "DELETE FROM") && strings.Contains(anweisung, "stoerzettel")
+}
+
+// commitNach wählt das erste COMMIT nach einer Anweisung, die passt.
+func commitNach(passt func(string) bool) func(string) bool {
+	gesehen := false
+	return func(anweisung string) bool {
+		gesehen = gesehen || passt(anweisung)
+		return gesehen && anweisung == "COMMIT"
+	}
+}
+
+// schreibtStapel: Die Marke hält zum ersten Mal die Transaktion eines Stapels fest. Die
+// Einfügungen selbst laufen vorbereitet am Drehbuch vorbei.
+func schreibtStapel(anweisung string) bool {
+	return strings.HasPrefix(anweisung, "UPDATE ormpp_tenant_imports SET started_by = started_by")
 }
 
 // Geht beim Leeren nur die Antwort auf COMMIT verloren, ist der alte Bestand
 // weg: Der Tenant muss dann erkennbar unvollständig bleiben.
 func TestImportVerlorenesCommitBeimLeeren(t *testing.T) {
-	t.Skip("offen: nach verlorener Antwort beim Leeren soll der Tenant auf importing bleiben")
 	t.Parallel()
-	a := importAblauf()
-	v := neueVorlage(t, a.einrichten)
-	p := v.lauf(t)
-	defer p.db.Close()
-	arbeit := a.tun(t, p)
-	geleert := false
-	p.buch.wann = func(anweisung string) bool {
-		geleert = geleert || strings.HasPrefix(anweisung, "DELETE FROM") && strings.Contains(anweisung, "stoerzettel")
-		return geleert && anweisung == "COMMIT"
+	p, status, err := gestoerterImport(t, importAblauf(), antwortVerloren, commitNach(loeschtZettel))
+	if got := p.stand(t); err == nil || strings.Contains(got, alterZettel) || status != "importing" {
+		t.Errorf("Status %q nach %v, Bestand:\n%s", status, err, got)
 	}
-	p.buch.scharfStellen(0, antwortVerloren)
-	err := arbeit()
-	p.buch.entschaerfen()
-	info, getErr := p.db.Tenants().Get(context.Background(), p.tenant)
-	mussOk(t, getErr)
-	if got := p.stand(t); err == nil || !strings.Contains(got, "zweites") && info.Status != "importing" {
-		t.Errorf("Status %q nach %v, Bestand:\n%s", info.Status, err, got)
+}
+
+// Stehen in einem leeren Tenant die ersten Zeilen, ohne dass der Import das
+// erfahren hat, bleibt er ebenso unvollständig.
+func TestImportVerlorenesCommitBeimErstenSchreiben(t *testing.T) {
+	t.Parallel()
+	p, status, err := gestoerterImport(t, leererImport(), antwortVerloren, commitNach(schreibtStapel))
+	if got := p.stand(t); err == nil || !strings.Contains(got, alterZettel) || status != "importing" {
+		t.Errorf("Status %q nach %v, Bestand:\n%s", status, err, got)
+	}
+}
+
+// Scheitert der Import, ehe er etwas verändert hat, gilt wieder der alte Status.
+func TestImportOhneAenderungSetztDenStatusZurueck(t *testing.T) {
+	t.Parallel()
+	for name, fall := range map[string]struct {
+		a      ablauf
+		wann   func(string) bool
+		status string
+		daten  bool
+	}{
+		"beim Leeren":           {importAblauf(), loeschtZettel, "archived", true},
+		"beim ersten Schreiben": {leererImport(), commitNach(schreibtStapel), "active", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p, status, err := gestoerterImport(t, fall.a, stoerung{err: abgerissen}, fall.wann)
+			if got := p.stand(t); err == nil || status != fall.status || strings.Contains(got, alterZettel) != fall.daten {
+				t.Errorf("Status %q nach %v, Bestand:\n%s", status, err, got)
+			}
+		})
 	}
 }
 
