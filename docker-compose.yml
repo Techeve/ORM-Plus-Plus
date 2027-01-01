@@ -21,7 +21,7 @@ services:
       retries: 15
 
   yugabyte:
-    image: yugabytedb/yugabyte:2025.2.4.0-b122
+    image: yugabytedb/yugabyte:2025.2.9.1-b3
     command: ["bin/yugabyted", "start", "--background=false"]
     ports:
       - "127.0.0.1:5434:5433"   # YSQL

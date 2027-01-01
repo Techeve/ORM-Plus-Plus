@@ -105,7 +105,7 @@ test-yugabyte:
   parallel: 32
   <<: *go-cache
   services:
-    - name: yugabytedb/yugabyte:2025.2.4.0-b122
+    - name: yugabytedb/yugabyte:2025.2.9.1-b3
       alias: yugabyte
       command: ["bin/yugabyted", "start", "--background=false"]
   variables:
@@ -226,7 +226,7 @@ bench:
   services:
     - name: postgres:17-alpine
       alias: postgres
-    - name: yugabytedb/yugabyte:2025.2.4.0-b122
+    - name: yugabytedb/yugabyte:2025.2.9.1-b3
       alias: yugabyte
       command: ["bin/yugabyted", "start", "--background=false"]
   variables:
