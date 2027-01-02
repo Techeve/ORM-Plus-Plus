@@ -27,6 +27,7 @@ type workState struct {
 	mu       sync.Mutex
 	cursors  map[workKey]string
 	batches  map[workKey]int
+	maxBatch int // Events je Projektionsschritt, höchstens
 	deferred map[workKey]map[aggRef]deferral
 }
 
@@ -57,7 +58,7 @@ func (s *workState) batch(key workKey) int {
 	if n := s.batches[key]; n > 0 {
 		return n
 	}
-	return projectBatch
+	return s.maxBatch
 }
 
 func (s *workState) setBatch(key workKey, n int) {
@@ -66,7 +67,7 @@ func (s *workState) setBatch(key workKey, n int) {
 	if s.batches == nil {
 		s.batches = map[workKey]int{}
 	}
-	s.batches[key] = min(max(n, 1), projectBatch)
+	s.batches[key] = min(max(n, 1), s.maxBatch)
 }
 
 // postpone merkt ein gescheitertes Aggregat vor, mit wachsenden Abständen.
@@ -173,7 +174,7 @@ func maintain[T maintained](ctx context.Context, d *DB, key workKey,
 				d.work.resolved(key, job.ref())
 			}
 			after = job.aggregateID()
-			if attempts++; attempts == maintainBatch {
+			if attempts++; attempts == d.maintainBatch {
 				return errors.Join(broken...)
 			}
 		}

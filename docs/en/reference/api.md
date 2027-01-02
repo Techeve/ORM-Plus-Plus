@@ -244,7 +244,7 @@ err = tenants.Import(ctx, id, r, orm.AllowUnsigned())     // export without a ve
 
 #### Backup & restore (`Import`)
 
-`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. Events are numbered in `sequence` from 1 within each export. The contract:
+`Export` is the GDPR access request; together with `Import` it is a backup. The export contains every stored field in plain text, including encrypted ones and those tagged `json:"-"` (under `hidden`) — protect it accordingly. A `string` field that is not valid UTF-8 is additionally stored base64-encoded under `bytes`, so `Import` writes it back unchanged. Events are numbered in `sequence` from 1 within each export. The contract:
 
 | Topic | Guarantee |
 |---|---|
@@ -372,7 +372,10 @@ type ProviderAccount struct {
 - times with a year outside 0–9999 (UTC), `NaN`, `±Inf` and `uint64` above `math.MaxInt64` — on writing, in query values and in `default`.
 - Text with a NUL byte or invalid UTF-8, also in JSON and event payloads. Older SQLite data may contain such text: it survives `Update`, rebuilds and `Import` as long as it does not change.
 - JSON with `\u0000` or nested deeper than 1000 levels.
+- Times in JSON and event payloads whose zone offset has seconds (such as local time before 1900): JSON writes whole minutes only, so the instant would shift. Convert to UTC first.
 - Duplicate keys in newly written JSON (for instance from `any` or a custom `MarshalJSON`). Already stored ones do not hold up import or rebuild.
+
+`-0.0` is stored as `0.0` in number fields, the same on every backend.
 
 If a stored value does not fit the number type of the field, reading ends with `orm.ErrInvalidValue`, also during export.
 
@@ -641,7 +644,7 @@ These conditions behave the same on every backend:
 - A negative `Limit` or `Offset` is an error (`ErrInvalidValue`).
 - `Like` is case-insensitive, for non-ASCII letters too. `%` and `_` are wildcards, a preceding `\` takes that away.
 - `Prefix` finds values starting with the search text, case-insensitively, for non-ASCII letters too. `%` and `_` are ordinary characters here, an empty text matches every field that is set. `string` fields without `json` and `encrypted` only. With the `prefix` tag an index carries the search, without it the result is the same. If the search text starts with a non-ASCII character, the index only helps with the tenant. Matches in the middle of a value need `Like`.
-- `Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set; `nil` inside `In` matches empty fields as well. `Ne` with a value does not match empty fields.
+- `Eq(field, nil)` matches empty fields, `Ne(field, nil)` those that are set; `nil` inside `In` matches empty fields as well. `Ne` with a value does not match empty fields. A pointer field stores the zero time, the zero ID and `nil` bytes as `NULL`, so there `Eq`, `Ne` and `In` treat them like `nil`.
 - When sorting, an empty field counts as the largest value: last when ascending, first when descending.
 - The database compares times with nanosecond precision.
 

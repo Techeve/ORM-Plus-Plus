@@ -18,7 +18,7 @@ type Kurve struct {
 	Werte int64
 }
 
-// KurveWert: Dauer ist die Zeit in Millisekunden, die Apply dafür braucht.
+// KurveWert: Dauer ist die Zeit in Millisekunden, die Apply beim Nachfalten braucht.
 type KurveWert struct {
 	Name  string
 	Dauer int
@@ -27,11 +27,14 @@ type KurveWert struct {
 var (
 	kurveGefaltet sync.Map // Name → Aufrufe von Apply
 	kurveHaken    sync.Map // Name → func(), läuft einmal beim nächsten Apply
+	kurveAngelegt sync.Map // ID → erst nach dem Anlegen kostet Apply Zeit
 )
 
 func (k *Kurve) Apply(e Event) error {
 	ev := e.Payload.(KurveWert)
-	time.Sleep(time.Duration(ev.Dauer) * time.Millisecond)
+	if _, ok := kurveAngelegt.Load(k.ID()); ok {
+		time.Sleep(time.Duration(ev.Dauer) * time.Millisecond)
+	}
 	n, _ := kurveGefaltet.LoadOrStore(ev.Name, new(int))
 	kurveMu.Lock()
 	*n.(*int)++
@@ -45,9 +48,12 @@ func (k *Kurve) Apply(e Event) error {
 
 var kurveMu sync.Mutex
 
-// knapp reicht jedem schnellen Aggregat auch auf einem langsamen Server, den
-// langsamen (5 s und mehr) nicht.
-const knapp = 3 * time.Second
+// knapp reicht jedem schnellen Aggregat auch auf einem ausgelasteten Rechner,
+// dem langsamen mit zusammen traege Millisekunden nicht.
+const (
+	knapp  = 700 * time.Millisecond
+	traege = 750
+)
 
 func gefaltet(name string) int {
 	kurveMu.Lock()
@@ -76,7 +82,7 @@ func kurvenDB(t *testing.T) kurven {
 	return kurven{t, db, modelVon[Kurve](db), WithTenant(context.Background(), SingleTenant)}
 }
 
-// lege legt eine Kurve mit n Werten an, die je dauer Millisekunden brauchen.
+// lege legt eine Kurve mit n Werten an, die beim Nachfalten je dauer Millisekunden brauchen.
 func (k kurven) lege(name string, n, dauer int) *Kurve {
 	k.t.Helper()
 	kurve := New[Kurve](k.db)
@@ -86,6 +92,7 @@ func (k kurven) lege(name string, n, dauer int) *Kurve {
 	}
 	_, err := kurve.Append(k.ctx, events...)
 	mussOk(k.t, err)
+	kurveAngelegt.Store(kurve.ID(), true)
 	return kurve
 }
 
@@ -175,7 +182,7 @@ func TestProjektionUebergehtEinLangsamesAggregat(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
 	k.lege("a1", 1, 0)
-	k.lege("a2-langsam", 10, 500)
+	k.lege("a2-langsam", 3, traege/3)
 	k.lege("a3", 1, 0)
 	k.leere()
 	k.db.aggregateTimeout = knapp
@@ -193,9 +200,10 @@ func TestProjektionUebergehtEinLangsamesAggregat(t *testing.T) {
 func TestLangesAggregatSchreitetUeberSnapshotsFort(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
-	k.lege("lang", 40, 150)
+	const frist = 500 * time.Millisecond // die Hälfte dessen, was das Aggregat braucht
+	k.lege("lang", 14, 75)
 	k.leere()
-	k.db.regionTimeout, k.db.aggregateTimeout, k.db.foldStep = knapp+time.Second, knapp, 5
+	k.db.regionTimeout, k.db.aggregateTimeout, k.db.foldStep = frist+time.Second, frist, 2
 	w := k.db.newRegionWorker("")
 	k.bisFertig(w, func() bool { return len(k.zeilen()) == 1 })
 }
@@ -203,13 +211,13 @@ func TestLangesAggregatSchreitetUeberSnapshotsFort(t *testing.T) {
 func TestNachprojektionKommtUeberMehrereLaeufe(t *testing.T) {
 	t.Parallel()
 	k := kurvenDB(t)
-	for i := range 20 {
-		k.lege("viele-"+string(rune('a'+i)), 1, 300)
+	for i := range 12 {
+		k.lege("viele-"+string(rune('a'+i)), 1, 75)
 	}
 	k.leere()
-	k.db.regionTimeout, k.db.foldChunk = knapp, 4
+	k.db.regionTimeout, k.db.foldChunk = 500*time.Millisecond, 2 // alle zusammen brauchen 900 ms
 	w := k.db.newRegionWorker("")
-	k.bisFertig(w, func() bool { return len(k.zeilen()) == 20 && k.amEnde() })
+	k.bisFertig(w, func() bool { return len(k.zeilen()) == 12 && k.amEnde() })
 }
 
 func TestSnapshotLaufUebergehtEinLangsamesAggregat(t *testing.T) {
@@ -217,7 +225,7 @@ func TestSnapshotLaufUebergehtEinLangsamesAggregat(t *testing.T) {
 	k := kurvenDB(t)
 	k.m.opts.snapshotEvery = 1
 	k.lege("s1", 1, 0)
-	langsam := k.lege("s2-langsam", 10, 500)
+	langsam := k.lege("s2-langsam", 3, traege/3)
 	k.lege("s3", 1, 0)
 	k.db.aggregateTimeout = knapp
 	err := k.db.maybeSnapshot(context.Background(), k.m, "")

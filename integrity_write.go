@@ -183,7 +183,7 @@ func markAmbiguous(m *model, rows []*sealedRow) {
 
 // eachSealed sperrt zuerst nur die Schlüssel der Treffer und gibt fn die ganzen
 // Zeilen dann stapelweise, gesperrt und geprüft: höchstens sealedChunk Zeilen
-// und etwa batchBytes. So bleibt der Speicher unabhängig von der Trefferzahl.
+// und etwa sealedBytes. So bleibt der Speicher unabhängig von der Trefferzahl.
 func (d *DB) eachSealed(ctx context.Context, h Handle, m *model, where string, args []any,
 	fn func([]*sealedRow) error) error {
 	pks, err := d.lockMatches(ctx, h, m, where, args)
@@ -191,7 +191,7 @@ func (d *DB) eachSealed(ctx context.Context, h Handle, m *model, where string, a
 		return err
 	}
 	for len(pks) > 0 {
-		chunk := pks[:min(len(pks), sealedChunk)]
+		chunk := pks[:min(len(pks), d.sealedChunk)]
 		rows, full, err := d.readChunk(ctx, h, m, where, args, chunk)
 		if err != nil {
 			return err
@@ -233,7 +233,7 @@ func pkIdentity(raw any) string {
 	return fmt.Sprintf("%T:%s", raw, s)
 }
 
-// readChunk liest die Treffer mit diesen Primärschlüsseln, bis batchBytes
+// readChunk liest die Treffer mit diesen Primärschlüsseln, bis sealedBytes
 // erreicht sind.
 func (d *DB) readChunk(ctx context.Context, h Handle, m *model, where string, args, pks []any) ([]*sealedRow, bool, error) {
 	cond := " WHERE "
@@ -255,7 +255,7 @@ func (d *DB) readChunk(ctx context.Context, h Handle, m *model, where string, ar
 		match = fmt.Sprintf("(%s OR %q IS NULL)", match, m.pk.column)
 	}
 	tail := fmt.Sprintf(" ORDER BY %q, geo", m.pk.column) + d.dial.forUpdate()
-	rows, full, err := d.readBounded(ctx, h.q(), m, cond+match, args, tail, batchBytes)
+	rows, full, err := d.readBounded(ctx, h.q(), m, cond+match, args, tail, d.sealedBytes)
 	markAmbiguous(m, rows)
 	return rows, full, err
 }

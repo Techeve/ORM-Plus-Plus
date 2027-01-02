@@ -195,7 +195,12 @@ func TestPrefixNutztIndex(t *testing.T) {
 	t.Parallel()
 	db := syncDB(t, newTestStore(t), nil, registerPrefix, func(db *DB) { Register[PrefixZone](db, CRUD(), TenantFree()) })
 	ctx := WithTenant(context.Background(), SingleTenant)
-	domains := make([]*PrefixDomain, 5000)
+	// Die Planer der Server greifen erst bei größeren Tabellen zum Index.
+	anzahl := 1000
+	if db.dial.name() != "sqlite" {
+		anzahl = 5000
+	}
+	domains := make([]*PrefixDomain, anzahl)
 	for i := range domains {
 		domains[i] = &PrefixDomain{Name: fmt.Sprintf("Domain-%04d.de", i)}
 	}

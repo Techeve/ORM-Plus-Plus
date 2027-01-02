@@ -166,7 +166,7 @@ func (d *DB) convertRows(ctx context.Context, ce *compiledEncrypt, batch int) er
 			return err
 		}
 		if changed != nil {
-			if err := stale.wait(ctx, ce.m, *changed); err != nil {
+			if err := stale.wait(ctx, ce.m, *changed, d.rowAttempts); err != nil {
 				return err
 			}
 			continue

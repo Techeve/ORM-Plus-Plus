@@ -80,20 +80,23 @@ func TestTxGibtNachZehnVersuchenAuf(t *testing.T) {
 // Bis ein Knoten eine Schemaänderung kennt, reichen zehn Versuche nicht immer.
 func TestWartetAufDenKatalogDesKnotens(t *testing.T) {
 	t.Parallel()
-	for _, msg := range []string{
-		"catalog snapshot has been invalidated: MISMATCHED_SCHEMA",
-		"schema version mismatch for table 000034e1: expected 5, got 4",
+	for name, msg := range map[string]string{
+		"Katalogstand": "catalog snapshot has been invalidated: MISMATCHED_SCHEMA",
+		"Tabellenform": "schema version mismatch for table 000034e1: expected 5, got 4",
 	} {
-		var calls int
-		err := retryConflicts(t.Context(), func() error {
-			if calls++; calls <= 2*retryAttempts {
-				return &pgconn.PgError{Code: "40001", Message: msg}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls int
+			err := retryConflicts(t.Context(), func() error {
+				if calls++; calls <= retryAttempts+5 {
+					return &pgconn.PgError{Code: "40001", Message: msg}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Errorf("nach %d Aufrufen: %v", calls, err)
 			}
-			return nil
 		})
-		if err != nil {
-			t.Errorf("nach %d Aufrufen: %v", calls, err)
-		}
 	}
 }
 

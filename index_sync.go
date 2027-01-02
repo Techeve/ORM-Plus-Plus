@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -307,15 +308,20 @@ func (d *DB) syncUntilDone(ctx context.Context, models []*model) {
 	}
 }
 
-// syncDeclared leitet das Soll je Versuch neu ab: Ein Umbau kann die Tabellen
-// inzwischen anders abgelegt haben.
+// syncDeclared leitet das Soll je Versuch neu ab und vergleicht es nach dem
+// Aufbau noch einmal: Ein Umbau kann die Tabellen vorher oder währenddessen
+// anders abgelegt haben.
 func (d *DB) syncDeclared(ctx context.Context, models []*model) (bool, error) {
 	want, err := d.indexesOf(models)
 	if err != nil {
 		return false, err
 	}
 	d.indexes.setWant(want)
-	return d.syncStep(ctx, want)
+	if done, err := d.syncStep(ctx, want); err != nil || !done {
+		return false, err
+	}
+	now, err := d.indexesOf(models)
+	return err == nil && reflect.DeepEqual(now, want), err
 }
 
 // startIndexSync steht am Ende von Migrate. SQLite gleicht sofort ab, die

@@ -33,13 +33,14 @@ func TestAbgebrochenerImportRaeumtEreignisseWeg(t *testing.T) {
 	t.Parallel()
 	bg := context.Background()
 	db := pruefDB(t, newTestStore(t))
+	db.importBatch = 5
 	tenant, ctx := pruefTenant(t, db)
 	_, err := New[Ticket](db).Append(ctx, TicketOpened{Title: "alt"})
 	mussOk(t, err)
 	mussOk(t, db.Tenants().Archive(bg, tenant))
 
 	var saetze []satz
-	for range importBatch + 20 {
+	for range db.importBatch + 3 {
 		saetze = append(saetze, eroeffnet(db, NewID()))
 	}
 	ganz := sicherung(t, db, saetze...)
@@ -89,6 +90,46 @@ func TestImportPrueftStatusVorDerMarke(t *testing.T) {
 	if err := db.Tenants().Import(bg, tenant, strom); !errors.Is(err, ErrTenantBusy) {
 		t.Errorf("Import: %v, erwartet ErrTenantBusy", err)
 	}
+	info, err := db.Tenants().Get(bg, tenant)
+	mussOk(t, err)
+	if n := zaehle(t, db, "vault", tenant); n != 1 || info.Status != "active" {
+		t.Fatalf("%d Zeilen, Status %q", n, info.Status)
+	}
+}
+
+// Schreibt während der Prüfung noch jemand in den leeren Tenant, bleibt er aktiv
+// und behält die Zeile.
+func TestImportLaesstSpaeteZeileStehen(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	tenant, ctx := pruefTenant(t, db)
+
+	schreiben := func() { mussOk(t, Repo[Vault](db).Insert(ctx, &Vault{Name: "spät", APIKey: "k"})) }
+	strom := &vorDemLesen{ReadSeeker: bytes.NewReader(sicherung(t, db)), tu: schreiben}
+	if err := db.Tenants().Import(bg, tenant, strom); !errors.Is(err, ErrTenantNotEmpty) {
+		t.Errorf("Import: %v, erwartet ErrTenantNotEmpty", err)
+	}
+	info, err := db.Tenants().Get(bg, tenant)
+	mussOk(t, err)
+	if n := zaehle(t, db, "vault", tenant); n != 1 || info.Status != "active" {
+		t.Fatalf("%d Zeilen, Status %q", n, info.Status)
+	}
+}
+
+// Endet der Import vor dem Leeren, gehört eine inzwischen geschriebene Zeile zum aktiven
+// Tenant; bliebe er auf importing, löschte sie der nächste Versuch.
+func TestImportAbbruchVorDemLeerenLaesstFremdeZeile(t *testing.T) {
+	t.Parallel()
+	bg := context.Background()
+	db := pruefDB(t, newTestStore(t))
+	tenant, ctx := pruefTenant(t, db)
+	j, err := db.Tenants().newImportJob(bg, tenant, nil)
+	mussOk(t, err)
+	j.previous = "active"
+	mussOk(t, Repo[Vault](db).Insert(ctx, &Vault{Name: "spät", APIKey: "k"}))
+	mussOk(t, j.mark(bg))
+	j.abandon(bg)
 	info, err := db.Tenants().Get(bg, tenant)
 	mussOk(t, err)
 	if n := zaehle(t, db, "vault", tenant); n != 1 || info.Status != "active" {

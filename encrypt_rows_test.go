@@ -219,6 +219,7 @@ func TestEncryptFieldsGibtBeiStaendigemWiderspruchAuf(t *testing.T) {
 	db, err := Open(store(), siegelSchluessel)
 	mussOk(t, err)
 	t.Cleanup(func() { db.Close() })
+	db.rowAttempts = 5
 	Register[Notizfach](db, CRUD())
 	SchemaVersion(db, 2)
 	MigrationTo(db, 2, EncryptFields[Notizfach]("Inhalt"))

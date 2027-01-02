@@ -12,8 +12,12 @@ func TestEventsWerdenNachBytesGelesen(t *testing.T) {
 	t.Parallel()
 	db, ctx := esTestDB(t)
 	bg, m := context.Background(), modelVon[Ticket](db)
+	if db.pageBytes != 8<<20 {
+		t.Fatalf("Vorgabe %d Byte je Seite, erwartet 8 MiB", db.pageBytes)
+	}
+	db.pageBytes = 64 << 10
 	const anzahl = 12
-	gross := strings.Repeat("n", 1<<20)
+	gross := strings.Repeat("n", db.pageBytes/8)
 	tk := New[Ticket](db)
 	_, err := tk.Append(ctx, TicketOpened{Title: "groß"})
 	mussOk(t, err)
@@ -22,10 +26,10 @@ func TestEventsWerdenNachBytesGelesen(t *testing.T) {
 		mussOk(t, err)
 	}
 	query := fmt.Sprintf(`SELECT %s FROM %q ORDER BY aggregate_seq`, esEventSelect(m), esEventsTable(m))
-	seite, err := fetchEventRows(bg, db.qr(), m, query, nil)
+	seite, err := db.fetchEventRows(bg, db.qr(), m, query, nil)
 	mussOk(t, err)
 	if len(seite) == 0 || len(seite) > 10 {
-		t.Fatalf("eine Seite mit %d Events zu je 1 MiB", len(seite))
+		t.Fatalf("eine Seite mit %d Events zu je %d Byte", len(seite), len(gross))
 	}
 
 	var gelesen int64

@@ -542,7 +542,7 @@ func (a *Aggregate) stage(payloads []any) ([]stagedEvent, error) {
 		if err != nil {
 			return nil, fmt.Errorf("orm: Event %s serialisieren: %w", decl.name, err)
 		}
-		if err := checkJSON("Event "+decl.name, data, v.Type()); err != nil {
+		if err := checkJSON("Event "+decl.name, data, v); err != nil {
 			return nil, err
 		}
 		if hasBigNumber(string(data)) {
@@ -1065,7 +1065,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 			}
 			query, args = d.scopeToHome(ctx, m, query, args)
 			query += fmt.Sprintf(` ORDER BY aggregate_seq LIMIT %d`, limit)
-			batch, err := fetchEventRows(ctx, readQ(a.rt.h), m, query, args)
+			batch, err := d.fetchEventRows(ctx, readQ(a.rt.h), m, query, args)
 			if err != nil {
 				yield(CloudEvent{}, err)
 				return
@@ -1073,7 +1073,7 @@ func (a *Aggregate) History(ctx context.Context) iter.Seq2[CloudEvent, error] {
 			if len(batch) == 0 {
 				return
 			}
-			limit = nextPage(limit, batch)
+			limit = d.nextPage(limit, batch)
 			for _, r := range batch {
 				ce, err := d.readEvent(ctx, readQ(a.rt.h), m, r)
 				if err != nil {
@@ -1140,32 +1140,32 @@ func isSeqCollision(err error, eventsTable string) bool {
 	return onTable && !primary // neben dem Primärschlüssel ist im Event-Log nur (geo, seq) eindeutig
 }
 
-// eventPage ist die Zeilenzahl einer Seite, solange batchBytes reicht.
+// eventPage ist die Zeilenzahl einer Seite, solange pageBytes reicht.
 const eventPage = 500
 
-// nextPage verlangt nach einer an batchBytes abgeschnittenen Seite nur noch so
+// nextPage verlangt nach einer an pageBytes abgeschnittenen Seite nur noch so
 // viele Zeilen, wie passten: Der Rest käme sonst jedes Mal über die Leitung.
-func nextPage(limit int, batch []eventRow) int {
+func (d *DB) nextPage(limit int, batch []eventRow) int {
 	size := 0
 	for _, r := range batch {
 		size += len(r.data)
 	}
-	if size >= batchBytes {
+	if size >= d.pageBytes {
 		return len(batch)
 	}
 	return min(eventPage, limit*2)
 }
 
-// fetchEventRows liest eine Ergebnismenge ein, höchstens bis batchBytes an
+// fetchEventRows liest eine Ergebnismenge ein, höchstens bis pageBytes an
 // Daten, und schließt den Cursor.
-func fetchEventRows(ctx context.Context, q queryer, m *model, query string, args []any) ([]eventRow, error) {
+func (d *DB) fetchEventRows(ctx context.Context, q queryer, m *model, query string, args []any) ([]eventRow, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []eventRow
-	for size := 0; size < batchBytes && rows.Next(); {
+	for size := 0; size < d.pageBytes && rows.Next(); {
 		r, err := scanEventRow(m, rows)
 		if err != nil {
 			return nil, err

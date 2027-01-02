@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Frische des Verifikations-Caches. Mehrere Instanzen teilen sich eine
@@ -60,6 +61,7 @@ type TenantRegistry struct {
 	unknown, inactive tokenBucket // Budget fürs Nachschlagen unbekannter und inaktiver Tenants
 
 	refreshAfter, maxAge time.Duration // Vorgaben, in Tests verkürzt
+	recheck              time.Duration // Vorgabe tenantRecheck, in Tests verkürzt
 	lookups              atomic.Int64  // Einzelabfragen (Tests, Betriebssicht)
 	afterRead            func()        // Testhaken: nach jedem Lesen aus dem Register
 }
@@ -69,7 +71,7 @@ func newTenantRegistry(d *DB) *TenantRegistry {
 		d: d, cache: map[ID]string{}, changed: map[ID]uint64{},
 		lookupSem: make(chan struct{}, 1),
 		unknown:   newTokenBucket(), inactive: newTokenBucket(),
-		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge,
+		refreshAfter: tenantRefreshAfter, maxAge: tenantMaxAge, recheck: tenantRecheck,
 	}
 }
 
@@ -313,14 +315,14 @@ func (t *TenantRegistry) remember(tenant ID, status string, since uint64) string
 func (t *TenantRegistry) knownAbsent(tenant ID) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return time.Since(t.absent[tenant]) < tenantRecheck
+	return time.Since(t.absent[tenant]) < t.recheck
 }
 
 // recentStatus antwortet ohne Einzelabfrage, aber nie aus einem älteren Stand
 // als tenantRecheck: Eine Flut fremder IDs sperrt so keinen neuen Tenant aus.
 func (t *TenantRegistry) recentStatus(ctx context.Context, tenant ID) (string, error) {
-	if _, age := t.cached(tenant); age > tenantRecheck {
-		if err := t.loadSince(ctx, time.Now().Add(-tenantRecheck)); err != nil {
+	if _, age := t.cached(tenant); age > t.recheck {
+		if err := t.loadSince(ctx, time.Now().Add(-t.recheck)); err != nil {
 			return "", fmt.Errorf("orm: Tenant-Register nicht ladbar: %w", err)
 		}
 	}
@@ -605,6 +607,9 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 		if hidden := hiddenFields(m, inst.Elem()); len(hidden) > 0 {
 			rec["hidden"] = hidden
 		}
+		if texts := brokenTexts(m, inst.Elem()); len(texts) > 0 {
+			rec["bytes"] = texts
+		}
 		if err := enc.Encode(rec); err != nil {
 			return err
 		}
@@ -622,6 +627,18 @@ func hiddenFields(m *model, rv reflect.Value) map[string]any {
 		}
 	}
 	return hidden
+}
+
+// brokenTexts sammelt die String-Felder ohne gültiges UTF-8: JSON ersetzte ihre Bytes still.
+func brokenTexts(m *model, rv reflect.Value) map[string][]byte {
+	texts := map[string][]byte{}
+	for _, f := range m.fields {
+		v := reflect.Indirect(rv.FieldByIndex(f.index))
+		if !f.json && v.Kind() == reflect.String && !utf8.ValidString(v.String()) {
+			texts[f.name] = []byte(v.String())
+		}
+	}
+	return texts
 }
 
 // exportEvents schreibt den Event-Strom (Hot + Archiv) als CloudEvents-JSON.

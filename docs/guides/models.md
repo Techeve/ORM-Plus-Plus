@@ -59,7 +59,9 @@ in jeder Tabelle vorhanden und werden über den Context gesteuert.
 Nicht speichern lassen sich Zeiten mit einem Jahr außerhalb 0–9999 (UTC),
 `NaN`, `±Inf` und `uint64` über `math.MaxInt64` (`ErrInvalidValue`). Das gilt
 auch für Text mit NUL-Byte oder ungültigem UTF-8, für JSON mit `\u0000` oder
-tiefer als 1000 Ebenen und für doppelte Schlüssel in neu geschriebenem JSON.
+tiefer als 1000 Ebenen und für doppelte Schlüssel in neu geschriebenem JSON,
+ebenso für Zeiten in JSON mit Sekunden in der Zonenverschiebung (etwa Ortszeit
+vor 1900, vorher nach UTC wandeln).
 Passt ein gespeicherter Wert nicht in den Zahlentyp des Feldes, endet auch das
 Lesen mit `ErrInvalidValue`.
 

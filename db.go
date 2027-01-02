@@ -95,6 +95,18 @@ type DB struct {
 	archiveSlice     int64         // Events je Archiv-Transaktion
 	work             workState
 
+	// Stapel- und Satzgrößen; in Tests verkürzt.
+	pageBytes     int   // Datenmenge je gelesener Seite Events
+	maintainBatch int   // Aggregate je Snapshot- oder Archivlauf
+	rebuildBatch  int   // Aggregate je gelesener Seite
+	importBatch   int   // Sätze je Stapel eines Imports
+	maxRecord     int64 // Länge eines Satzes im Import
+	moveBatch     int   // Events je Stapel eines Umzugs
+	backfillBytes int   // Datenmenge je Stapel eines ReplaceModel
+	sealedChunk   int   // Zeilen je Anweisung auf Verified-Models
+	sealedBytes   int   // Datenmenge je Lesen eines Stapels auf Verified-Models
+	rowAttempts   int   // Anläufe eines Stapels ohne Fortschritt
+
 	afterBackfillBatch func() // Testhaken: nach jedem Stapel eines ReplaceModel
 
 	beatCancel   context.CancelFunc
@@ -226,6 +238,17 @@ func Open(driver Driver, opts ...OpenOption) (*DB, error) {
 		foldChunk:        foldChunkAggregates,
 		archiveSlice:     archiveSliceEvents,
 		indexRetry:       indexRetryIn,
+		work:             workState{maxBatch: projectBatch},
+		pageBytes:        batchBytes,
+		maintainBatch:    maintainBatch,
+		rebuildBatch:     rebuildBatch,
+		importBatch:      importBatch,
+		maxRecord:        maxRecordBytes,
+		moveBatch:        geoMoveBatch,
+		backfillBytes:    batchBytes,
+		sealedChunk:      sealedChunk,
+		sealedBytes:      batchBytes,
+		rowAttempts:      rowChangedAttempts,
 	}
 	d.format.Store(int32(currentFormat))
 	d.tenants = newTenantRegistry(d)

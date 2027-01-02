@@ -203,7 +203,7 @@ func (d *DB) writeIndexes(ctx context.Context, m *model, r indexRewrite, batch i
 			return false, err
 		}
 		if changed != nil {
-			if err := stale.wait(ctx, m, *changed); err != nil {
+			if err := stale.wait(ctx, m, *changed, d.rowAttempts); err != nil {
 				return false, err
 			}
 			continue // Stapel mit dem neuen Stand noch einmal lesen

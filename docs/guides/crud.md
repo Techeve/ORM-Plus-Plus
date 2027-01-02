@@ -68,6 +68,10 @@ Bedingungen: `Eq`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `Prefix`, `In`,
 unbekannte Felder ⇒ Fehler beim Bauen, nicht zur Laufzeit. Der Tenant-Filter
 (und Geo-Scope) wird **immer** automatisch injiziert.
 
+`Eq(feld, nil)` trifft leere Felder, `Ne(feld, nil)` belegte. Die leere Zeit,
+die leere ID und `nil`-Bytes speichert ein Zeigerfeld als `NULL`: `Eq`, `Ne` und
+`In` behandeln solche Werte dort wie `nil`.
+
 `And()` ohne Bedingung trifft alle Zeilen, `Or()` und `In` ohne Werte treffen
 keine. Ein negatives `Limit` oder `Offset` ist ein Fehler (`ErrInvalidValue`).
 `In` nimmt höchstens 65535 Werte, `Like`- und `Prefix`-Muster höchstens 1000

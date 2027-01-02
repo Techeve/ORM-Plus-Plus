@@ -1,0 +1,4 @@
+{"type":"tenant","data":{"ID":[0,0,0,0,0,0,112,0,128,0,0,0,0,0,0,161],"Name":"Beispiel","Status":"active","CreatedAt":"2001-02-03T04:05:06Z"}}
+{"type":"row","model":"GoldenUser","data":{"ID":[0,0,0,0,0,0,112,0,128,0,0,0,0,0,0,2],"Email":"a@b.test","Name":"Ada"}}
+{"type":"row","model":"GoldenOrder","id":"00000000-0000-7000-8000-000000000021","aggregate_seq":1,"data":{"Customer":[0,0,0,0,0,0,112,0,128,0,0,0,0,0,0,2],"Total":12,"State":"placed"}}
+{"type":"event","model":"GoldenOrder","data":{"specversion":"1.0","id":"00000000-0000-7000-8000-000000000022","source":"/orm/golden_order","type":"golden.golden_order.order.placed.v1","subject":"00000000-0000-7000-8000-000000000021","time":"2001-02-03T04:05:06Z","datacontenttype":"application/json","data":{"Customer":[0,0,0,0,0,0,112,0,128,0,0,0,0,0,0,2],"Total":12},"aggregateseq":1}}

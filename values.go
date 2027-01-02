@@ -70,7 +70,7 @@ const maxJSONDepth = 1000
 // encodeField wandelt einen Go-Feldwert in einen Treiberwert.
 func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	if f.dk == dJSON {
-		return encodeJSON(f, v, func(name string, data []byte) error { return checkJSON(name, data, f.goType) })
+		return encodeJSON(f, v, func(name string, data []byte) error { return checkJSON(name, data, v) })
 	}
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
@@ -116,7 +116,11 @@ func encodeField(d *DB, f *field, cell cellRef, v reflect.Value) (any, error) {
 	case dUint:
 		return int64(v.Uint()), nil
 	case dFloat:
-		return v.Float(), nil
+		x := v.Float()
+		if x == 0 {
+			x = 0 // SQLite speichert -0.0 als 0.0, alle Backends sollen gleich lesen
+		}
+		return x, nil
 	case dBytes:
 		if v.IsNil() && f.notNull {
 			return []byte{}, nil
@@ -241,13 +245,16 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		}
 	}
 
+	// Hinter einem Zeiger sind leere Bytes nicht nil: sonst stünde im Auszug null und
+	// nach dem Import NULL.
+	var empty []byte
 	if target.Kind() == reflect.Pointer {
 		if raw == nil {
 			target.SetZero()
 			return nil
 		}
 		target.Set(reflect.New(target.Type().Elem()))
-		target = target.Elem()
+		target, empty = target.Elem(), []byte{}
 	} else if raw == nil {
 		target.SetZero()
 		return nil
@@ -269,6 +276,9 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if target.Kind() == reflect.String {
 			target.SetString(string(plain))
 		} else {
+			if plain == nil {
+				plain = empty
+			}
 			target.SetBytes(plain)
 		}
 	case dID:
@@ -336,7 +346,7 @@ func decodeField(d *DB, f *field, cell cellRef, target reflect.Value, raw any) e
 		if !ok {
 			return fmt.Errorf("orm: Spalte %s: %T statt BLOB", f.column, raw)
 		}
-		target.SetBytes(append([]byte(nil), b...))
+		target.SetBytes(append(empty, b...))
 	default:
 		return fmt.Errorf("orm: Spalte %s: nicht unterstützter Zieltyp %s", f.column, target.Type())
 	}

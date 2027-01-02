@@ -8,10 +8,12 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Eindeutigkeit, die die Engine selbst prüft: wo der Index der Datenbank nur je
-// Region gilt, und solange Suchwerte in zwei Formaten vorliegen.
+// Region gilt, solange Suchwerte in zwei Formaten vorliegen und bei Suchwerten aus
+// ungültigen Bytes.
 
 // uniqueRules sind die Eindeutigkeitsregeln eines Models, je als Feldliste.
 // Mehrfach deklarierte zählen einmal.
@@ -67,7 +69,7 @@ func (r *repo[T]) checkUniques(ctx context.Context, e *T, tenant ID, kept *rewri
 // checkValueUniques ist checkUniques für einen Wert, dessen Typ nur das Model kennt.
 func (r *repo[T]) checkValueUniques(ctx context.Context, rv reflect.Value, tenant ID, kept *rewrite) error {
 	d := r.h.db()
-	if !d.geoEngine(r.m) && !d.searchesBoth(r.m) {
+	if !d.geoEngine(r.m) && !d.searchesBoth(r.m) && !brokenLookup(rv, r.m.lookups) {
 		return nil
 	}
 	self := rv.FieldByIndex(r.m.pk.index).Interface().(ID).String()
@@ -116,7 +118,7 @@ func (r *repo[T]) uniqueChecks(ctx context.Context, rv reflect.Value, tenant ID,
 	_, home := d.homeGeo(ctx, r.m)
 	var checks []uniqueCheck
 	for _, rule := range r.m.uniqueRules() {
-		both := d.searchesBoth(r.m) && overLookup(rule)
+		both := d.searchesBoth(r.m) && overLookup(rule) || brokenLookup(rv, rule)
 		if !d.geoEngine(r.m) && !both {
 			continue
 		}
@@ -333,6 +335,24 @@ func (b batchValues) add(rule []*field, values [][]any) bool {
 	return true
 }
 
+// brokenLookup: Ein Suchwert aus ungültigen Bytes kann im Bestand in der früheren Form
+// liegen (lookupForms), die der Index nicht mit der neuen vergleicht.
+func brokenLookup(rv reflect.Value, fields []*field) bool {
+	return slices.ContainsFunc(fields, func(f *field) bool {
+		return f.lookup && !utf8.ValidString(lookupNorm(rv.FieldByIndex(f.index)))
+	})
+}
+
+// brokenAssignment ist brokenLookup für die Zuweisungen von UpdateSet.
+func brokenAssignment(fields []*field, sets []Assignment) bool {
+	for i, f := range fields {
+		if f.lookup && !utf8.ValidString(lookupNorm(reflect.ValueOf(sets[i].value))) {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupRules sind die Regeln über Suchfelder, von denen ein Feld zugewiesen wird.
 func (m *model) lookupRules(assigned []*field) [][]*field {
 	return slices.DeleteFunc(m.uniqueRules(), func(rule []*field) bool {
@@ -349,7 +369,7 @@ type setChange struct {
 	args   []any
 }
 
-// checkSetUniques prüft eine Massenänderung während der Umstellung: Sie darf
+// checkSetUniques prüft eine Massenänderung, wo der Index das nicht kann: Sie darf
 // einen Wert weder an zwei Zeilen geben noch an eine neben der, die ihn hat.
 func (q *queryBuilder[T]) checkSetUniques(rules [][]*field, c setChange) error {
 	for _, rule := range rules {

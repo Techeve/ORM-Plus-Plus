@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -78,11 +79,9 @@ func TestPoolBedientDerReiheNach(t *testing.T) {
 				_ = conn.Close()
 			}
 		}()
-		// database/sql zählt den Aufruf, direkt bevor er sich im Pool anstellt.
-		for db.sql.Stats().OpenConnections < i+2 {
+		for poolWaiters(t.Name()) < i+1 {
 			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(time.Millisecond)
 	}
 	_ = held.Close()
 	for i := range waiting {
@@ -90,6 +89,21 @@ func TestPoolBedientDerReiheNach(t *testing.T) {
 			t.Fatalf("Platz %d ging an Aufruf %d", i, got)
 		}
 	}
+}
+
+// poolWaiters zählt die Goroutinen des Tests, die im Pool in der Schlange
+// stehen. Der Pool nennt die Zahl nicht, und die Zähler von database/sql
+// steigen schon, bevor sich ein Aufruf anstellt.
+func poolWaiters(test string) int {
+	buf := make([]byte, 8<<20)
+	n := 0
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		state, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(state, "[select") && strings.Contains(g, "semaphore.(*Weighted).Acquire") && strings.Contains(g, "."+test+" in goroutine") {
+			n++
+		}
+	}
+	return n
 }
 
 // Close hängt nicht an einer Verbindung, die jemand noch hält.
