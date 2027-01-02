@@ -261,10 +261,12 @@ func (d *DB) freeIndexNames(q queryer, spec geoTableSpec, old string, run ddlRun
 	return nil
 }
 
+// pkeyName ist der Name, den PostgreSQL dem Primärschlüssel einer Tabelle gibt.
+func pkeyName(table string) string { return clipName(table, pgMaxName-len("_pkey")) + "_pkey" }
+
 // finalIndexNames sind die Paare (Name im Bau, endgültiger Name) der neuen Tabelle.
 func finalIndexNames(spec geoTableSpec) [][2]string {
-	pkey := func(table string) string { return clipName(table, pgMaxName-len("_pkey")) + "_pkey" }
-	out := [][2]string{{pkey(asideName(spec.table, asideNew)), pkey(spec.table)}}
+	out := [][2]string{{pkeyName(asideName(spec.table, asideNew)), pkeyName(spec.table)}}
 	for _, s := range spec.indexes {
 		out = append(out, [2]string{asideName(s.name, asideNew), s.name})
 	}

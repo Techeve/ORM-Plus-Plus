@@ -617,7 +617,7 @@ func (d *DB) exportRows(ctx context.Context, q queryer, enc *json.Encoder, m *mo
 	return rows.Err()
 }
 
-// hiddenFields sammelt die Felder mit json:"-". Der Tag steuert die
+// hiddenFields sammelt die Felder, die JSON auslässt. Tags steuern die
 // JSON-Ausgabe der App; eine Sicherung ohne diese Felder wäre unvollständig.
 func hiddenFields(m *model, rv reflect.Value) map[string]any {
 	hidden := map[string]any{}

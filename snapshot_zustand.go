@@ -31,7 +31,7 @@ func (m *model) snapshots() bool {
 }
 
 // unsavedState nennt die Felder, die der Standard-Snapshot nicht trägt: nicht
-// exportierte, solche mit json:"-", die ORM++ nicht gesondert sichert, und Interfaces.
+// exportierte, solche, die JSON auslässt und ORM++ nicht gesondert sichert, und Interfaces.
 func unsavedState(m *model) []string {
 	ptr := reflect.PointerTo(m.goType)
 	ownFormat := ptr.Implements(reflect.TypeFor[snapshotMarshaler]()) &&
@@ -45,6 +45,7 @@ func unsavedState(m *model) []string {
 			w.hidden = append(w.hidden, f.index)
 		}
 	}
+	w.clashes(m.goType, "")
 	w.fields(m.goType, "", nil)
 	return w.lost
 }
@@ -58,7 +59,7 @@ func writesItself(t reflect.Type) bool {
 
 type stateWalk struct {
 	seen   map[reflect.Type]bool
-	hidden [][]int // Felder, die der Snapshot trotz json:"-" trägt
+	hidden [][]int // Felder, die der Snapshot gesondert trägt
 	lost   []string
 }
 
@@ -71,7 +72,18 @@ func (w *stateWalk) value(t reflect.Type, path string) {
 		w.value(t.Elem(), path)
 	case t.Kind() == reflect.Struct && !w.seen[t]:
 		w.seen[t] = true
+		w.clashes(t, path)
 		w.fields(t, path, nil)
+	}
+}
+
+// clashes: Was wegen gleicher JSON-Namen wegfällt, trägt nur der Zusatz.
+func (w *stateWalk) clashes(t reflect.Type, path string) {
+	for _, c := range jsonClashes(t) {
+		same := func(index []int) bool { return slices.Equal(index, c.index) }
+		if path != "" || !slices.ContainsFunc(w.hidden, same) {
+			w.lost = append(w.lost, dotted(path, c.path))
+		}
 	}
 }
 

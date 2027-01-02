@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type Nachweis struct {
@@ -146,4 +147,117 @@ func TestEingebettetesStructOhneZuSpeicherndeFelderBleibtErlaubt(t *testing.T) {
 	if err := Repo[MitAusschluss](db).Insert(einMandant(context.Background()), &MitAusschluss{}); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
+}
+
+type Email string
+type Merkmale []string
+type Rechte map[string]bool
+type Sprecher interface{ Sprich() }
+type zaehler int //nolint:unused // gehört zur geprüften Form
+
+type uhrzeit struct{ wert int } //nolint:unused // gehört zur geprüften Form
+
+func (uhrzeit) MarshalText() ([]byte, error) { return nil, nil }
+
+func TestEingebettetesFeldDasVerlorenGingeWirdAbgelehnt(t *testing.T) {
+	t.Parallel()
+	type MitText struct {
+		ID ID `orm:"pk"`
+		Email
+	}
+	type MitTextZeiger struct {
+		ID ID `orm:"pk"`
+		*Email
+	}
+	type MitListe struct {
+		ID ID `orm:"pk"`
+		Merkmale
+	}
+	type MitKarte struct {
+		ID ID `orm:"pk"`
+		Rechte
+	}
+	type MitKennung struct {
+		Schluessel ID `orm:"pk"`
+		ID
+	}
+	type MitSchnittstelle struct {
+		ID ID `orm:"pk"`
+		Sprecher
+	}
+	type MitZeit struct {
+		ID ID `orm:"pk"`
+		time.Time
+	}
+	type MitZeitZeiger struct {
+		ID ID `orm:"pk"`
+		*time.Time
+	}
+	type MitEigenerForm struct {
+		ID ID `orm:"pk"`
+		uhrzeit
+	}
+	type MitTagAmSkalar struct {
+		ID      ID            `orm:"pk"`
+		zaehler `orm:"index"` //nolint:unused // gehört zur geprüften Form
+	}
+	type MitTagAmSchloss struct {
+		ID         ID `orm:"pk"`
+		sync.Mutex `orm:"json"`
+	}
+	for name, fall := range map[string]struct {
+		modell func(*DB)
+		feld   string
+	}{
+		"benannter Text":  {crudModell[MitText](), "Email"},
+		"Zeiger auf Text": {crudModell[MitTextZeiger](), "Email"},
+		"Liste":           {crudModell[MitListe](), "Merkmale"},
+		"Karte":           {crudModell[MitKarte](), "Rechte"},
+		"orm.ID":          {crudModell[MitKennung](), "ID"},
+		"Schnittstelle":   {crudModell[MitSchnittstelle](), "Sprecher"},
+		"time.Time":       {crudModell[MitZeit](), "Time"},
+		"*time.Time":      {crudModell[MitZeitZeiger](), "Time"},
+		"eigene Form":     {crudModell[MitEigenerForm](), "uhrzeit"},
+		"Tag am Skalar":   {crudModell[MitTagAmSkalar](), "zaehler"},
+		"Tag am Schloss":  {crudModell[MitTagAmSchloss](), "Mutex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := deklariert(fall.modell)
+			if err == nil || !strings.Contains(err.Error(), fall.feld) || !strings.Contains(err.Error(), `orm:"-"`) {
+				t.Fatalf("Meldung %v, erwartet Ablehnung von %s", err, fall.feld)
+			}
+		})
+	}
+}
+
+func TestEingebettetesFeldOhneVerlustBleibtErlaubt(t *testing.T) {
+	t.Parallel()
+	type Harmlos struct {
+		ID      ID `orm:"pk"`
+		zaehler    //nolint:unused // gehört zur geprüften Form
+		*sync.RWMutex
+		sync.Once
+		Email    `orm:"-"`
+		Merkmale `orm:"-"`
+	}
+	mussOk(t, deklariert(crudModell[Harmlos]()))
+}
+
+func TestNichtExportiertesFeldMitTagWirdAbgelehnt(t *testing.T) {
+	t.Parallel()
+	type Vergessen struct {
+		ID    ID     `orm:"pk"`
+		email string `orm:"unique"` //nolint:unused // gehört zur geprüften Form
+	}
+	type Ausgenommen struct {
+		ID     ID     `orm:"pk"`
+		intern string `orm:"-"` //nolint:unused // gehört zur geprüften Form
+		frei   string //nolint:unused // gehört zur geprüften Form
+	}
+	err := deklariert(crudModell[Vergessen]())
+	if err == nil || !strings.Contains(err.Error(), "Vergessen.email") || !strings.Contains(err.Error(), "groß") {
+		t.Fatalf("Meldung %v, erwartet Ablehnung von email", err)
+	}
+	mussOk(t, deklariert(crudModell[Ausgenommen]()))
 }

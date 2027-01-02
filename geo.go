@@ -126,7 +126,7 @@ func (s geoTableSpec) refs(d *DB) []*field {
 // avoidClashes weicht Indexnamen aus, die eine fremde Tabelle belegt.
 func (s *geoTableSpec) avoidClashes(have map[string]indexState) {
 	own := []string{"", s.table}
-	for _, mark := range []string{asideNew, asideOld, asideGeo, asideGlobal} {
+	for _, mark := range rebuildMarks {
 		own = append(own, asideName(s.table, mark))
 	}
 	for i, ix := range s.indexes {

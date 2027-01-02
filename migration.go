@@ -50,6 +50,11 @@ func (d *DB) checkMigrationSteps() error {
 				return fmt.Errorf("orm: MigrationTo(%d): Schritt %q ist doppelt deklariert", version, key)
 			}
 			seen[key] = true
+			if rs, ok := step.(*replaceStep); ok {
+				if err := checkOldTable(rs); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

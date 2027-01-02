@@ -293,7 +293,7 @@ func (d *DB) foldGap(ctx context.Context, q queryer, m *model, agg *Aggregate, t
 type snapshotMarshaler interface{ SnapshotMarshal() ([]byte, error) }
 type snapshotUnmarshaler interface{ SnapshotUnmarshal([]byte) error }
 
-// snapshotHidden ist der Zusatz im Standard-Snapshot für Felder mit json:"-";
+// snapshotHidden ist der Zusatz im Standard-Snapshot für Felder, die JSON auslässt;
 // ältere Instanzen übergehen ihn beim Lesen.
 const snapshotHidden = "$ormpp_hidden"
 
@@ -359,7 +359,7 @@ func marshalSnapshot(m *model, self any) ([]byte, error) {
 	return markForm(m.formMark(self), state), nil
 }
 
-// marshalState ist der Zustand als JSON, Felder mit json:"-" im Zusatz.
+// marshalState ist der Zustand als JSON, ausgelassene Felder im Zusatz.
 func marshalState(m *model, self any) ([]byte, error) {
 	state, err := json.Marshal(self)
 	fields := unseenByJSON(m, self)

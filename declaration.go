@@ -3,11 +3,39 @@ package orm
 import (
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 )
 
 // Prüfungen der Deklaration: was die Engine nicht einlösen kann, lehnt sie ab.
+
+// checkUnsaved: Eingebettete und nicht exportierte Felder speichert die Engine nie.
+func (r *registry) checkUnsaved(m *model, sf reflect.StructField) {
+	tag := sf.Tag.Get("orm")
+	switch {
+	case tag == "-":
+	case !sf.Anonymous:
+		if tag != "" {
+			r.errf("%s.%s trägt ein orm-Tag, ist aber nicht exportiert — Feld groß schreiben oder Tag entfernen",
+				m.name, sf.Name)
+		}
+	case losesFields(sf):
+		r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — %s", m.name, sf.Name, embeddedHint(sf))
+	case tag != "" || losesValue(sf):
+		r.errf("%s: das eingebettete Feld %s wird nicht gespeichert — als benanntes Feld schreiben (%s %s) "+
+			`oder mit orm:"-" ausnehmen`, m.name, sf.Name, sf.Name, sf.Type)
+	}
+}
+
+// losesValue: Das eingebettete Feld trägt einen Wert, der nirgends landete.
+func losesValue(sf reflect.StructField) bool {
+	if stateless(sf.Type) {
+		return false
+	}
+	if t := indirectStruct(sf.Type); t.Kind() == reflect.Struct {
+		return writesItself(t)
+	}
+	return sf.IsExported()
+}
 
 // losesFields: das eingebettete Struct hat Felder, die nirgends gespeichert würden.
 func losesFields(sf reflect.StructField) bool {
@@ -123,7 +151,7 @@ func (r *registry) checkRules(m *model, rule string, sets [][]string) {
 	}
 }
 
-// checkColumns: kein Feld darf auf eine Spalte der Engine oder auf eine Suchspalte fallen.
+// checkColumns: kein Feld darf auf eine Spalte der Engine fallen.
 func (r *registry) checkColumns(m *model) {
 	engine := map[string]bool{
 		"geo":          true,
@@ -134,49 +162,5 @@ func (r *registry) checkColumns(m *model) {
 		if engine[f.column] {
 			r.errf("%s.%s: die Spalte %q gehört der Engine — Feld umbenennen", m.name, f.name, f.column)
 		}
-		if f.lookup && m.fieldByColumn(f.lookupColumn()) != nil {
-			r.errf("%s.%s: die Spalte %q ist schon die Suchspalte von %s — eines der Felder umbenennen",
-				m.name, m.fieldByColumn(f.lookupColumn()).name, f.lookupColumn(), f.name)
-		}
 	}
-}
-
-// checkTableNames: Keine zwei Modelle teilen sich eine Tabelle, Neben- und
-// Partitionstabellen eingeschlossen. PostgreSQL kürzt lange Namen, ohne dass das Anlegen scheiterte.
-func (d *DB) checkTableNames() error {
-	type owner struct{ model, table string }
-	owned := map[string]owner{}
-	for _, m := range d.reg.ordered {
-		for _, name := range d.tableNames(m) {
-			short := clipName(name, pgMaxName)
-			other, taken := owned[short]
-			if taken && other.table != name {
-				return fmt.Errorf("orm: %s: Modellname zu lang — %s und %s hießen auf PostgreSQL beide %s",
-					m.name, other.table, name, short)
-			}
-			if taken && other.model != m.name {
-				return fmt.Errorf("orm: %s und %s beanspruchen beide die Tabelle %s", other.model, m.name, name)
-			}
-			owned[short] = owner{m.name, name}
-		}
-	}
-	return nil
-}
-
-// tableNames sind alle Tabellen eines Models samt Partitionen.
-func (d *DB) tableNames(m *model) []string {
-	names := []string{m.table}
-	if m.kind == kindEventSourced {
-		names = append(names, esEventsTable(m), esSnapsTable(m), esArchiveTable(m))
-	}
-	if !d.geoEngine(m) {
-		return names
-	}
-	for _, table := range slices.Clone(names) {
-		names = append(names, geoPartName(table, geoDefaultRegion))
-		for _, r := range d.regionPlacements() {
-			names = append(names, geoPartName(table, r.name))
-		}
-	}
-	return names
 }

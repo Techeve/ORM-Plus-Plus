@@ -51,10 +51,11 @@ type IdxGeheim struct {
 	Login string `orm:"encrypted,lookup,unique"`
 }
 
+// Die Spalten passen in einen Bezeichner, ihre Indexnamen nicht.
 type IdxLang struct {
-	ID                                                             ID     `orm:"pk"`
-	EinFeldnameDerLaengerIstAlsEinBezeichnerInPostgresSeinDarfEins string `orm:"index"`
-	EinFeldnameDerLaengerIstAlsEinBezeichnerInPostgresSeinDarfZwei string `orm:"index"`
+	ID                                                    ID     `orm:"pk"`
+	EinFeldnameDessenIndexnameDieGrenzeUeberschreitetEins string `orm:"index"`
+	EinFeldnameDessenIndexnameDieGrenzeUeberschreitetZwei string `orm:"index"`
 }
 
 // compiled liefert den Model-Plan von T samt Verweisziel, ohne Datenbank.

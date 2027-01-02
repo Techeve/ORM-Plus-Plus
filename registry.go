@@ -42,7 +42,7 @@ type field struct {
 	index    []int  // reflect-Indexpfad
 	goType   reflect.Type
 	nullable bool // Pointer-Typ ⇒ NULL erlaubt
-	jsonSkip bool // json:"-": encoding/json lässt das Feld aus
+	jsonSkip bool // encoding/json lässt das Feld aus: json:"-" oder gleich benannt wie ein anderes
 	notNull  bool // Spalte ist NOT NULL (CRUD): der Zero-Value wird gespeichert, nicht NULL
 
 	pk         bool
@@ -246,15 +246,11 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 		opts:   mo,
 	}
 
+	dropped := droppedByJSON(t)
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
-		if sf.Anonymous {
-			if losesFields(sf) {
-				r.errf("%s: das eingebettete Struct %s wird nicht gespeichert — %s", m.name, sf.Name, embeddedHint(sf))
-			}
-			continue
-		}
-		if !sf.IsExported() {
+		if sf.Anonymous || !sf.IsExported() {
+			r.checkUnsaved(m, sf)
 			continue
 		}
 		tag := sf.Tag.Get("orm")
@@ -285,7 +281,7 @@ func register(r *registry, t reflect.Type, mode ModelMode, opts ...ModelOption) 
 			}
 			m.version = f
 		}
-		f.jsonSkip = sf.Tag.Get("json") == "-"
+		f.jsonSkip = sf.Tag.Get("json") == "-" || dropped[i]
 		f.notNull = mode.kind == kindCRUD && !f.nullable
 	}
 	if other := r.byTable(m.table); other != nil {
@@ -563,6 +559,9 @@ func (r *registry) resolve() error {
 	// Modelle, sie ändern sich dann nicht mehr.
 	if r.resolved == len(r.ordered) {
 		return nil
+	}
+	if r.checkNames(); len(r.errs) > 0 {
+		return joinErrs(r.errs)
 	}
 	var errs []error
 	for _, m := range r.ordered {
