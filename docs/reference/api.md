@@ -291,10 +291,16 @@ orm.EventSourced()    // Event-Sourcing (Struct muss orm.Aggregate einbetten)
 Registrierung passiert beim Start, vor `Migrate`. Die Registry validiert das Struct (Tags, PK, Einbettung) und kompiliert den Mapping-Plan einmalig (keine Reflection im Hot Path). Was sie nicht einlösen kann, meldet `Migrate` als Fehler:
 
 - ein eingebettetes Struct mit exportierten Feldern (außer `orm.Aggregate`): Die Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen oder mit `orm:"-"` ausnehmen.
+- andere eingebettete Werte (benannte Skalare, `time.Time`, Interfaces) und nicht exportierte Felder mit `orm`-Tag: als benanntes, exportiertes Feld schreiben.
 - ein Feld, das auf eine Spalte der Engine fällt (`geo`; `tenant_id` in tenant-gebundenen Modellen; `geo_replicas` bei `GeoFlexible`, auch auf EventSourced-Modellen) oder auf die Suchspalte `<spalte>_lookup` eines `lookup`-Felds.
 - `orm.Unique`/`orm.Index` ohne Felder, mit unbekanntem Feld oder über ein `encrypted`-Feld ohne `lookup`.
 - ein sehr langer Modellname, wenn zwei seiner Tabellen auf PostgreSQL nach dem Kürzen auf 63 Zeichen gleich hießen.
 - Modelle, die dieselbe Tabelle beanspruchen, auch über Nebentabellen (`_events`, `_events_archive`, `_snapshots`) und Partitionen.
+- ein Modellname, der vergeben ist: Anfang `ormpp_`, `pg_`, `sqlite_`, Ende `_ormppneu`, `_ormppweg`, `_vorgeo`, `_vorglobal`, oder der Name eines Index oder Primärschlüssels eines registrierten Models.
+- ein Feld auf einer Systemspalte (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`, `ybctid`) und zwei Felder auf derselben Spalte, auch erst nach dem Kürzen auf 63 Byte.
+- gleiche JSON-Namen in einem Struct hinter `orm:"json"` oder in einem Event-Payload. Im Model selbst trägt ORM++ solche Felder in Export, Import und Snapshot gesondert.
+
+Alle Regeln mit Beispielen: [Namen von Modellen und Feldern](/guides/names/).
 
 **Scope-Optionen:**
 

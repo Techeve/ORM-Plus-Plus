@@ -291,10 +291,16 @@ orm.EventSourced()    // event sourcing (struct must embed orm.Aggregate)
 Registration happens at startup, before `Migrate`. The registry validates the struct (tags, PK, embedding) and compiles the mapping plan once (no reflection in the hot path). What it cannot deliver, `Migrate` reports as an error:
 
 - an embedded struct with exported fields (other than `orm.Aggregate`): write the fields into the model, keep it as a named field with `orm:"json"`, or exclude it with `orm:"-"`.
+- other embedded values (named scalars, `time.Time`, interfaces) and unexported fields with an `orm` tag: write them as a named, exported field.
 - a field on an engine column (`geo`; `tenant_id` in tenant-bound models; `geo_replicas` with `GeoFlexible`, also on EventSourced models) or on the search column `<column>_lookup` of a `lookup` field.
 - `orm.Unique`/`orm.Index` without fields, with an unknown field, or over an `encrypted` field without `lookup`.
 - a very long model name if two of its tables would have the same name on PostgreSQL after clipping to 63 characters.
 - models that claim the same table, side tables (`_events`, `_events_archive`, `_snapshots`) and partitions included.
+- a model name that is taken: starting with `ormpp_`, `pg_`, `sqlite_`, ending with `_ormppneu`, `_ormppweg`, `_vorgeo`, `_vorglobal`, or the name of an index or primary key of a registered model.
+- a field on a system column (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`, `ybctid`) and two fields on the same column, even if only after clipping to 63 bytes.
+- equal JSON names in a struct behind `orm:"json"` or in an event payload. In the model itself, ORM++ carries such fields separately in export, import and snapshot.
+
+All rules with examples: [names of models and fields](/en/guides/names/).
 
 **Scope options:**
 

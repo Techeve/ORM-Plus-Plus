@@ -76,6 +76,8 @@ nicht ändert.
 - ein eingebettetes Struct mit exportierten Feldern (außer `orm.Aggregate`):
   Felder direkt ins Model schreiben, als benanntes Feld mit `orm:"json"` führen
   oder mit `orm:"-"` ausnehmen
+- andere eingebettete Werte (`Email`, `time.Time`, ein Interface) und nicht
+  exportierte Felder mit `orm`-Tag: als benanntes, exportiertes Feld schreiben
 - ein Feld auf einer Spalte der Engine (`geo`, `tenant_id`, bei `GeoFlexible`
   `geo_replicas`, auch in ES-Models) oder auf der Suchspalte `<spalte>_lookup`
   eines `lookup`-Felds
@@ -83,6 +85,8 @@ nicht ändert.
   `encrypted`-Feld ohne `lookup`
 - Modelle, die dieselbe Tabelle beanspruchen, auch über Nebentabellen
   (`_events`, `_events_archive`, `_snapshots`) und Partitionen
+- Namen, die ORM++ oder die Datenbank selbst benutzt, und gleiche JSON-Namen in
+  `json`-Feldern und Event-Payloads: [Namen von Modellen und Feldern](/guides/names/)
 
 ## Scope- und Geo-Optionen
 

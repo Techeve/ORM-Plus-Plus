@@ -55,7 +55,9 @@ DB-Details.
 | `context.go` | `WithTenant`, `WithGeo`, `ReplicateTo`, `ReplicateAll` |
 | `options.go` | Alle Option-Typen: `OpenOption`, `ModelMode`, `ModelOption`, `BatchOption`, `Role` |
 | `registry.go` | Tag-Parsing, Validierung (inkl. ES: Aggregate-Einbettung, Apply), Referenzauflösung, Topo-Sort, Checksum |
-| `declaration.go` | Deklarationsprüfungen: eingebettete Structs, Felder auf Engine-Spalten, `Unique`/`Index`-Regeln, `encrypted` in Ereignis-Payloads |
+| `declaration.go` | Deklarationsprüfungen: eingebettete und nicht exportierte Felder, Felder auf Engine-Spalten, `Unique`/`Index`-Regeln, `encrypted` in Ereignis-Payloads |
+| `names.go` | Vergebene Namen: Tabellen, Systemspalten, doppelte Spalten, Tabelle gegen Index oder Primärschlüssel; neue Nebentabellen, Endungen und Indizes hier eintragen |
+| `json_names.go` | Gleiche JSON-Namen nach der Regel von `encoding/json` |
 | `driver.go` | `Driver`-Interface, `dialect`-Interface (rebind/columnType/autoPK/forUpdate/Trigger-DDL), `dialq`-Rebind-Wrapper |
 | `sqlite.go` | SQLite-Treiber + Dialekt: WAL, FK, txlock=immediate, MaxOpenConns=1 (modernc.org/sqlite) |
 | `postgres.go` | PostgreSQL-/YugabyteDB-Treiber + Dialekt: pgxpool unter database/sql, Verteilung auf alle Server der DSN, $n-Rebind, BIGINT/JSONB/BYTEA, FOR UPDATE, plpgsql-Trigger |

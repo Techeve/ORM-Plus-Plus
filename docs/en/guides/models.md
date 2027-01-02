@@ -74,6 +74,8 @@ existing value above that may stay as long as it does not change.
 - an embedded struct with exported fields (other than `orm.Aggregate`): write the
   fields into the model, keep it as a named field with `orm:"json"`, or exclude
   it with `orm:"-"`
+- other embedded values (`Email`, `time.Time`, an interface) and unexported fields
+  with an `orm` tag: write them as a named, exported field
 - a field on an engine column (`geo`, `tenant_id`, with `GeoFlexible`
   `geo_replicas`, in ES models too) or on the search column `<column>_lookup` of
   a `lookup` field
@@ -81,6 +83,8 @@ existing value above that may stay as long as it does not change.
   `encrypted` field without `lookup`
 - models that claim the same table, side tables (`_events`, `_events_archive`,
   `_snapshots`) and partitions included
+- names that ORM++ or the database uses itself, and equal JSON names in `json`
+  fields and event payloads: [names of models and fields](/en/guides/names/)
 
 ## Scope and geo options
 
