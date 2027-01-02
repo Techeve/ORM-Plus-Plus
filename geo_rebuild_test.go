@@ -71,6 +71,7 @@ func abbruchNachWegbenennen(t *testing.T, db *DB, _ func() Driver) {
 
 func abbruchNachNeuanlage(t *testing.T, db *DB, store func() Driver) {
 	abbruchNachWegbenennen(t, db, store)
+	db.stopIndexSync() // liest die Regionen im Hintergrund
 	Topology(db, umbauRegionen...)
 	// Nur CREATE TABLE: ohne Indizes und ohne Partitionen.
 	mustExec(t, db, createTableSQL(db, db.reg.models[reflect.TypeFor[GeoFirma]()])[0])
