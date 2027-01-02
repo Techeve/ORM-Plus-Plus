@@ -611,14 +611,37 @@ func quoteIdent(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`)
 // Der Trigger bleibt stehen, geänderter Inhalt kommt über die Funktion: So geht
 // keine Änderung verloren, und YugabyteDB braucht kein DDL in Transaktionen.
 func (pgDialect) installDualWriteTriggers(ctx ctxType, d *DB, table, pk string, tenanted bool) error {
-	fn := "ormpp_dw_" + table
+	fn := dualWriteFunction(table)
 	if err := replacePGFunction(ctx, d, fn, pgDualWriteBody(table, pk, tenanted)); err != nil {
 		return err
 	}
-	if exists, err := pgHasTrigger(ctx, d.q(), table, fn+"_t"); err != nil || exists {
+	exists, err := pgHasTrigger(ctx, d.q(), table, fn+"_t")
+	if err != nil {
 		return err
 	}
-	return d.execDDL(ctx, d.q(), pgDualWriteTriggerSQL(table, fn))
+	if !exists {
+		if err := d.execDDL(ctx, d.q(), pgDualWriteTriggerSQL(table, fn)); err != nil {
+			return err
+		}
+	}
+	return dropClippedTrigger(ctx, d, table)
+}
+
+// dualWriteFunction: Lange Namen kürzte PostgreSQL, zwei Tabellen teilten sich dann die Funktion.
+func dualWriteFunction(table string) string { return constraintName("ormpp_dw_" + table) }
+
+// dropClippedTrigger räumt den Trigger ab, den frühere Ausgaben unter dem gekürzten
+// Namen anlegten. Erst nach dem neuen, damit keine Änderung durchrutscht.
+func dropClippedTrigger(ctx ctxType, d *DB, table string) error {
+	full := "ormpp_dw_" + table
+	if dualWriteFunction(table) == full {
+		return nil
+	}
+	old := clipName(full+"_t", pgMaxName)
+	if exists, err := pgHasTrigger(ctx, d.q(), table, old); err != nil || !exists {
+		return err
+	}
+	return d.execDDL(ctx, d.q(), fmt.Sprintf(`DROP TRIGGER %q ON %q`, old, table))
 }
 
 func pgDualWriteTriggerSQL(table, fn string) string {
@@ -639,7 +662,7 @@ func pgHasTrigger(ctx ctxType, q queryer, table, trigger string) (bool, error) {
 // carryDualWrite: Liegt auf der Tabelle from der Nachlauf eines offenen
 // ReplaceModel von table, bekommt to ihn auch, bevor sie in Betrieb geht.
 func (d *DB) carryDualWrite(ctx ctxType, q queryer, table, from, to string, run ddlRun) error {
-	fn := "ormpp_dw_" + table
+	fn := dualWriteFunction(table)
 	if exists, err := pgHasTrigger(ctx, q, from, fn+"_t"); err != nil || !exists {
 		return err
 	}
